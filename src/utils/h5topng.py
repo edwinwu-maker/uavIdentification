@@ -35,7 +35,7 @@ def build_sample_png_path(
 def validate_h5_samples(h5f: h5py.File, feature_key: str) -> None:
     """校验已打开 H5 中的单通道特征及 RF 通道，不管理文件句柄。
 
-    feature_key（如 stft、cpp）对应的数据须为 (N, 1, H, W)，
+    feature_key（如 stft、scf）对应的数据须为 (N, 1, H, W)，
     rf_channel 须为 (N,)，且各元素转为整数后为 0 或 1。
     校验失败时抛出异常；只读取特征形状和 RF 通道，不加载特征数组。
     """

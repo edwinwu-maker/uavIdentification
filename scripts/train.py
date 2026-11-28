@@ -2,8 +2,8 @@
 
 Usage:
   python scripts/train.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5 --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
-  python scripts/train.py --feature cpp --data-dir ~/Desktop/dataset/DroneRFa_cpp_awgn_random_16class_h5 --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
-  python scripts/train.py --feature cpp --data-dir ... --files-per-class 12 --split-manifest outputs/splits/random12_seed42.csv
+  python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
+  python scripts/train.py --feature scf --data-dir ... --files-per-class 12 --split-manifest outputs/splits/random12_seed42.csv
 
 """
 
@@ -41,7 +41,7 @@ SPLIT_SEED = 42
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train ResNet on pre-computed DroneRFa features", allow_abbrev=False)
-    parser.add_argument("--feature", type=str, default="stft", choices=("stft", "cpp"))
+    parser.add_argument("--feature", type=str, default="stft", choices=("stft", "scf"))
     parser.add_argument("--data-dir", type=str, default=None, help="Directory containing feature .h5 files")
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
     parser.add_argument("--lr", type=float, default=LEARNING_RATE)

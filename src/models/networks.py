@@ -12,7 +12,7 @@ NUM_CLASSES = len(RESEARCH_LABELS)
 
 
 class DroneRFaResNet18(nn.Module):
-    """ResNet-18 adapted for DroneRFa single-channel input (CPP / STFT).
+    """ResNet-18 adapted for DroneRFa single-channel input (SCF / STFT).
 
     Input: (B, 1, H, W) — feature map from the selected RF channel.
     Output: (B, num_classes) — 默认 16 类：背景与 15 类无人机。

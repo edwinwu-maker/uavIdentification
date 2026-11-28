@@ -194,8 +194,8 @@ class StftSamplePlotter(_SingleChannelImagePlotter):
         )
 
 
-class CppSamplePlotter(_SingleChannelImagePlotter):
-    """复用单个画布批量保存归一化 CPP/FAM 特征图，减少重复建图与布局开销。
+class ScfSamplePlotter(_SingleChannelImagePlotter):
+    """复用单个画布批量保存归一化 SCF/FAM 特征图，减少重复建图与布局开销。
 
     构造时固定 f_axis 与 alpha_axis（单位均为 cycles/sample）；
     输入样本形状为 (1, H, W)，不再做归一化。推荐配合 with 语句使用。

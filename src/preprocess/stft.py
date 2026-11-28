@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from src.preprocess.normalization import normalize_zscore
 from src.preprocess.window import create_window
 
 # 声明模块的公开接口
@@ -85,10 +86,7 @@ def compute_stft(
                 Zxx_db.unsqueeze(1),
                 output_size=(out_f, target_time_bins),
             ).squeeze(1)
-        mean = Zxx_db.mean(dim=(1, 2), keepdim=True)
-        std = Zxx_db.std(dim=(1, 2), keepdim=True)
-        Zxx_norm = (Zxx_db - mean) / (std + 1e-8)
-        Zxx_norm = Zxx_norm.reshape(B, C, out_f, target_time_bins)
+        Zxx_norm = normalize_zscore(Zxx_db.reshape(B, C, out_f, target_time_bins))
     return Zxx_norm
 
 

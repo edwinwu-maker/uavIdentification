@@ -114,8 +114,8 @@ class StftDataset(H5FeatureDataset):
         super().__init__(h5_dir, feature_key="stft", dataset_name="Stft")
 
 
-class CppDataset(H5FeatureDataset):
-    """加载预计算 CPP/FAM .h5 特征目录，样本数据集键固定为 /cpp。"""
+class ScfDataset(H5FeatureDataset):
+    """加载预计算 SCF/FAM .h5 特征目录，样本数据集键固定为 /scf。"""
 
     def __init__(self, h5_dir: str) -> None:
-        super().__init__(h5_dir, feature_key="cpp", dataset_name="CPP")
+        super().__init__(h5_dir, feature_key="scf", dataset_name="SCF")

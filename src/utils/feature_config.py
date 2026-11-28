@@ -1,4 +1,4 @@
-"""Shared feature metadata for the STFT and CPP/FAM workflows."""
+"""Shared feature metadata for the STFT and SCF/FAM workflows."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,7 +6,7 @@ from typing import Type
 
 from torch.utils.data import Dataset
 
-from src.data.h5_dataset import CppDataset, StftDataset
+from src.data.h5_dataset import ScfDataset, StftDataset
 from src.utils.paths import default_raw_data_dir
 
 
@@ -14,7 +14,7 @@ from src.utils.paths import default_raw_data_dir
 class FeatureConfig:
     """保存单种特征的数据集、默认路径和输出命名配置；实例创建后字段不可修改。"""
 
-    name: str                       # 特征标识，如 "stft" 或 "cpp"。
+    name: str                       # 特征标识，如 "stft" 或 "scf"。
     dataset_class: Type[Dataset]    # 加载对应 H5 特征的数据集类。
     default_data_dir: str           # 预计算特征 H5 文件的默认目录。
     model_name: str                 # 模型权重的默认文件名，不包含目录。
@@ -23,7 +23,7 @@ class FeatureConfig:
 
 
 def _build_config() -> dict[str, FeatureConfig]:
-    """构建 STFT 与 CPP/FAM 配置，以特征标识为键。
+    """构建 STFT 与 SCF/FAM 配置，以特征标识为键。
 
     每次调用均根据当前平台的原始数据目录构造同级特征目录路径，不检查目录是否存在。
     """
@@ -37,19 +37,19 @@ def _build_config() -> dict[str, FeatureConfig]:
             cm_array_name="stft_16class_confusion_matrix.npy",
             cm_image_name="stft_16class_confusion_matrix.png",
         ),
-        "cpp": FeatureConfig(
-            name="cpp",
-            dataset_class=CppDataset,
-            default_data_dir=str(Path(base_dir).parent / "DroneRFa_cpp_awgn_random_16class_h5"),
-            model_name="best_cpp_16class_model.pth",
-            cm_array_name="cpp_16class_confusion_matrix.npy",
-            cm_image_name="cpp_16class_confusion_matrix.png",
+        "scf": FeatureConfig(
+            name="scf",
+            dataset_class=ScfDataset,
+            default_data_dir=str(Path(base_dir).parent / "DroneRFa_scf_awgn_random_16class_h5"),
+            model_name="best_scf_16class_model.pth",
+            cm_array_name="scf_16class_confusion_matrix.npy",
+            cm_image_name="scf_16class_confusion_matrix.png",
         ),
     }
 
 
 def get_feature_config(feature: str) -> FeatureConfig:
-    """按大小写敏感的特征标识获取配置，支持 "stft" 和 "cpp"。
+    """按大小写敏感的特征标识获取配置，支持 "stft" 和 "scf"。
 
     不支持的标识会触发 ValueError，错误信息列出可选特征。
     """

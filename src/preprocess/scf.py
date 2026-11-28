@@ -1,4 +1,4 @@
-"""CPP/FAM feature generation helpers."""
+"""SCF/FAM feature generation helpers."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from src.preprocess.fam import FAM_ALPHA_RANGE, FAM_F_RANGE, compute_fam_grid
+from src.preprocess.normalization import normalize_zscore
 from src.utils.samples import iter_padded_segments
 
 SUPPORTED_FAM_MERGE_MODES = ("mean", "max")
@@ -14,7 +15,7 @@ DEFAULT_DYNAMIC_RANGE_DB = 50.0
 _PRINCIPAL_DOMAIN_BOUNDARY = 0.5
 
 
-def build_principal_domain_mask(
+def _build_principal_domain_mask(
     f_axis: np.ndarray,
     alpha_axis: np.ndarray,
     *,
@@ -32,7 +33,7 @@ def build_principal_domain_mask(
     return torch.as_tensor(mask_np, dtype=torch.bool, device=device)
 
 
-def _validate_cpp_args(
+def _validate_scf_args(
     x: torch.Tensor,
     *,
     segment_samples: int,
@@ -40,7 +41,7 @@ def _validate_cpp_args(
     fam_merge: str,
     dynamic_range_db: float,
 ) -> None:
-    """校验 CPP 计算的输入张量、分段参数、合并模式和动态范围。"""
+    """校验 SCF 计算的输入张量、分段参数、合并模式和动态范围。"""
     if not isinstance(x, torch.Tensor):
         raise TypeError("x must be a torch.Tensor")
     if segment_samples <= 0:
@@ -55,7 +56,7 @@ def _validate_cpp_args(
         raise ValueError("x must be a one-dimensional complex IQ sequence")
 
 
-def compute_cpp(
+def compute_scf(
     x: torch.Tensor,
     *,
     segment_samples: int,
@@ -70,9 +71,9 @@ def compute_cpp(
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     remove_dc: bool = True,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
-    """Compute one single-channel dB-compressed CPP matrix and its axes from a complex IQ array."""
+    """计算单通道复数 IQ 序列的 SCF 矩阵及其坐标轴（含 dB 压缩与主定义域 z-score 标准化）。"""
 
-    _validate_cpp_args(
+    _validate_scf_args(
         x,
         segment_samples=segment_samples,
         segment_hop_samples=segment_hop_samples,
@@ -153,6 +154,13 @@ def compute_cpp(
             torch.zeros_like(merged_fam_grid),
         )
 
+    f_axis_f32 = f_axis.astype(np.float32)
+    alpha_axis_f32 = alpha_axis.astype(np.float32)
     # unsqueeze(0)：在最前面增加通道维度，使形状从 (alpha_bins, f_bins) 变为 (1, alpha_bins, f_bins)。
-    cpp = merged_fam_grid.unsqueeze(0).to(dtype=torch.float32)
-    return cpp, f_axis.astype(np.float32), alpha_axis.astype(np.float32)
+    scf = merged_fam_grid.unsqueeze(0).to(dtype=torch.float32)
+    # 仅在主定义域内做 z-score 标准化，避免主定义域外零值拉偏均值与标准差。
+    valid_mask = _build_principal_domain_mask(
+        f_axis_f32, alpha_axis_f32, device=scf.device
+    )
+    scf = normalize_zscore(scf, valid_mask=valid_mask)
+    return scf, f_axis_f32, alpha_axis_f32

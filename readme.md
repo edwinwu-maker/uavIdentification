@@ -1,12 +1,12 @@
 # 无人机识别
 
-本项目基于 DroneRFa 无人机射频信号数据集，提供 STFT 频谱图和 CPP/FAM 特征的预计算、可视化、训练与测试脚本。
+本项目基于 DroneRFa 无人机射频信号数据集，提供 STFT 频谱图和 SCF/FAM 特征的预计算、可视化、训练与测试脚本。
 
 无人机信号研究对象为 `T0010-T10000` 共 15 类，保留 `T0000` 背景类，训练和评估共 16 类。`T0001` 的时频图经人工鉴定为基于 WiFi 的射频信号，易与 WiFi 混淆，不作为研究对象；`T10001-T11000` 飞控器也不纳入研究。
 
 原始标签为 T 编码的二进制整数值，即 `0、2-16`，H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-15`，混淆矩阵显示原始标签。原始文件选择、H5 加载、可视化、DeepCluster 清洗和 SNR 评估均排除 `T0001`，无需额外指定 `--exclude-labels 1`。
 
-`T0000` 的 `RF0` 和 `RF1` 分别生成独立单通道样本；其他文件按 `S` 编码选择通道：`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。STFT 和 CPP/FAM 特征均为 `(N, 1, H, W)`，H5 通过逐样本 `/rf_channel` 数据集记录实际通道。
+`T0000` 的 `RF0` 和 `RF1` 分别生成独立单通道样本；其他文件按 `S` 编码选择通道：`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 通过逐样本 `/rf_channel` 数据集记录实际通道。
 
 ## 数据集
 
@@ -42,22 +42,22 @@ python <script-or-command>
 ├── readme.md                         # 项目说明文档
 ├── requirements.txt                  # 项目依赖列表
 ├── scripts/
-│   ├── train.py                      # 统一训练入口，支持 --feature stft|cpp
-│   ├── evaluate.py                   # 统一评估入口，支持 --feature stft|cpp
+│   ├── train.py                      # 统一训练入口，支持 --feature stft|scf
+│   ├── evaluate.py                   # 统一评估入口，支持 --feature stft|scf
 │   ├── eval_snr_accuracy_stft.py     # 评估 STFT 模型在不同 SNR 下的准确率
-│   ├── eval_snr_accuracy_cpp.py      # 评估 CPP/FAM 模型在不同 SNR 下的准确率
+│   ├── eval_snr_accuracy_scf.py      # 评估 SCF/FAM 模型在不同 SNR 下的准确率
 │   ├── precompute_stft_h5.py         # 将原始 .mat IQ 数据预计算为 STFT .h5
-│   ├── precompute_cpp_h5.py          # 将原始 .mat IQ 数据预计算为 CPP/FAM .h5
+│   ├── precompute_scf_h5.py          # 将原始 .mat IQ 数据预计算为 SCF/FAM .h5
 │   ├── generate_raw_stft_png.py      # 从原始 .mat IQ 按指定 SNR 生成单通道 STFT PNG
-│   ├── generate_raw_cpp_png.py       # 从原始 .mat IQ 按指定 SNR 生成单通道 CPP/FAM PNG
+│   ├── generate_raw_scf_png.py       # 从原始 .mat IQ 按指定 SNR 生成单通道 SCF/FAM PNG
 │   ├── generate_stft_png.py          # 从 STFT .h5 生成单通道频谱图 PNG
-│   ├── generate_cpp_png.py           # 从 CPP/FAM .h5 生成单通道 CPP/FAM PNG
+│   ├── generate_scf_png.py           # 从 SCF/FAM .h5 生成单通道 SCF/FAM PNG
 │   ├── train_stft_deepcluster.py     # DeepCluster 训练、伪标签反馈与人工审核
 │   └── export_deepcluster_stft_h5.py # 按人工确认决定导出 keep/quarantine H5
 ├── src/
 │   ├── data/
 │   │   ├── drone_rfa_io.py           # DroneRFa 原始 .mat 数据读取工具
-│   │   ├── h5_dataset.py             # STFT/CPP .h5 数据集通用加载基类与 STFT/CPP 数据集类
+│   │   ├── h5_dataset.py             # STFT/SCF .h5 数据集通用加载基类与 STFT/SCF 数据集类
 │   │   ├── splits.py                 # 数据集划分工具
 │   │   ├── stft_clustering.py        # clean STFT 聚类索引与模型输入预处理
 │   │   ├── deepcluster_export.py     # DeepCluster 人工审核、盲审评估与导出
@@ -70,10 +70,10 @@ python <script-or-command>
 │   │   ├── __init__.py               # 统一导出两个模型类
 │   │   └── networks.py               # 分类 ResNet-18 与聚类轻量 CNN
 │   ├── preprocess/
-│   │   ├── h5_precompute.py          # STFT/CPP .h5 预计算通用流程
+│   │   ├── h5_precompute.py          # STFT/SCF .h5 预计算通用流程
 │   │   ├── random_snr_awgn.py        # 随机 SNR 加性高斯白噪声增强
 │   │   ├── stft.py                   # STFT 频谱图特征生成
-│   │   ├── cpp.py                    # 单通道 CPP/FAM 网格生成
+│   │   ├── scf.py                    # 单通道 SCF/FAM 网格生成
 │   │   └── fam.py                    # PyTorch FAM/SCF 计算与默认坐标范围，支持 CPU/CUDA/MPS
 │   ├── training/
 │   │   ├── model_io.py               # 模型权重保存与加载
@@ -83,7 +83,7 @@ python <script-or-command>
 │   │   └── trainer.py                # 模型训练循环
 │   └── utils/
 │       ├── logger.py                 # 全局日志工具
-│       ├── feature_config.py         # STFT/CPP 特征配置定义
+│       ├── feature_config.py         # STFT/SCF 特征配置定义
 │       ├── device.py                 # 设备选择辅助函数
 │       ├── h5topng.py                # 从 .h5 样本批量导出 PNG 的通用工具
 │       ├── plot.py                   # 通用时域、频域和 STFT 可视化工具
@@ -117,12 +117,12 @@ python scripts/precompute_stft_h5.py \
   --device mps
 ```
 
-### 预计算 CPP/FAM 特征
+### 预计算 SCF/FAM 特征
 
 ```bash
-python scripts/precompute_cpp_h5.py \
+python scripts/precompute_scf_h5.py \
   --data-dir ~/Desktop/dataset/droneRFa \
-  --output-dir ~/Desktop/dataset/DroneRFa_cpp_awgn_random_16class_h5 \
+  --output-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 \
   --device mps
 ```
 
@@ -135,19 +135,19 @@ python scripts/generate_raw_stft_png.py \
   --snrs -10 0 10 \
   --device mps
 
-# 原始 IQ 直接生成多个指定 SNR 的单通道 CPP/FAM 图片
-python scripts/generate_raw_cpp_png.py \
+# 原始 IQ 直接生成多个指定 SNR 的单通道 SCF/FAM 图片
+python scripts/generate_raw_scf_png.py \
   --data-dir ~/Desktop/dataset/droneRFa \
   --snrs -10 0 10 \
   --device mps
 
-# 不添加 AWGN，直接由原始 IQ 生成图片（STFT/CPP 均支持 --clean）
+# 不添加 AWGN，直接由原始 IQ 生成图片（STFT/SCF 均支持 --clean）
 python scripts/generate_raw_stft_png.py --data-dir ~/Desktop/dataset/droneRFa --clean --device mps
-python scripts/generate_raw_cpp_png.py --data-dir ~/Desktop/dataset/droneRFa --clean --device mps
+python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --clean --device mps
 
 # 从预计算 H5 生成图片
 python scripts/generate_stft_png.py --h5-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5
-python scripts/generate_cpp_png.py --h5-dir ~/Desktop/dataset/DroneRFa_cpp_awgn_random_16class_h5
+python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5
 ```
 
 原始 IQ 直出的 STFT 图片默认保存到数据目录旁的 `DroneRFa_stft_snr_png/`，并按
@@ -155,12 +155,12 @@ python scripts/generate_cpp_png.py --h5-dir ~/Desktop/dataset/DroneRFa_cpp_awgn_
 `T0000` 同时输出 RF0/RF1，`S0000-S0111` 选择 RF0，`S1000-S1111` 选择 RF1。图片文件名包含通道编号。图片与模型输入一致，显示逐样本 z-score
 归一化功率，适合比较信号结构，但色条不表示可跨图片比较的绝对功率。
 
-原始 IQ 直出的 CPP/FAM 图片采用相同的通道选择和三级目录结构，默认保存到数据目录旁的
-`DroneRFa_cpp_snr_png/`。图片经过与 CPP 模型输入一致的 log-zscore-sample 归一化。
+原始 IQ 直出的 SCF/FAM 图片采用相同的通道选择和三级目录结构，默认保存到数据目录旁的
+`DroneRFa_scf_snr_png/`。图片经过与 SCF 模型输入一致的 dB 压缩与主定义域 z-score 归一化。
 `--snrs` 与 `--clean` 必须二选一；clean 图片保存在 `clean/类别/原始文件名` 目录中。
 
-H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，CPP/FAM 图片默认保存到 H5
-目录旁的 `cpp_png/`。
+H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM 图片默认保存到 H5
+目录旁的 `scf_png/`。
 
 实验使用带 `16class` 的独立目录和文件名，不覆盖已有产物。DeepCluster 实验使用独立 `work-dir` 保存训练与审核产物。
 
@@ -219,12 +219,12 @@ checkpoint 和报告的 `model_type` 为 `stft_light_cnn`，`algorithm` 为 `dee
 
 ### 训练模型
 
-STFT 与 CPP 统一使用单通道输入的 `DroneRFaResNet18`，保持对比实验的网络结构一致。该模型类从 `src.models` 导入，实现在 `src/models/networks.py`。
+STFT 与 SCF 统一使用单通道输入的 `DroneRFaResNet18`，保持对比实验的网络结构一致。该模型类从 `src.models` 导入，实现在 `src/models/networks.py`。
 
 ```bash
 python scripts/train.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5 \
   --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
-python scripts/train.py --feature cpp --data-dir ~/Desktop/dataset/DroneRFa_cpp_awgn_random_16class_h5 \
+python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 \
   --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
 ```
 
@@ -240,10 +240,10 @@ python scripts/evaluate.py \
   --model-path outputs/models/best_stft_16class_model.pth
 
 python scripts/evaluate.py \
-  --feature cpp \
-  --data-dir ~/Desktop/dataset/DroneRFa_cpp_awgn_random_16class_h5 \
+  --feature scf \
+  --data-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 \
   --split-manifest outputs/splits/full_16class_seed42.csv \
-  --model-path outputs/models/best_cpp_16class_model.pth
+  --model-path outputs/models/best_scf_16class_model.pth
 ```
 
 测试脚本会输出 accuracy、precision、recall、F1-score 和 loss，并将混淆矩阵数组保存到 `outputs/metrics/`，混淆矩阵图片保存到 `outputs/figures/`。
@@ -259,13 +259,13 @@ python scripts/train.py --feature stft --data-dir "$STFT_H5" \
 python scripts/evaluate.py --feature stft --data-dir "$STFT_H5" \
   --split-manifest "$MANIFEST" --exclude-labels 13 14 --device cuda:0
 
-# CPP：训练与常规评估
-python scripts/train.py --feature cpp --data-dir "$CPP_H5" \
+# SCF：训练与常规评估
+python scripts/train.py --feature scf --data-dir "$SCF_H5" \
   --split-manifest "$MANIFEST" --exclude-labels 13 14 --device cuda:0
-python scripts/evaluate.py --feature cpp --data-dir "$CPP_H5" \
+python scripts/evaluate.py --feature scf --data-dir "$SCF_H5" \
   --split-manifest "$MANIFEST" --exclude-labels 13 14 --device cuda:0
 ```
 
 未显式指定模型路径或混淆矩阵路径时，屏蔽实验自动在文件名中附加排除标签。固定 SNR 评估同样传入
 `--exclude-labels 13 14`，并应显式指定对应的 CSV、PNG、混淆矩阵前缀和诊断 CSV；
-其余 STFT/CPP 参数必须与预计算配置保持一致。
+其余 STFT/SCF 参数必须与预计算配置保持一致。

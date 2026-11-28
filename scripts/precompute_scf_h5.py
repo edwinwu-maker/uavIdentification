@@ -1,17 +1,17 @@
-"""Convert DroneRFa .mat IQ files to pre-computed CPP/FAM .h5 files.
+"""Convert DroneRFa .mat IQ files to pre-computed SCF/FAM .h5 files.
 
 Usage:
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/droneRFa/cpp_h5
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-files 1
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-samples-per-file 1
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --device mps
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --device cuda:0 --pair-chunk-size 4096
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 64 --fam-hop 64
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --include-labels 0 2 3 4 --files-per-class 12
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --snr-min -5 --snr-max 15 --noise-seed 42
-  python scripts/precompute_cpp_h5.py --data-dir ~/Desktop/dataset/droneRFa --clean
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/droneRFa/scf_h5
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-files 1
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-samples-per-file 1
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device mps
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device cuda:0 --pair-chunk-size 4096
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 64 --fam-hop 64
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --include-labels 0 2 3 4 --files-per-class 12
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --snr-min -5 --snr-max 15 --noise-seed 42
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --clean
 """
 
 from __future__ import annotations
@@ -30,16 +30,14 @@ import torch
 from tqdm import tqdm
 
 from src.data.drone_rfa_io import count_iq_samples, parse_label, read_iq_samples, rf_channels_from_filename
-from src.preprocess.cpp import (
+from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_SEGMENT_SAMPLES,
     SUPPORTED_FAM_MERGE_MODES,
-    build_principal_domain_mask,
-    compute_cpp,
+    compute_scf,
 )
 from src.preprocess.h5_precompute import run_precompute_batch
 from src.preprocess.random_snr_awgn import add_random_snr_awgn_with_snr
-from src.preprocess.normalization import normalize_zscore
 from src.utils.cli import log_current_command
 from src.utils.device import default_device
 from src.utils.files import get_filename_with_suffix
@@ -53,17 +51,17 @@ SUPPORTED_NOISE_PROFILES = ("random", "mixed-3x")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """解析 CPP 预计算参数，保留既有范围与互斥校验。"""
+    """解析 SCF 预计算参数，保留既有范围与互斥校验。"""
 
-    parser = argparse.ArgumentParser(description="Convert DroneRFa .mat IQ files to CPP/FAM .h5 files")
+    parser = argparse.ArgumentParser(description="Convert DroneRFa .mat IQ files to SCF/FAM .h5 files")
     parser.add_argument("--data-dir", type=str, default=default_raw_data_dir(),
                         help="Directory containing .mat files")
     parser.add_argument("--output-dir", type=str, default=None,
-                        help="Directory for output .h5 files (default: <data-dir-parent>/DroneRFa_cpp_awgn_random_16class_h5, "
-                             "DroneRFa_cpp_awgn_mixed3x_16class_h5 for mixed-3x, or "
-                             "DroneRFa_cpp_16class_h5 with --clean)")
+                        help="Directory for output .h5 files (default: <data-dir-parent>/DroneRFa_scf_awgn_random_16class_h5, "
+                             "DroneRFa_scf_awgn_mixed3x_16class_h5 for mixed-3x, or "
+                             "DroneRFa_scf_16class_h5 with --clean)")
     parser.add_argument("--sample-length", type=int, default=SAMPLE_LENGTH,
-                        help="Number of IQ samples per output CPP sample")
+                        help="Number of IQ samples per output SCF sample")
     parser.add_argument("--segment-samples", type=int, default=DEFAULT_SEGMENT_SAMPLES,
                         help="Number of IQ samples per internal FAM segment")
     parser.add_argument("--segment-hop-samples", type=int, default=None,
@@ -75,11 +73,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fam-hop", type=int, default=256,
                         help="FAM hop size")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
-                        help="Relative peak dB dynamic range for CPP amplitude compression")
+                        help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--f-bins", type=int, default=F_BINS,
-                        help="Number of frequency bins in the CPP grid")
+                        help="Number of frequency bins in the SCF grid")
     parser.add_argument("--alpha-bins", type=int, default=ALPHA_BINS,
-                        help="Number of cyclic-frequency bins in the CPP grid")
+                        help="Number of cyclic-frequency bins in the SCF grid")
     parser.add_argument("--device", type=str, default=default_device(),
                         help='FAM compute device: "cpu", "cuda", "cuda:0", or "mps"')
     parser.add_argument("--pair-chunk-size", type=int, default=8192,
@@ -93,7 +91,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-samples-per-file", type=int, default=None,
                         help="Process at most this many samples from each .mat file")
     parser.add_argument("--clean", action="store_true",
-                        help="Skip AWGN noise; use clean IQ data for CPP precompute")
+                        help="Skip AWGN noise; use clean IQ data for SCF precompute")
     parser.add_argument("--noise-profile", choices=SUPPORTED_NOISE_PROFILES, default="random",
                         help="Noise strategy: one random-AWGN version or clean/low/high mixed 3x")
     parser.add_argument("--snr-min", type=float, default=-5.0,
@@ -153,7 +151,7 @@ def process_one_mat(
     snr_high_max: float = 15.0,
     noise_seed: int = 42,
 ) -> tuple[str, int]:
-    """转换单个 MAT 文件，返回源文件名与写入的单通道 CPP 样本总数。"""
+    """转换单个 MAT 文件，返回源文件名与写入的单通道 SCF 样本总数。"""
 
     if noise_profile not in (*SUPPORTED_NOISE_PROFILES, "clean"):
         raise ValueError(f"Unsupported noise profile: {noise_profile}")
@@ -187,7 +185,7 @@ def process_one_mat(
         # 输入和输出均由上下文管理器关闭，读取或特征计算失败时也释放句柄。
         with h5py.File(out_path, "w") as h5f:
             h5f.create_dataset(
-                "cpp",
+                "scf",
                 shape=(num_samples, 1, alpha_bins, f_bins),
                 chunks=(1, 1, alpha_bins, f_bins),
                 dtype="f4",
@@ -249,9 +247,9 @@ def process_one_mat(
                             )
                             snr_value = float(sampled_snr[0].item())
 
-                        # 单通道 IQ 转为一维序列，CPP 按样本做 dB 压缩与主定义域 z-score 后写入 H5。
+                        # 单通道 IQ 转为一维序列，SCF 按样本做 dB 压缩与主定义域 z-score 后写入 H5。
                         signal = variant_iq[0, 0, :]
-                        cpp, f_axis, alpha_axis = compute_cpp(
+                        scf, f_axis, alpha_axis = compute_scf(
                             signal,
                             segment_samples=segment_samples,
                             segment_hop_samples=segment_hop_samples,
@@ -264,19 +262,12 @@ def process_one_mat(
                             fam_hop=fam_hop,
                             dynamic_range_db=dynamic_range_db,
                         )
-                        valid_mask = (
-                            build_principal_domain_mask(
-                                f_axis, alpha_axis, device=cpp.device
-                            )
-                            if f_axis is not None and alpha_axis is not None
-                            else None
-                        )
                         # 按 RF 通道分组，组内以源样本、增强版本的顺序保存。
                         output_idx = (
                             channel_offset + sample_idx * variants_per_sample + variant_idx
                         )
-                        h5f["cpp"][output_idx] = (
-                            normalize_zscore(cpp, valid_mask=valid_mask)
+                        h5f["scf"][output_idx] = (
+                            scf
                             .detach()
                             .cpu()
                             .numpy()
@@ -292,7 +283,7 @@ def process_one_mat(
             h5f.create_dataset("f_axis", data=f_axis)
             h5f.create_dataset("alpha_axis", data=alpha_axis)
 
-    logger.info("Done: %s -> %d CPP samples", mat_name, num_samples)
+    logger.info("Done: %s -> %d SCF samples", mat_name, num_samples)
     return mat_name, num_samples
 
 
@@ -306,11 +297,11 @@ def main() -> None:
     if args.output_dir:
         output_dir = os.path.expanduser(args.output_dir)
     elif args.clean:
-        output_dir = str(Path(data_dir).parent / "DroneRFa_cpp_16class_h5")
+        output_dir = str(Path(data_dir).parent / "DroneRFa_scf_16class_h5")
     elif args.noise_profile == "mixed-3x":
-        output_dir = str(Path(data_dir).parent / "DroneRFa_cpp_awgn_mixed3x_16class_h5")
+        output_dir = str(Path(data_dir).parent / "DroneRFa_scf_awgn_mixed3x_16class_h5")
     else:
-        output_dir = str(Path(data_dir).parent / "DroneRFa_cpp_awgn_random_16class_h5")
+        output_dir = str(Path(data_dir).parent / "DroneRFa_scf_awgn_random_16class_h5")
 
     # 共享批处理器负责文件筛选，单文件回调沿用既有设备与特征计算参数。
     os.makedirs(output_dir, exist_ok=True)
@@ -343,7 +334,7 @@ def main() -> None:
         max_files=args.max_files,
         files_per_class=args.files_per_class,
         include_labels=args.include_labels,
-        log_label="CPP samples",
+        log_label="SCF samples",
     )
 
 

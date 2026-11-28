@@ -2,7 +2,7 @@
 
 Usage:
   python scripts/evaluate.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5 --model-path outputs/models/best_stft_16class_model.pth --split-manifest outputs/splits/full_16class_seed42.csv
-  python scripts/evaluate.py --feature cpp --data-dir ~/Desktop/dataset/DroneRFa_cpp_awgn_random_16class_h5 --model-path outputs/models/best_cpp_16class_model.pth --split-manifest outputs/splits/full_16class_seed42.csv
+  python scripts/evaluate.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 --model-path outputs/models/best_scf_16class_model.pth --split-manifest outputs/splits/full_16class_seed42.csv
 
 """
 
@@ -39,7 +39,7 @@ BATCH_SIZE = 64
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate ResNet on pre-computed DroneRFa features", allow_abbrev=False)
-    parser.add_argument("--feature", type=str, default="stft", choices=("stft", "cpp"))
+    parser.add_argument("--feature", type=str, default="stft", choices=("stft", "scf"))
     parser.add_argument("--data-dir", type=str, default=None, help="Directory containing feature .h5 files")
     parser.add_argument("--model-path", type=str, default=None, help="Path to model weights")
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)

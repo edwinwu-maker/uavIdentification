@@ -1,11 +1,11 @@
-"""Evaluate CPP ResNet robustness under synthetic SNR levels.
+"""Evaluate SCF ResNet robustness under synthetic SNR levels.
 
 Usage:
-  python scripts/eval_snr_accuracy_cpp.py --split-manifest outputs/splits/full.csv
-  python scripts/eval_snr_accuracy_cpp.py --data-dir E:/dataSet/DroneRFa --snrs -10 0 10 --split-manifest outputs/splits/full.csv
-  python scripts/eval_snr_accuracy_cpp.py --split-manifest outputs/splits/select12.csv \
-    --predictions-csv outputs/metrics/select12_cpp_predictions.csv \
-    --per-file-csv outputs/metrics/select12_cpp_per_file.csv
+  python scripts/eval_snr_accuracy_scf.py --split-manifest outputs/splits/full.csv
+  python scripts/eval_snr_accuracy_scf.py --data-dir E:/dataSet/DroneRFa --snrs -10 0 10 --split-manifest outputs/splits/full.csv
+  python scripts/eval_snr_accuracy_scf.py --split-manifest outputs/splits/select12.csv \
+    --predictions-csv outputs/metrics/select12_scf_predictions.csv \
+    --per-file-csv outputs/metrics/select12_scf_per_file.csv
 
 """
 
@@ -41,12 +41,10 @@ from src.evaluation.snr_accuracy import (
     save_prediction_diagnostics,
 )
 from src.models import DroneRFaResNet18
-from src.preprocess.cpp import (
+from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
-    build_principal_domain_mask,
-    compute_cpp,
+    compute_scf,
 )
-from src.preprocess.normalization import normalize_zscore
 from src.training.model_io import load_model
 from src.utils.cli import log_current_command
 from src.utils.device import default_device
@@ -64,18 +62,18 @@ DEFAULT_ALPHA_BINS = 257
 DEFAULT_PAIR_CHUNK_SIZE = 8192
 DEFAULT_BATCH_SIZE = 1
 DEFAULT_SEED = 42
-DEFAULT_MODEL_NAME = "best_cpp_16class_model.pth"
-DEFAULT_OUTPUT_CSV = metrics_dir() / "cpp_16class_snr_accuracy.csv"
-DEFAULT_OUTPUT_PNG = figures_dir() / "cpp_16class_snr_accuracy.png"
-DEFAULT_OUTPUT_CM_PREFIX = "cpp_16class_snr_confusion_matrix"
+DEFAULT_MODEL_NAME = "best_scf_16class_model.pth"
+DEFAULT_OUTPUT_CSV = metrics_dir() / "scf_16class_snr_accuracy.csv"
+DEFAULT_OUTPUT_PNG = figures_dir() / "scf_16class_snr_accuracy.png"
+DEFAULT_OUTPUT_CM_PREFIX = "scf_16class_snr_confusion_matrix"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate CPP SNR-accuracy curve on raw DroneRFa IQ files", allow_abbrev=False)
+    parser = argparse.ArgumentParser(description="Evaluate SCF SNR-accuracy curve on raw DroneRFa IQ files", allow_abbrev=False)
     parser.add_argument("--data-dir", type=str, default=default_raw_data_dir(),
                         help="Directory containing raw .mat files")
     parser.add_argument("--model-path", type=str, default=str(model_dir() / DEFAULT_MODEL_NAME),
-                        help="Path to the trained CPP model weights")
+                        help="Path to the trained SCF model weights")
     parser.add_argument("--output-csv", type=str, default=str(DEFAULT_OUTPUT_CSV),
                         help="CSV path for SNR results")
     parser.add_argument("--output-png", type=str, default=str(DEFAULT_OUTPUT_PNG),
@@ -96,7 +94,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fam-nfft", type=int, default=256)
     parser.add_argument("--fam-hop", type=int, default=256)
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
-                        help="Relative peak dB dynamic range for CPP amplitude compression")
+                        help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--max-samples-per-file", type=int, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -194,7 +192,7 @@ def main() -> None:
                     unit="batch",
                     leave=False,
                 ):
-                    cpp_batch = []
+                    scf_batch = []
                     labels = []
                     for record in batch_records:
                         # 依据记录中的 RF 通道读取单条 IQ，并在特征计算前加入 AWGN。
@@ -207,9 +205,9 @@ def main() -> None:
                         )[0]
                         noisy_iq = add_awgn_for_snr(iq, snr_db, rng)
                         noisy_iq = torch.as_tensor(noisy_iq, dtype=torch.complex64, device=args.device)
-                        # 单通道 IQ (1, L) 转为 (L,)，计算 dB 压缩 CPP 并执行主定义域 z-score。
+                        # 单通道 IQ (1, L) 转为 (L,)，计算 dB 压缩 SCF 并执行主定义域 z-score。
                         signal = noisy_iq[0]
-                        cpp, f_axis, alpha_axis = compute_cpp(
+                        scf, _, _ = compute_scf(
                             signal,
                             segment_samples=args.segment_samples,
                             segment_hop_samples=args.segment_hop_samples,
@@ -222,18 +220,11 @@ def main() -> None:
                             fam_hop=args.fam_hop,
                             dynamic_range_db=args.dynamic_range_db,
                         )
-                        valid_mask = (
-                            build_principal_domain_mask(
-                                f_axis, alpha_axis, device=cpp.device
-                            )
-                            if f_axis is not None and alpha_axis is not None
-                            else None
-                        )
-                        cpp_batch.append(normalize_zscore(cpp, valid_mask=valid_mask))
+                        scf_batch.append(scf)
                         labels.append(mapping.to_model(record.label))
 
                     # 堆叠为 (B, 1, H, W)，在 inference_mode 下完成分类。
-                    inputs = torch.stack(cpp_batch, dim=0).to(torch_device)
+                    inputs = torch.stack(scf_batch, dim=0).to(torch_device)
                     logits = model(inputs)
                     preds = torch.argmax(logits, dim=1).cpu().numpy()
                     labels_np = np.asarray(labels, dtype=np.int64)
@@ -265,7 +256,7 @@ def main() -> None:
                 cm,
                 cm_npy,
                 cm_png,
-                title=f"CPP Confusion Matrix ({snr_db:g} dB)",
+                title=f"SCF Confusion Matrix ({snr_db:g} dB)",
                 class_labels=mapping.original_labels,
             )
             rows.append(
@@ -281,7 +272,7 @@ def main() -> None:
 
         # 汇总 SNR 准确率曲线，并按需导出逐样本与逐文件诊断。
         save_snr_accuracy_csv(rows, args.output_csv)
-        save_snr_accuracy_plot(rows, args.output_png, title="CPP SNR-Accuracy Curve")
+        save_snr_accuracy_plot(rows, args.output_png, title="SCF SNR-Accuracy Curve")
         save_prediction_diagnostics(
             prediction_rows,
             predictions_csv=args.predictions_csv,

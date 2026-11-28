@@ -1,12 +1,12 @@
-"""Generate single-channel CPP/FAM PNGs directly from raw DroneRFa IQ files.
+"""Generate single-channel SCF/FAM PNGs directly from raw DroneRFa IQ files.
 
 Usage:
-  python scripts/generate_raw_cpp_png.py --data-dir ~/Desktop/dataset/droneRFa --snrs -10 0 10
-  python scripts/generate_raw_cpp_png.py --data-dir ~/Desktop/dataset/droneRFa --clean
-  python scripts/generate_raw_cpp_png.py --data-dir ... --snrs 0 --device cuda:0 --pair-chunk-size 4096
-  python scripts/generate_raw_cpp_png.py --data-dir ... --snrs -5 5 --max-files 1 --max-samples-per-file 1
+  python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --snrs -10 0 10
+  python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --clean
+  python scripts/generate_raw_scf_png.py --data-dir ... --snrs 0 --device cuda:0 --pair-chunk-size 4096
+  python scripts/generate_raw_scf_png.py --data-dir ... --snrs -5 5 --max-files 1 --max-samples-per-file 1
 
-由原始 IQ 计算 CPP/FAM；--clean 与 --snrs 必选其一，每张 PNG 对应一个 RF 通道样本。
+由原始 IQ 计算 SCF/FAM；--clean 与 --snrs 必选其一，每张 PNG 对应一个 RF 通道样本。
 T0000 背景文件分别处理 RF0/RF1，其他文件按 S 编码选择通道：
 S0000-S0111 使用 RF0，S1000-S1111 使用 RF1；样本上限按通道分别生效。
 噪声种子由文件名、RF 通道和样本索引派生，保持这些信息及 noise_seed 可复现噪声。
@@ -34,20 +34,18 @@ from src.data.drone_rfa_io import (
     select_mat_files,
     signal_code_from_filename,
 )
-from src.preprocess.cpp import (
+from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_SEGMENT_SAMPLES,
     SUPPORTED_FAM_MERGE_MODES,
-    build_principal_domain_mask,
-    compute_cpp,
+    compute_scf,
 )
 from src.preprocess.random_snr_awgn import add_random_snr_awgn_with_snr
-from src.preprocess.normalization import normalize_zscore
 from src.utils.cli import log_current_command
 from src.utils.device import default_device
 from src.utils.logger import logger
 from src.utils.paths import build_raw_sample_png_path, default_raw_data_dir
-from src.utils.plot import CppSamplePlotter
+from src.utils.plot import ScfSamplePlotter
 
 SAMPLE_LENGTH = 1_000_000
 F_BINS = 257
@@ -93,7 +91,7 @@ def process_one_mat(
     logger.info("Processing: %s (%s -> %s)", filename, signal_code, rf_channels)
     total_samples = 0
     # 单文件内采样长度与 FAM 参数固定，f_axis/alpha_axis 不变，复用同一画布导出所有样本。
-    plotter: CppSamplePlotter | None = None
+    plotter: ScfSamplePlotter | None = None
     try:
         # 句柄覆盖整文件的所有通道和条件，异常退出也会关闭。
         with h5py.File(mat_path, "r") as src:
@@ -124,23 +122,16 @@ def process_one_mat(
                                 noise_seed=noise_seed, device=device,
                             )
                         # 单样本 IQ (1, 1, L) 取为一维信号，供分段 FAM 计算与 dB 压缩。
-                        cpp, f_axis, alpha_axis = compute_cpp(
+                        scf, f_axis, alpha_axis = compute_scf(
                             variant_iq[0, 0, :], segment_samples=segment_samples,
                             segment_hop_samples=segment_hop_samples, fam_merge=fam_merge,
                             f_bins=f_bins, alpha_bins=alpha_bins, device=device,
                             pair_chunk_size=pair_chunk_size, fam_nfft=fam_nfft, fam_hop=fam_hop,
                             dynamic_range_db=dynamic_range_db,
                         )
-                        valid_mask = (
-                            build_principal_domain_mask(
-                                f_axis, alpha_axis, device=cpp.device
-                            )
-                            if f_axis is not None and alpha_axis is not None
-                            else None
-                        )
-                        # 主定义域内 z-score 标准化后保留 (1, H, W) 的单通道 CPP，沿用计算返回的坐标轴。
-                        cpp_sample = (
-                            normalize_zscore(cpp, valid_mask=valid_mask)
+                        # compute_scf 已返回主定义域 z-score 标准化后的 (1, H, W) 单通道 SCF，沿用其坐标轴。
+                        scf_sample = (
+                            scf
                             .detach()
                             .cpu()
                             .numpy()
@@ -150,10 +141,10 @@ def process_one_mat(
                             rf_channel=rf_channel, snr_db=snr_db,
                         )
                         if plotter is None:
-                            plotter = CppSamplePlotter(f_axis, alpha_axis)
+                            plotter = ScfSamplePlotter(f_axis, alpha_axis)
                         condition = "Clean" if snr_db is None else f"SNR {snr_db:g} dB"
-                        title = f"{signal_code} / RF{rf_channel} CPP — Sample {sample_idx} — {condition} (label={label})"
-                        plotter.save(cpp_sample, save_path, title=title)
+                        title = f"{signal_code} / RF{rf_channel} SCF — Sample {sample_idx} — {condition} (label={label})"
+                        plotter.save(scf_sample, save_path, title=title)
     finally:
         if plotter is not None:
             plotter.close()
@@ -163,7 +154,7 @@ def process_one_mat(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate specified-SNR single-channel CPP/FAM PNGs from raw DroneRFa .mat files"
+        description="Generate specified-SNR single-channel SCF/FAM PNGs from raw DroneRFa .mat files"
     )
     parser.add_argument("--data-dir", type=str, default=default_raw_data_dir(),
                         help="Directory containing raw .mat files")
@@ -174,9 +165,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     noise_group.add_argument("--clean", action="store_true",
                              help="Use the selected raw IQ channel without adding AWGN")
     parser.add_argument("--save-root", type=str, default=None,
-                        help="Output root (default: <data-dir-parent>/DroneRFa_cpp_snr_png)")
+                        help="Output root (default: <data-dir-parent>/DroneRFa_scf_snr_png)")
     parser.add_argument("--sample-length", type=int, default=SAMPLE_LENGTH,
-                        help="Number of IQ points per CPP sample")
+                        help="Number of IQ points per SCF sample")
     parser.add_argument("--segment-samples", type=int, default=DEFAULT_SEGMENT_SAMPLES,
                         help="Number of IQ samples per internal FAM segment")
     parser.add_argument("--segment-hop-samples", type=int, default=None,
@@ -188,11 +179,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fam-hop", type=int, default=FAM_HOP,
                         help="FAM hop size")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
-                        help="Relative peak dB dynamic range for CPP amplitude compression")
+                        help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--f-bins", type=int, default=F_BINS,
-                        help="Number of frequency bins in the CPP grid")
+                        help="Number of frequency bins in the SCF grid")
     parser.add_argument("--alpha-bins", type=int, default=ALPHA_BINS,
-                        help="Number of cyclic-frequency bins in the CPP grid")
+                        help="Number of cyclic-frequency bins in the SCF grid")
     parser.add_argument("--device", type=str, default=default_device(),
                         help='FAM compute device: "cpu", "cuda:0", or "mps"')
     parser.add_argument("--pair-chunk-size", type=int, default=8192,
@@ -219,7 +210,7 @@ def main() -> None:
     if args.save_root:
         save_root = Path(os.path.expanduser(args.save_root))
     else:
-        save_root = Path(data_dir).parent / "DroneRFa_cpp_snr_png"
+        save_root = Path(data_dir).parent / "DroneRFa_scf_snr_png"
     device = "cuda:0" if args.device == "cuda" else args.device
     snrs = tuple(args.snrs or ())
 

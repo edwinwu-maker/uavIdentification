@@ -1,11 +1,11 @@
-"""Generate CPP/FAM PNGs from pre-computed CPP .h5 files.
+"""Generate SCF/FAM PNGs from pre-computed SCF .h5 files.
 
 Usage:
-  python scripts/generate_cpp_png.py --h5-dir ~/Desktop/dataset/droneRFa/cpp_h5
-  python scripts/generate_cpp_png.py --h5-dir ~/Desktop/dataset/droneRFa/cpp_h5 --save-root outputs/figures/cpp_png
-  python scripts/generate_cpp_png.py --h5-dir ~/Desktop/dataset/droneRFa/cpp_h5 --max-files 1 --max-samples-per-file 1
+  python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/droneRFa/scf_h5
+  python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/droneRFa/scf_h5 --save-root outputs/figures/scf_png
+  python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/droneRFa/scf_h5 --max-files 1 --max-samples-per-file 1
 
-读取 precompute_cpp_h5.py 生成的缓存，直接绘制 CPP/FAM，不重新计算或加噪。
+读取 precompute_scf_h5.py 生成的缓存，直接绘制 SCF/FAM，不重新计算或加噪。
 每张 PNG 对应一行样本，RF 通道取自该行的 rf_channel 元数据。
 """
 
@@ -31,7 +31,7 @@ from src.utils.h5topng import (
     validate_h5_samples,
 )
 from src.utils.logger import logger
-from src.utils.plot import CppSamplePlotter
+from src.utils.plot import ScfSamplePlotter
 from src.utils.samples import limited_samples
 
 
@@ -41,31 +41,31 @@ def process_one_h5(
     *,
     max_samples_per_file: int | None = None,
 ) -> None:
-    """读取并校验 CPP H5，逐样本保存 PNG，绘图失败时记录并继续。"""
+    """读取并校验 SCF H5，逐样本保存 PNG，绘图失败时记录并继续。"""
     h5_name = os.path.basename(h5_path)
     name_no_extension = os.path.splitext(h5_name)[0]
     drone_code = name_no_extension.split("_")[0]
 
     logger.info("Processing: %s", h5_name)
     with h5py.File(h5_path, "r") as h5f:
-        validate_h5_samples(h5f, "cpp")
-        cpp = h5f["cpp"]
+        validate_h5_samples(h5f, "scf")
+        scf = h5f["scf"]
         labels = h5f["labels"]
         f_axis = h5f["f_axis"][:]
         alpha_axis = h5f["alpha_axis"][:]
         rf_channels = h5f["rf_channel"]
-        num_samples = limited_samples(cpp.shape[0], max_samples_per_file)
+        num_samples = limited_samples(scf.shape[0], max_samples_per_file)
 
-        with CppSamplePlotter(f_axis, alpha_axis) as plotter:
+        with ScfSamplePlotter(f_axis, alpha_axis) as plotter:
             for i in tqdm.tqdm(range(num_samples), total=num_samples, desc=f"  {h5_name}"):
                 rf_channel = int(rf_channels[i])
                 save_path = build_sample_png_path(save_root, drone_code, name_no_extension, i, rf_channel)
                 # 逐行读取放在 try 外，读取错误向外传播，仅绘图失败时继续。
-                cpp_slice = cpp[i]
+                scf_slice = scf[i]
                 label = int(labels[i])
                 try:
-                    title = f"RF{rf_channel} CPP - Sample {i} (label={label})"
-                    plotter.save(cpp_slice, save_path, title=title)
+                    title = f"RF{rf_channel} SCF - Sample {i} (label={label})"
+                    plotter.save(scf_slice, save_path, title=title)
                 except Exception as e:
                     logger.error("Sample %d: %s", i, e)
 
@@ -73,11 +73,11 @@ def process_one_h5(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Generate CPP/FAM PNGs from pre-computed CPP .h5 files")
-    parser.add_argument("--h5-dir", type=str, default=get_feature_config("cpp").default_data_dir,
-                        help="Directory containing CPP .h5 files")
+    parser = argparse.ArgumentParser(description="Generate SCF/FAM PNGs from pre-computed SCF .h5 files")
+    parser.add_argument("--h5-dir", type=str, default=get_feature_config("scf").default_data_dir,
+                        help="Directory containing SCF .h5 files")
     parser.add_argument("--save-root", type=str, default=None,
-                        help="Directory for output PNG files (default: sibling cpp_png directory next to --h5-dir)")
+                        help="Directory for output PNG files (default: sibling scf_png directory next to --h5-dir)")
     parser.add_argument("--max-files", type=int, default=None,
                         help="Process at most this many .h5 files")
     parser.add_argument("--max-samples-per-file", type=int, default=None,
@@ -90,10 +90,10 @@ def main() -> None:
     args = parse_args()
     log_current_command(logger)
 
-    # 展开用户目录，默认在输入目录旁创建 cpp_png 输出目录。
+    # 展开用户目录，默认在输入目录旁创建 scf_png 输出目录。
     h5_dir = os.path.expanduser(args.h5_dir)
     if args.save_root is None:
-        save_root = str(Path(h5_dir).parent / "cpp_png")
+        save_root = str(Path(h5_dir).parent / "scf_png")
     else:
         save_root = os.path.expanduser(args.save_root)
     os.makedirs(save_root, exist_ok=True)
