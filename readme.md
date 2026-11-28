@@ -166,14 +166,14 @@ H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM �
 
 ### DeepCluster 独立图传清洗
 
-从随机初始化的 CNN 开始，交替执行全量编码、PCA 白化与 L2 归一化、KMeans 伪标签和分类训练。默认处理低质量的 10 类 `4,6,8,10,11,12,13,14,15,16`，不使用机型标签训练。`clean` 只表示未额外添加 AWGN，并非有效图传标注。
+从随机初始化的 CNN 开始，交替执行全量编码、L2 归一化、KMeans 伪标签和分类训练。默认处理低质量的 10 类 `4,6,8,10,11,12,13,14,15,16`，不使用机型标签训练。`clean` 只表示未额外添加 AWGN，并非有效图传标注。
 
 ```bash
 ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py \
   --data-dir <原始clean-H5目录> --work-dir outputs/stft_deepcluster --device mps
 ```
 
-默认 K=32、PCA 最多64个有效维度、20轮聚类反馈，每轮伪标签训练一个 epoch；可分别用 `--n-clusters 16`、`--n-clusters 64` 做对照。每轮重置分类头、按簇均衡抽样，最终更新后重新聚类。CNN 不包含 decoder，也不使用重建误差阈值。
+默认 K=32、20轮聚类反馈，每轮伪标签训练一个 epoch；可分别用 `--n-clusters 16`、`--n-clusters 64` 做对照。每轮重置分类头、按簇均衡抽样，最终更新后重新聚类。CNN 不包含 decoder，也不使用重建误差阈值。
 
 训练固定执行 `--epochs` 指定的轮数，默认20轮。history 和日志保留轮间 `reassignment_nmi` 作为诊断指标，不参与停止决策。训练结束后重新编码、聚类，最终聚类种子为 `seed + epochs`；checkpoint 与训练报告的 `training_summary` 记录 `epochs_requested` 和 `epochs_completed`。
 
@@ -189,9 +189,9 @@ CNN 首层随模式使用 1 或 3 个输入通道。`deepcluster.pt` 记录 `inp
 
 DeepCluster 使用轻量五层 CNN：通道依次为 `32,64,128,256,256`，每层采用 `3×3 / stride=2 / padding=1` 无偏置卷积、BatchNorm2d 和 ReLU；空间尺寸依次为 `128,64,32,16,8`，末端经全局平均池化和 `256→128` 线性层输出特征。卷积采用 Kaiming normal（fan_in、ReLU）初始化。BN 训练时更新运行统计，编码时使用 eval 模式及运行统计，不额外预热或校准。
 
-checkpoint 和报告的 `model_type` 为 `stft_light_cnn`，`algorithm` 为 `deepcluster_v1`，`feature_transform` 为 `pca_whiten_l2`。重建时使用 `src.models.StftCNN`，传入保存的 `latent_dim`、`in_channels` 后严格加载 `model_state_dict`，提取特征前调用 `eval()`；BN 运行统计随 state_dict 保存。
+checkpoint 和报告的 `model_type` 为 `stft_light_cnn`，`algorithm` 为 `deepcluster_v1`，`feature_transform` 为 `l2`。重建时使用 `src.models.StftCNN`，传入保存的 `latent_dim`、`in_channels` 后严格加载 `model_state_dict`，提取特征前调用 `eval()`；BN 运行统计随 state_dict 保存。
 
-轻量 CNN 约101万参数、0.269 GMAC（256×256 输入，仅统计卷积和全连接）。对照实验固定数据、输入模式、批次大小、seed、K、PCA维度、轮数和学习率，使用独立工作目录，并通过 `--reuse-review-dir` 复用相同盲审样本及逐样本审核。
+轻量 CNN 约101万参数、0.269 GMAC（256×256 输入，仅统计卷积和全连接）。对照实验固定数据、输入模式、批次大小、seed、K、轮数和学习率，使用独立工作目录，并通过 `--reuse-review-dir` 复用相同盲审样本及逐样本审核。
 
 审核工作目录中的 `cluster_review.csv`：填写 `decision=keep/drop/quarantine`；`sample_review.csv` 只填写 `manual_label` 和 `confirmed`。逐样本标签为 `video`（可确认的有效图传）、`other`（明确应剔除的其它信号）、`uncertain`（无法确认），分别自动映射为 `keep/drop/quarantine`。两种审核均需明确填写 `confirmed=true` 才生效。已确认逐样本标签不得为空；空标签表示尚未标注，不等同于 `uncertain`。逐样本决定优先；混合簇设 `mixed=true` 后整簇默认隔离，只允许逐样本覆盖。未确认的逐样本标签不覆盖整簇决定；没有有效整簇或逐样本决定时默认隔离。仅保留可确认的可用图传；纯背景、仅控制跳频、明确非目标通信可剔除；弱信号或混合信号仍可确认有效图传时标为 `video`，无法确认时标为 `uncertain` 并隔离。簇代表图仅辅助审核，距离近或抽样一致不证明整个簇有效。
 
@@ -209,7 +209,7 @@ checkpoint 和报告的 `model_type` 为 `stft_light_cnn`，`algorithm` 为 `dee
 
 输出目录的 `keep/` 与 `quarantine/` 保存原始 H5 行及元数据，剔除样本仅记录清单；源文件不修改，目标不覆盖。T0000 透传保留，T0001 排除；未纳入本轮类别的文件不导出，另列报告。训练及导出通过源 H5 全文件 SHA256 核验内容，数据量大时需要额外顺序读取。审核采用人工语义，表征训练无监督。该实验允许全量无标签聚类，属于现有数据整理，不能据此宣称未见文件泛化能力。
 
-训练结束后自动生成 `deepcluster_tsne_clusters.png`（簇编号）和 `deepcluster_tsne_original_labels.png`（原始 T 类别）。投影使用最终参与 KMeans 的 PCA 白化＋L2 特征，单通道与 RGB 模式采用相同流程。`deepcluster_tsne.csv` 保存坐标与完整样本身份，`training_report.json` 的 `tsne` 记录参数及抽样数量。
+训练结束后自动生成 `deepcluster_tsne_clusters.png`（簇编号）和 `deepcluster_tsne_original_labels.png`（原始 T 类别）。投影使用最终参与 KMeans 的 L2 归一化特征，单通道与 RGB 模式采用相同流程。`deepcluster_tsne.csv` 保存坐标与完整样本身份，`training_report.json` 的 `tsne` 记录参数及抽样数量。
 
 审核导出时复用同一坐标，在输出目录生成 `deepcluster_tsne_decisions.png`，按 `keep/drop/quarantine` 着色；T0000 不参与投影。工作目录缺少坐标时仍可导出 H5，报告注明未生成处置图。坐标与当前分配表身份不匹配时拒绝导出。
 

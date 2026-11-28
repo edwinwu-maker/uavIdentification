@@ -10,7 +10,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.cluster import KMeans
-from sklearn.decomposition import PCA
 from sklearn.metrics import normalized_mutual_info_score
 from torch.utils.data import DataLoader, SequentialSampler, WeightedRandomSampler
 from tqdm import tqdm
@@ -20,13 +19,12 @@ from src.models import StftCNN
 
 @dataclass
 class DeepClusterResult:
-    """保存训练后的编码器、特征变换、聚类结果及训练历史。"""
+    """保存训练后的编码器、特征、聚类结果及训练历史。"""
 
     model: StftCNN            # 训练后的 CNN 编码器
-    pca: PCA | None           # 拟合后的 PCA 白化变换，关闭时为 None
     kmeans: KMeans            # 拟合后的 KMeans 聚类器
     embeddings: np.ndarray    # 原始 CNN 特征，形状 (N, latent_dim)
-    features: np.ndarray      # 可选 PCA 白化后经 L2 归一化的聚类特征，形状 (N, D)
+    features: np.ndarray      # L2 归一化后的聚类特征，形状 (N, latent_dim)
     assignments: np.ndarray   # 各样本所属簇编号，形状 (N,)
     distances: np.ndarray     # 到所属簇中心的欧氏距离，形状 (N,)
     history: list[dict]       # 各轮训练损失与聚类统计
@@ -57,8 +55,8 @@ def _extract_embeddings(
     return embeddings.cpu().numpy()
 
 
-def _validate_embeddings(embeddings: np.ndarray) -> tuple[np.ndarray, float]:
-    """校验两种聚类路径共用的输入，返回 float32 特征及方差判断尺度。"""
+def _validate_embeddings(embeddings: np.ndarray) -> np.ndarray:
+    """校验聚类输入，返回 float32 二维特征矩阵。"""
 
     # 统一为 float32，确保输入是无 NaN/Inf 的二维特征矩阵。
     embeddings = np.asarray(embeddings, dtype=np.float32)
@@ -76,44 +74,7 @@ def _validate_embeddings(embeddings: np.ndarray) -> tuple[np.ndarray, float]:
     scale = max(float(np.mean(np.square(embeddings, dtype=np.float64))), 1.0)
     if np.var(embeddings.astype(np.float64), axis=0).max() <= np.finfo(np.float32).eps * scale:
         raise ValueError("DeepCluster embeddings have collapsed or have negligible variance")
-    return embeddings, scale
-
-
-def _fit_pca_whitening(
-    embeddings: np.ndarray,
-    *,
-    pca_dim: int = 64,
-    seed: int = 42,
-) -> tuple[PCA, np.ndarray]:
-    """校验特征并拟合 PCA，返回裁剪后的 PCA 和未做 L2 归一化的白化特征。"""
-    embeddings, scale = _validate_embeddings(embeddings)
-    if not 1 <= pca_dim <= 64:
-        raise ValueError("DeepCluster requires 1 <= pca_dim <= 64")
-    sample_count, feature_dim = embeddings.shape
-
-    # 按样本数和特征维数限制 PCA 白化维数，检查主成分方差是否有效。
-    pca = PCA(
-        n_components=min(pca_dim, sample_count - 1, feature_dim),
-        whiten=True,
-        svd_solver="full",
-        random_state=seed,
-    ).fit(embeddings)
-
-    variances = pca.explained_variance_ # variances：各主成分的方差，按从大到小排列。
-    if not np.isfinite(variances).all() or variances[0] <= np.finfo(np.float32).eps * scale:
-        raise ValueError("DeepCluster embeddings have collapsed or have negligible variance")
-
-    # 去掉接近零方差的方向，避免白化放大数值噪声；保存的 PCA 可直接用于后续 transform。
-    effective_dim = int(np.count_nonzero(variances > variances[0] * 1e-6))
-    pca.components_ = pca.components_[:effective_dim]
-    pca.explained_variance_ = pca.explained_variance_[:effective_dim]
-    pca.explained_variance_ratio_ = pca.explained_variance_ratio_[:effective_dim]
-    pca.singular_values_ = pca.singular_values_[:effective_dim]
-    pca.n_components_ = effective_dim
-    pca.n_components = effective_dim
-
-    features = pca.transform(embeddings).astype(np.float32, copy=False)
-    return pca, features
+    return embeddings
 
 
 def _fit_l2_kmeans(
@@ -122,8 +83,8 @@ def _fit_l2_kmeans(
     n_clusters: int = 32,
     seed: int = 42,
 ) -> tuple[KMeans, np.ndarray, np.ndarray, np.ndarray]:
-    """对原始或已白化特征做 L2 归一化与 KMeans，返回聚类器、特征、簇标签及所属中心距离。"""
-    features, _ = _validate_embeddings(features)
+    """对特征做 L2 归一化与 KMeans，返回聚类器、特征、簇标签及所属中心距离。"""
+    features = _validate_embeddings(features)
     if not 2 <= n_clusters <= len(features):
         raise ValueError("DeepCluster requires 2 <= n_clusters <= sample count")
 
@@ -148,27 +109,6 @@ def _fit_l2_kmeans(
         raise ValueError("DeepCluster produced non-finite centroid distances")
     
     return kmeans, features, assignments, distances
-
-
-def _fit_embedding_clusters(
-    embeddings: np.ndarray,
-    *,
-    n_clusters: int,
-    use_pca: bool,
-    pca_dim: int,
-    seed: int,
-) -> tuple[PCA | None, KMeans, np.ndarray, np.ndarray, np.ndarray]:
-    pca, clustering_features = None, embeddings
-    if use_pca:     # PCA 白化
-        pca, clustering_features = _fit_pca_whitening(
-            embeddings, pca_dim=pca_dim, seed=seed,
-        )
-    # L2/KMeans 聚类
-    kmeans, features, assignments, distances = _fit_l2_kmeans(
-        clustering_features, n_clusters=n_clusters, seed=seed,
-    )
-
-    return pca, kmeans, features, assignments, distances
 
 
 def _train_deepcluster_epoch(
@@ -241,8 +181,6 @@ def train_deepcluster(
     device: torch.device,
     epochs: int = 20,
     n_clusters: int = 32,
-    use_pca: bool = True,
-    pca_dim: int = 64,
     learning_rate: float = 1e-4,
     seed: int = 42,
     logger: Logger | None = None,
@@ -268,9 +206,8 @@ def train_deepcluster(
         cluster_seed = seed + epoch - 1
 
         embeddings = _extract_embeddings(model, inference_loader, device=device)
-        pca, kmeans, _, assignments, _ = _fit_embedding_clusters(
-            embeddings, n_clusters=n_clusters, use_pca=use_pca,
-            pca_dim=pca_dim, seed=cluster_seed,
+        kmeans, _, assignments, _ = _fit_l2_kmeans(
+            embeddings, n_clusters=n_clusters, seed=cluster_seed,
         )
 
         cluster_counts = np.bincount(assignments, minlength=n_clusters)
@@ -283,7 +220,6 @@ def train_deepcluster(
         epoch_metrics = {
             "epoch": epoch,
             "loss": epoch_loss,
-            "pca_components": pca.n_components_ if pca is not None else None,
             "inertia": float(kmeans.inertia_),
             "cluster_counts": cluster_counts.tolist(),
             "largest_cluster_fraction": float(cluster_counts.max() / sample_count),
@@ -303,14 +239,13 @@ def train_deepcluster(
 
     # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
     embeddings = _extract_embeddings(model, inference_loader, device=device)
-    pca, kmeans, features, assignments, distances = _fit_embedding_clusters(
-        embeddings, n_clusters=n_clusters, use_pca=use_pca, pca_dim=pca_dim, seed=seed + epochs,
+    kmeans, features, assignments, distances = _fit_l2_kmeans(
+        embeddings, n_clusters=n_clusters, seed=seed + epochs,
     )
 
     model.zero_grad(set_to_none=True)
     return DeepClusterResult(
         model=model,
-        pca=pca,
         kmeans=kmeans,
         embeddings=embeddings,
         features=features,
