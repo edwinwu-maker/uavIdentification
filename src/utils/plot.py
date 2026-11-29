@@ -62,21 +62,6 @@ def _uniform_axis_bounds(axis: np.ndarray) -> tuple[float, float]:
     return start - half_step, end + half_step
 
 
-def _slice_iq(sig_iq: np.ndarray, sample_start: int, sample_limit: int) -> np.ndarray:
-    """将复数 IQ 展平并切片，要求起点非负、长度上限为正且切片非空。"""
-    if sample_start < 0 or sample_limit <= 0:
-        raise ValueError(
-            f"Invalid IQ slice range: sample_start={sample_start}, sample_limit={sample_limit}"
-        )
-    # reshape(-1) 在数组连续时返回视图，避免对长 IQ 信号做全量拷贝。
-    sig = np.asarray(sig_iq).reshape(-1)[sample_start : sample_start + sample_limit]
-    if sig.size == 0:
-        raise ValueError(
-            f"Empty IQ slice for sample_start={sample_start}, sample_limit={sample_limit}"
-        )
-    return sig
-
-
 class _ReusableFigurePlotter:
     """复用单个 Matplotlib Figure 批量保存 PNG 的公共生命周期基类。"""
 
@@ -219,124 +204,47 @@ class ScfSamplePlotter(_SingleChannelImagePlotter):
         )
 
 
-class IqTimeDomainPlotter(_ReusableFigurePlotter):
-    """复用单个画布批量保存复数 IQ 信号的时域三联图（I 路、Q 路、幅值）。
+class FftSpectrumPlotter(_ReusableFigurePlotter):
+    """复用单个画布批量保存基带物理频率（MHz）FFT 频谱图。
 
-    输入为复数信号 sig_iq = I + 1j*Q，固定使用无界面 Agg 后端；推荐配合 with 语句使用。
+    输入为已计算好的频率坐标（MHz）与幅度谱（dB），固定使用无界面 Agg 后端；
+    横轴锁定在 [-sample_rate/2, +sample_rate/2] MHz，纵轴按样本自适应。推荐配合 with 语句使用。
     """
 
     def __init__(
         self,
         *,
+        sample_rate: float = 100e6,
         dpi: int = 150,
-        sample_start: int = 0,
-        sample_limit: int = 1_000_000,
     ) -> None:
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
         super().__init__(dpi=dpi)
-        self._sample_start = sample_start
-        self._sample_limit = sample_limit
-        self._cached_x: np.ndarray | None = None
 
-        self._fig, self._axes = self._plt.subplots(3, 1, figsize=(14, 10))
-        self._fig.subplots_adjust(left=0.07, right=0.98, top=0.92, bottom=0.06, hspace=0.32)
-        self._suptitle = self._fig.suptitle("", fontsize=14, y=0.975)
-
-        specs = (
-            ("I(real)", "#1f77b4", None),
-            ("Q(imag)", "#ff7f0e", None),
-            ("abs(I+jQ)", "#d62728", "Sample Index"),
-        )
-        self._lines = []
-        for ax, (subtitle, color, xlabel) in zip(self._axes, specs):
-            (line,) = ax.plot([], [], linewidth=0.6, color=color)
-            ax.set_title(subtitle, fontsize=14)
-            ax.set_ylabel("Amplitude", fontsize=12)
-            if xlabel is not None:
-                ax.set_xlabel(xlabel, fontsize=12)
-            ax.grid(alpha=0.3)
-            self._lines.append(line)
-
-    def save(
-        self,
-        sig_iq: np.ndarray,
-        save_path: str | Path,
-        *,
-        title: str = "",
-        sample_start: int | None = None,
-        sample_limit: int | None = None,
-    ) -> None:
-        """切片复数 IQ 信号并更新三联时域图后保存 PNG；异常向调用方传播。"""
-        self._ensure_open()
-
-        start = self._sample_start if sample_start is None else sample_start
-        limit = self._sample_limit if sample_limit is None else sample_limit
-        sig = _slice_iq(sig_iq, start, limit)
-        n = sig.size
-        if self._cached_x is None or self._cached_x.size != n:
-            self._cached_x = np.arange(n)
-
-        series = (np.real(sig), np.imag(sig), np.abs(sig))
-        for ax, line, values in zip(self._axes, self._lines, series):
-            line.set_data(self._cached_x, values)
-            ax.relim()
-            ax.autoscale_view()
-
-        self._suptitle.set_text(title)
-        self._save_figure(save_path)
-
-
-class IqFrequencyDomainPlotter(_ReusableFigurePlotter):
-    """复用单个画布批量保存复数 IQ 信号的 FFT 频谱图。
-
-    输入为复数信号 sig_iq = I + 1j*Q，固定使用无界面 Agg 后端；推荐配合 with 语句使用。
-    """
-
-    DEFAULT_TITLE = "I/Q frequency domain (FFT spectrum)"
-
-    def __init__(
-        self,
-        *,
-        dpi: int = 150,
-        sample_start: int = 0,
-        sample_limit: int = 1_000_000,
-    ) -> None:
-        super().__init__(dpi=dpi)
-        self._sample_start = sample_start
-        self._sample_limit = sample_limit
-        self._cached_freq: np.ndarray | None = None
-
-        self._fig, self._ax = self._plt.subplots(1, 1, figsize=(12, 5))
-        self._fig.subplots_adjust(left=0.08, right=0.98, top=0.91, bottom=0.12)
-        (self._line,) = self._ax.plot([], [], linewidth=0.7, color="#9400d3")
-        self._title = self._ax.set_title(self.DEFAULT_TITLE, fontsize=12)
-        self._ax.set_xlabel("Normalized frequency", fontsize=10)
-        self._ax.set_ylabel("dB", fontsize=10)
+        half_bw_mhz = (sample_rate / 2.0) / 1e6
+        self._fig, self._ax = self._plt.subplots(1, 1, figsize=(14, 5))
+        self._fig.subplots_adjust(left=0.07, right=0.98, top=0.91, bottom=0.12)
+        (self._line,) = self._ax.plot([], [], linewidth=0.6, color="#9400d3")
+        self._title = self._ax.set_title("", fontsize=12)
+        self._ax.set_xlabel("Frequency (MHz)", fontsize=10)
+        self._ax.set_ylabel("Magnitude (dB)", fontsize=10)
+        self._ax.set_xlim(-half_bw_mhz, half_bw_mhz)
         self._ax.grid(alpha=0.3)
 
     def save(
         self,
-        sig_iq: np.ndarray,
+        freqs_mhz: np.ndarray,
+        mag_db: np.ndarray,
         save_path: str | Path,
         *,
-        title: str | None = None,
-        sample_start: int | None = None,
-        sample_limit: int | None = None,
+        title: str,
     ) -> None:
-        """切片复数 IQ 信号，计算 FFT 幅度谱（dB）并保存 PNG；异常向调用方传播。"""
+        """更新频率/幅度曲线与标题后保存 PNG；异常向调用方传播。"""
         self._ensure_open()
 
-        start = self._sample_start if sample_start is None else sample_start
-        limit = self._sample_limit if sample_limit is None else sample_limit
-        sig = _slice_iq(sig_iq, start, limit)
-        n = sig.size
-        if self._cached_freq is None or self._cached_freq.size != n:
-            self._cached_freq = np.fft.fftshift(np.fft.fftfreq(n, 1.0))
-
-        fft_sig = np.fft.fftshift(np.fft.fft(sig))
-        mag = 20.0 * np.log10(np.abs(fft_sig) + 1e-10)
-
-        self._line.set_data(self._cached_freq, mag)
+        self._line.set_data(freqs_mhz, mag_db)
         self._ax.relim()
-        self._ax.autoscale_view()
-        self._title.set_text(self.DEFAULT_TITLE if title is None else title)
+        # 横轴固定在 [-Fs/2, +Fs/2] MHz，仅按当前样本自适应纵轴 dB 范围。
+        self._ax.autoscale_view(scalex=False, scaley=True)
+        self._title.set_text(title)
         self._save_figure(save_path)
