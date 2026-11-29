@@ -7,7 +7,7 @@ Usage:
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-samples-per-file 1
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device mps
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device cuda:0 --pair-chunk-size 4096
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 64 --fam-hop 64
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 64 --fam-hop 16
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --include-labels 0 2 3 4 --files-per-class 12
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --snr-min -5 --snr-max 15 --noise-seed 42
@@ -70,7 +70,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="How to merge segmented FAM grids: mean or max")
     parser.add_argument("--fam-nfft", type=int, default=256,
                         help="FAM FFT size")
-    parser.add_argument("--fam-hop", type=int, default=256,
+    parser.add_argument("--fam-hop", type=int, default=64,
                         help="FAM hop size")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF amplitude compression")
@@ -140,7 +140,7 @@ def process_one_mat(
     pair_chunk_size: int,
     max_samples_per_file: int | None,
     fam_nfft: int = 256,
-    fam_hop: int = 256,
+    fam_hop: int = 64,
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     noise_profile: str = "random",
     snr_min: float = -5.0,

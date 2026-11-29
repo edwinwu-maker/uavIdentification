@@ -67,7 +67,7 @@ def compute_scf(
     device: str,
     pair_chunk_size: int,
     fam_nfft: int = 256,
-    fam_hop: int = 256,
+    fam_hop: int = 64,
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     remove_dc: bool = True,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:

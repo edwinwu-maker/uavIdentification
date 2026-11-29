@@ -92,7 +92,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--alpha-bins", type=int, default=DEFAULT_ALPHA_BINS)
     parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE)
     parser.add_argument("--fam-nfft", type=int, default=256)
-    parser.add_argument("--fam-hop", type=int, default=256)
+    parser.add_argument("--fam-hop", type=int, default=64)
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--max-samples-per-file", type=int, default=None)

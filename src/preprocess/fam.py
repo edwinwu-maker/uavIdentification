@@ -151,10 +151,14 @@ def _iter_fam_point_batches(
     # x_tilde 为 (num_frames, nfft) 的通道化频谱，行对应时间帧，列对应 FFT 频点。
     frame_count = x_tilde.shape[0]
 
-    # 生成以零为中心的帧间循环频率细分坐标。
-    beta = torch.fft.fftshift(
+    # 生成以零为中心的帧间循环频率细分坐标；当 hop < nfft / 2 时仅保留 FAM 有效中心带 [-1/nfft, 1/nfft)，
+    # 舍弃外侧抗混叠保护带，避免通道化滤波阻带和混叠分量落入相邻通道网格。
+    beta_full = torch.fft.fftshift(
         torch.fft.fftfreq(frame_count, d=hop, device=x.device, dtype=real_dtype)
     )
+    beta_limit = 1.0 / nfft
+    beta_mask = (beta_full >= -beta_limit) & (beta_full < beta_limit)
+    beta = beta_full[beta_mask]
 
     channel = torch.arange(nfft, device=x.device)
 
@@ -185,7 +189,7 @@ def _iter_fam_point_batches(
         # Step4：将 channelized subblocks 相乘并做 Fourier transform
         product = x_tilde[:, k] * torch.conj(x_tilde[:, l])
         z = torch.fft.fft(product.T, dim=1)
-        z = torch.fft.fftshift(z, dim=1)
+        z = torch.fft.fftshift(z, dim=1)[:, beta_mask]
         z = z / scale
 
         f_value = 0.5 * (fk + fl)
@@ -234,8 +238,9 @@ def compute_fam_grid(
     real_dtype = get_real_dtype(dtype)
     grid_size = alpha_bins * f_bins
 
-    # 累计每个网格 bin 的 SCF 幅值总和及落点数量。
-    bin_magnitude_sum = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
+    # 累计每个网格 bin 的复数 SCF 实部/虚部总和及落点数量（拆实虚部累加，兼容 CPU/CUDA/MPS）。
+    bin_real_sum = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
+    bin_imag_sum = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
     bin_point_count = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
 
     f_min, f_max = f_range
@@ -265,20 +270,23 @@ def compute_fam_grid(
 
         # 将有效二维网格坐标线性化为一维 bin 索引。
         flat_idx = (a_idx[mask] * f_bins + f_idx[mask]).reshape(-1)
-        # 提取有效 SCF 值的幅值并转换为目标实数类型。
-        mag = torch.abs(value[mask]).to(real_dtype).reshape(-1)
-        # 按 bin 累加 SCF 幅值。
-        bin_magnitude_sum.scatter_add_(0, flat_idx, mag)
+        # 在各 bin 内先对复数 SCF 做相干累加，抵消随机相位噪声后再统一取模。
+        valid_values = value[mask].reshape(-1)
+        bin_real_sum.scatter_add_(0, flat_idx, valid_values.real.to(real_dtype))
+        bin_imag_sum.scatter_add_(0, flat_idx, valid_values.imag.to(real_dtype))
         # 按 bin 累加落点数量。
-        bin_point_count.scatter_add_(0, flat_idx, torch.ones_like(mag))
+        bin_point_count.scatter_add_(
+            0, flat_idx, torch.ones_like(flat_idx, dtype=real_dtype)
+        )
 
     # 初始化展平的 SCF 幅值网格，空 bin 保持为零。
-    scf_magnitude_grid = torch.zeros_like(bin_magnitude_sum)
+    scf_magnitude_grid = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
     # 标记至少包含一个 FAM 点的非空 bin。
     count_mask = bin_point_count > 0
-    # 计算非空 bin 的平均 SCF 幅值，避免除零。
+    # 先对复数累加和取模再除以落点数（即 |mean(z)|），避免除零。
     scf_magnitude_grid[count_mask] = (
-        bin_magnitude_sum[count_mask] / bin_point_count[count_mask]
+        torch.hypot(bin_real_sum[count_mask], bin_imag_sum[count_mask])
+        / bin_point_count[count_mask]
     )
     # 恢复为 (alpha, f) 二维网格。
     scf_magnitude_grid = scf_magnitude_grid.reshape(alpha_bins, f_bins)

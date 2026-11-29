@@ -51,7 +51,7 @@ SAMPLE_LENGTH = 1_000_000
 F_BINS = 257
 ALPHA_BINS = 257
 FAM_NFFT = 256
-FAM_HOP = 256
+FAM_HOP = 64
 
 
 def process_one_mat(
