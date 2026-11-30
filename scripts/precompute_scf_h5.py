@@ -7,7 +7,7 @@ Usage:
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-samples-per-file 1
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device mps
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device cuda:0 --pair-chunk-size 4096
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 512 --fam-hop 128 --alpha-max 0.2
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 1024 --fam-hop 256 --alpha-max 0.2
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --include-labels 0 2 3 4 --files-per-class 12
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --snr-min -5 --snr-max 15 --noise-seed 42

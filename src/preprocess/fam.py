@@ -136,6 +136,42 @@ def _channelize_iq_signal(
     return x_tilde, freqs, window_energy
 
 
+def _collect_diagonal_pairs(
+    diagonals: list[int],
+    *,
+    nfft: int,
+    freqs: torch.Tensor,
+    f_range: tuple[float, float],
+    nyquist: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按给定对角偏移列表构造通道对 (k, l)，并过滤 Nyquist 频点及 f_range 之外的通道对。"""
+    k_parts: list[torch.Tensor] = []
+    l_parts: list[torch.Tensor] = []
+    for d in diagonals:
+        l_start = max(0, -d)
+        l_end = min(nfft, nfft - d)
+        if l_start >= l_end:
+            continue
+        l_diag = torch.arange(l_start, l_end, device=freqs.device)
+        k_parts.append(l_diag + d)
+        l_parts.append(l_diag)
+
+    if not k_parts:
+        empty = torch.empty(0, dtype=torch.long, device=freqs.device)
+        return empty, empty
+
+    k_all = torch.cat(k_parts)
+    l_all = torch.cat(l_parts)
+    f_mid = 0.5 * (freqs[k_all] + freqs[l_all])
+    valid = (
+        (~torch.isclose(freqs[k_all], nyquist))
+        & (~torch.isclose(freqs[l_all], nyquist))
+        & (f_mid >= f_range[0])
+        & (f_mid <= f_range[1])
+    )
+    return k_all[valid], l_all[valid]
+
+
 def _iter_fam_point_batches(
     x: torch.Tensor,
     *,
@@ -164,78 +200,90 @@ def _iter_fam_point_batches(
     # x_tilde 为 (num_frames, nfft) 的通道化频谱，行对应时间帧，列对应 FFT 频点。
     frame_count = x_tilde.shape[0]
 
-    # 生成以零为中心的帧间循环频率细分坐标；当 hop < nfft / 2 时仅保留 FAM 有效中心带 [-1/nfft, 1/nfft)，
-    # 舍弃外侧抗混叠保护带，避免通道化滤波阻带和混叠分量落入相邻通道网格。
-    beta_full = torch.fft.fftshift(
-        torch.fft.fftfreq(frame_count, d=hop, device=x.device, dtype=real_dtype)
-    )
+    # 使用未 fftshift 的频点索引直接截取 FAM 有效中心带 [-1/nfft, 1/nfft)，
+    # 舍弃外侧抗混叠保护带；同时预计算 (-m) % P 索引以精确复用共轭对称通道对的 FFT。
+    beta_raw = torch.fft.fftfreq(frame_count, d=hop, device=x.device, dtype=real_dtype)
     beta_limit = 1.0 / nfft
-    beta_mask = (beta_full >= -beta_limit) & (beta_full < beta_limit)
-    beta = beta_full[beta_mask]
+    beta_pos_idx = torch.nonzero(
+        (beta_raw >= -beta_limit) & (beta_raw < beta_limit), as_tuple=False
+    ).reshape(-1)
+    if beta_pos_idx.numel() == 0:
+        return
+    beta = beta_raw[beta_pos_idx]
+    beta_neg_idx = (frame_count - beta_pos_idx) % frame_count
 
-    # 按目标 alpha 范围直接构造对角偏移 d = k - l 的通道对，避免生成无用的全量 nfft×nfft 网格。
+    # 按目标 alpha 范围构造对角偏移 d = k - l：
+    # 当 +d 与 -d 均需要时，利用复数循环谱共轭对称性 Z_{l,k}[m] = conj(Z_{k,l}[(-m) % P])，
+    # 仅对 d > 0 计算一次通道乘积与第二级 FFT，同时输出 (k, l) 与 (l, k) 两侧结果。
     d_min = max(-(nfft - 1), math.floor(alpha_range[0] * nfft) - 1)
     d_max = min(nfft - 1, math.ceil(alpha_range[1] * nfft) + 1)
-    k_parts: list[torch.Tensor] = []
-    l_parts: list[torch.Tensor] = []
-    for d in range(d_min, d_max + 1):
-        l_start = max(0, -d)
-        l_end = min(nfft, nfft - d)
-        if l_start >= l_end:
-            continue
-        l_diag = torch.arange(l_start, l_end, device=x.device)
-        k_parts.append(l_diag + d)
-        l_parts.append(l_diag)
+    d_pair_max = min(d_max, -d_min)
+    if d_pair_max >= 1:
+        paired_diagonals = list(range(1, d_pair_max + 1))
+        single_diagonals = [
+            d
+            for d in range(d_min, d_max + 1)
+            if not (1 <= abs(d) <= d_pair_max)
+        ]
+    else:
+        paired_diagonals = []
+        single_diagonals = list(range(d_min, d_max + 1))
 
-    if not k_parts:
-        return
-
-    k_all = torch.cat(k_parts)
-    l_all = torch.cat(l_parts)
-
-    # 排除 Nyquist 频点（归一化频率 -0.5）以及中心频率落在 f_range 之外的通道对。
     nyquist = torch.tensor(_FAM_NYQUIST_BIN, device=x.device, dtype=real_dtype)
-    f_mid = 0.5 * (freqs[k_all] + freqs[l_all])
-    valid = (
-        (~torch.isclose(freqs[k_all], nyquist))
-        & (~torch.isclose(freqs[l_all], nyquist))
-        & (f_mid >= f_range[0])
-        & (f_mid <= f_range[1])
-    )
-    k_all = k_all[valid]
-    l_all = l_all[valid]
-    if k_all.numel() == 0:
-        return
-
     scale = frame_count * window_energy
     # 零循环频率容差取 beta 步长与通道步长较小者的一半，兼顾短输入，
     # 同时覆盖 (k == l, beta == 0) 及相邻通道在 beta == -1/nfft 处落到 alpha == 0 的平稳 PSD 点。
     zero_alpha_tol = 0.5 * min(1.0 / (frame_count * hop), 1.0 / nfft)
 
-    # 根据 pair_chunk_size 分批处理频率通道对。
-    for start in range(0, k_all.numel(), pair_chunk_size):
-        k = k_all[start : start + pair_chunk_size]
-        l = l_all[start : start + pair_chunk_size]
-        fk = freqs[k]
-        fl = freqs[l]
-
-        # Step4：将 channelized subblocks 相乘并做 Fourier transform
-        product = x_tilde[:, k] * torch.conj(x_tilde[:, l])
-        z = torch.fft.fft(product.T, dim=1)
-        z = torch.fft.fftshift(z, dim=1)[:, beta_mask]
-        z = z / scale
-
-        f_value = 0.5 * (fk + fl)
-        alpha = (fk - fl)[:, None] + beta[None, :]
-        f = f_value[:, None].expand_as(alpha)
-
-        # Step 5: 将每个 Fourier transform 输出关联到正确的 (f, alpha)
-        mask = torch.abs(f) + 0.5 * torch.abs(alpha) < _PRINCIPAL_DOMAIN_BOUNDARY
-        if exclude_zero_alpha:
-            mask = mask & (torch.abs(alpha) > zero_alpha_tol)
-        if not torch.any(mask):
+    for diagonals, emit_conjugate in (
+        (single_diagonals, False),
+        (paired_diagonals, True),
+    ):
+        k_all, l_all = _collect_diagonal_pairs(
+            diagonals,
+            nfft=nfft,
+            freqs=freqs,
+            f_range=f_range,
+            nyquist=nyquist,
+        )
+        if k_all.numel() == 0:
             continue
-        yield f[mask], alpha[mask], z[mask]
+
+        # 根据 pair_chunk_size 分批处理频率通道对。
+        for start in range(0, k_all.numel(), pair_chunk_size):
+            k = k_all[start : start + pair_chunk_size]
+            l = l_all[start : start + pair_chunk_size]
+            fk = freqs[k]
+            fl = freqs[l]
+
+            # Step4：将 channelized subblocks 相乘并做 Fourier transform
+            product = x_tilde[:, k] * torch.conj(x_tilde[:, l])
+            z_raw = torch.fft.fft(product.T, dim=1)
+
+            f_value = 0.5 * (fk + fl)
+            abs_f = torch.abs(f_value)[:, None]
+            df_kl = (fk - fl)[:, None]
+
+            # Step 5: 将每个 Fourier transform 输出关联到正确的 (f, alpha)
+            z_pos = z_raw[:, beta_pos_idx] / scale
+            alpha_pos = df_kl + beta[None, :]
+            mask_pos = abs_f + 0.5 * torch.abs(alpha_pos) < _PRINCIPAL_DOMAIN_BOUNDARY
+            if exclude_zero_alpha:
+                mask_pos = mask_pos & (torch.abs(alpha_pos) > zero_alpha_tol)
+            if torch.any(mask_pos):
+                f_pos = f_value[:, None].expand_as(alpha_pos)
+                yield f_pos[mask_pos], alpha_pos[mask_pos], z_pos[mask_pos]
+
+            if emit_conjugate:
+                # 复用同一份 FFT 输出共轭对称通道对 (l, k)，省去一半乘积与第二级 FFT。
+                z_neg = torch.conj(z_raw[:, beta_neg_idx]) / scale
+                alpha_neg = -df_kl + beta[None, :]
+                mask_neg = abs_f + 0.5 * torch.abs(alpha_neg) < _PRINCIPAL_DOMAIN_BOUNDARY
+                if exclude_zero_alpha:
+                    mask_neg = mask_neg & (torch.abs(alpha_neg) > zero_alpha_tol)
+                if torch.any(mask_neg):
+                    f_neg = f_value[:, None].expand_as(alpha_neg)
+                    yield f_neg[mask_neg], alpha_neg[mask_neg], z_neg[mask_neg]
 
 
 def compute_fam_grid(

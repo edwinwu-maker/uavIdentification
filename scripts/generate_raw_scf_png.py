@@ -3,7 +3,7 @@
 Usage:
   python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --snrs -10 0 10
   python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --clean
-  python scripts/generate_raw_scf_png.py --data-dir ... --clean --alpha-max 0.2 --fam-nfft 512 --fam-hop 128
+  python scripts/generate_raw_scf_png.py --data-dir ... --clean --alpha-max 0.2 --fam-nfft 1024 --fam-hop 256
   python scripts/generate_raw_scf_png.py --data-dir ... --snrs 0 --device cuda:0 --pair-chunk-size 4096
   python scripts/generate_raw_scf_png.py --data-dir ... --snrs -5 5 --max-files 1 --max-samples-per-file 1
 
