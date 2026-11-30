@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import math
 from typing import Final, Optional
 
 import numpy as np
@@ -79,7 +80,16 @@ def _frame_iq_signal(
         if x.numel() <= nfft:
             num_frames = 1
         else:
-            num_frames = int(np.ceil((x.numel() - nfft) / hop)) + 1
+            full_frames = (x.numel() - nfft) // hop + 1
+            # 当 nfft 可被 hop 整除且完整帧数足够时，向下对齐到 nfft // hop 的整数倍：
+            # 既避免末帧补零，又使 beta = ±1/nfft 精确落在第二级 DFT 频点上，
+            # 防止相邻通道的 alpha = 0 平稳分量向非零 alpha 泄漏旁瓣。
+            if nfft % hop == 0:
+                align = nfft // hop
+                aligned_frames = (full_frames // align) * align
+                num_frames = aligned_frames if aligned_frames > 0 else full_frames
+            else:
+                num_frames = full_frames
 
     total_needed = (num_frames - 1) * hop + nfft
     if x.numel() < total_needed:
@@ -135,6 +145,9 @@ def _iter_fam_point_batches(
     window: str,
     real_dtype: torch.dtype,
     pair_chunk_size: int,
+    f_range: tuple[float, float] = FAM_F_RANGE,
+    alpha_range: tuple[float, float] = FAM_ALPHA_RANGE,
+    exclude_zero_alpha: bool = True,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """分批处理频率通道对，生成供 FAM 网格聚合的 (f, alpha, SCF) 点。
 
@@ -160,24 +173,44 @@ def _iter_fam_point_batches(
     beta_mask = (beta_full >= -beta_limit) & (beta_full < beta_limit)
     beta = beta_full[beta_mask]
 
-    channel = torch.arange(nfft, device=x.device)
+    # 按目标 alpha 范围直接构造对角偏移 d = k - l 的通道对，避免生成无用的全量 nfft×nfft 网格。
+    d_min = max(-(nfft - 1), math.floor(alpha_range[0] * nfft) - 1)
+    d_max = min(nfft - 1, math.ceil(alpha_range[1] * nfft) + 1)
+    k_parts: list[torch.Tensor] = []
+    l_parts: list[torch.Tensor] = []
+    for d in range(d_min, d_max + 1):
+        l_start = max(0, -d)
+        l_end = min(nfft, nfft - d)
+        if l_start >= l_end:
+            continue
+        l_diag = torch.arange(l_start, l_end, device=x.device)
+        k_parts.append(l_diag + d)
+        l_parts.append(l_diag)
 
-    # 枚举并展平所有 FFT 通道索引对 (k, l)，用于计算各通道对的 SCF。
-    k_all, l_all = torch.meshgrid(channel, channel, indexing="ij")
-    # [0, 0, ..., 0, 1, 1, ..., 1, ..., nfft-1, nfft-1, ..., nfft-1]
-    k_all = k_all.reshape(-1)
-    # [0, 1, ..., nfft-1, 0, 1, ..., nfft-1, ..., 0, 1, ..., nfft-1]
-    l_all = l_all.reshape(-1)
+    if not k_parts:
+        return
 
-    # 排除 Nyquist 频点（归一化频率 -0.5），避免主定义域边界附近出现不对称伪影。
+    k_all = torch.cat(k_parts)
+    l_all = torch.cat(l_parts)
+
+    # 排除 Nyquist 频点（归一化频率 -0.5）以及中心频率落在 f_range 之外的通道对。
     nyquist = torch.tensor(_FAM_NYQUIST_BIN, device=x.device, dtype=real_dtype)
-    valid = (~torch.isclose(freqs[k_all], nyquist)) & (
-        ~torch.isclose(freqs[l_all], nyquist)
+    f_mid = 0.5 * (freqs[k_all] + freqs[l_all])
+    valid = (
+        (~torch.isclose(freqs[k_all], nyquist))
+        & (~torch.isclose(freqs[l_all], nyquist))
+        & (f_mid >= f_range[0])
+        & (f_mid <= f_range[1])
     )
     k_all = k_all[valid]
     l_all = l_all[valid]
+    if k_all.numel() == 0:
+        return
 
     scale = frame_count * window_energy
+    # 零循环频率容差取 beta 步长与通道步长较小者的一半，兼顾短输入，
+    # 同时覆盖 (k == l, beta == 0) 及相邻通道在 beta == -1/nfft 处落到 alpha == 0 的平稳 PSD 点。
+    zero_alpha_tol = 0.5 * min(1.0 / (frame_count * hop), 1.0 / nfft)
 
     # 根据 pair_chunk_size 分批处理频率通道对。
     for start in range(0, k_all.numel(), pair_chunk_size):
@@ -198,6 +231,8 @@ def _iter_fam_point_batches(
 
         # Step 5: 将每个 Fourier transform 输出关联到正确的 (f, alpha)
         mask = torch.abs(f) + 0.5 * torch.abs(alpha) < _PRINCIPAL_DOMAIN_BOUNDARY
+        if exclude_zero_alpha:
+            mask = mask & (torch.abs(alpha) > zero_alpha_tol)
         if not torch.any(mask):
             continue
         yield f[mask], alpha[mask], z[mask]
@@ -217,6 +252,7 @@ def compute_fam_grid(
     pair_chunk_size: int = 8192,
     f_range: tuple[float, float] = FAM_F_RANGE,
     alpha_range: tuple[float, float] = FAM_ALPHA_RANGE,
+    exclude_zero_alpha: bool = True,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
     """
     Use FAM to estimate |SCF| and aggregate it into a grid on the torch device.
@@ -255,6 +291,9 @@ def compute_fam_grid(
         window=window,
         real_dtype=real_dtype,
         pair_chunk_size=pair_chunk_size,
+        f_range=f_range,
+        alpha_range=alpha_range,
+        exclude_zero_alpha=exclude_zero_alpha,
     ):
         f_idx = torch.floor((f - f_min) / (f_max - f_min) * (f_bins - 1)).to(
             torch.long

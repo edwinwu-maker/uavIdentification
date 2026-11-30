@@ -2,7 +2,7 @@
 
 Usage:
   python scripts/eval_snr_accuracy_scf.py --split-manifest outputs/splits/full.csv
-  python scripts/eval_snr_accuracy_scf.py --data-dir E:/dataSet/DroneRFa --snrs -10 0 10 --split-manifest outputs/splits/full.csv
+  python scripts/eval_snr_accuracy_scf.py --data-dir E:/dataSet/DroneRFa --snrs -10 0 10 --alpha-max 0.2 --split-manifest outputs/splits/full.csv
   python scripts/eval_snr_accuracy_scf.py --split-manifest outputs/splits/select12.csv \
     --predictions-csv outputs/metrics/select12_scf_predictions.csv \
     --per-file-csv outputs/metrics/select12_scf_per_file.csv
@@ -43,6 +43,10 @@ from src.evaluation.snr_accuracy import (
 from src.models import DroneRFaResNet18
 from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
+    DEFAULT_FAM_HOP,
+    DEFAULT_FAM_NFFT,
+    DEFAULT_SCF_ALPHA_MAX,
+    DEFAULT_SEGMENT_SAMPLES,
     compute_scf,
 )
 from src.training.model_io import load_model
@@ -54,7 +58,6 @@ from src.utils.paths import default_raw_data_dir, model_dir, figures_dir, metric
 
 DEFAULT_SNRS = [-15, -10, -7.5, -5, -2.5, 0, 2.5, 5, 7.5, 10]
 DEFAULT_SAMPLE_LENGTH = 1_000_000
-DEFAULT_SEGMENT_SAMPLES = 262_144
 DEFAULT_SEGMENT_HOP_SAMPLES = None
 DEFAULT_FAM_MERGE = "mean"
 DEFAULT_F_BINS = 257
@@ -91,8 +94,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--f-bins", type=int, default=DEFAULT_F_BINS)
     parser.add_argument("--alpha-bins", type=int, default=DEFAULT_ALPHA_BINS)
     parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE)
-    parser.add_argument("--fam-nfft", type=int, default=256)
-    parser.add_argument("--fam-hop", type=int, default=64)
+    parser.add_argument("--fam-nfft", type=int, default=DEFAULT_FAM_NFFT)
+    parser.add_argument("--fam-hop", type=int, default=DEFAULT_FAM_HOP)
+    parser.add_argument("--alpha-max", type=float, default=DEFAULT_SCF_ALPHA_MAX,
+                        help="Half-width of normalized cyclic frequency range [-alpha_max, alpha_max]")
+    parser.add_argument("--keep-zero-alpha", action="store_true",
+                        help="Keep exact alpha=0 stationary PSD points instead of excluding them")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--max-samples-per-file", type=int, default=None)
@@ -107,6 +114,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exclude-labels", type=int, nargs="*", default=None,
                         help="Original class labels excluded during training")
     args = parser.parse_args(argv)
+    if not (0.0 < args.alpha_max <= 1.0):
+        parser.error("--alpha-max must be in (0, 1]")
     if args.dynamic_range_db <= 0:
         parser.error("--dynamic-range-db must be positive")
 
@@ -218,6 +227,8 @@ def main() -> None:
                             pair_chunk_size=args.pair_chunk_size,
                             fam_nfft=args.fam_nfft,
                             fam_hop=args.fam_hop,
+                            alpha_range=(-args.alpha_max, args.alpha_max),
+                            exclude_zero_alpha=not args.keep_zero_alpha,
                             dynamic_range_db=args.dynamic_range_db,
                         )
                         scf_batch.append(scf)

@@ -2,17 +2,46 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import numpy as np
 import torch
 
-from src.preprocess.fam import FAM_ALPHA_RANGE, FAM_F_RANGE, compute_fam_grid
+from src.preprocess.fam import FAM_F_RANGE, compute_fam_grid
 from src.preprocess.normalization import normalize_zscore
 from src.utils.samples import iter_padded_segments
 
 SUPPORTED_FAM_MERGE_MODES = ("mean", "max")
-DEFAULT_SEGMENT_SAMPLES = 262144
+DEFAULT_SEGMENT_SAMPLES = 1_000_000
+DEFAULT_FAM_NFFT = 512
+DEFAULT_FAM_HOP = 128
+DEFAULT_SCF_ALPHA_MAX = 0.2
+DEFAULT_SCF_ALPHA_RANGE = (-DEFAULT_SCF_ALPHA_MAX, DEFAULT_SCF_ALPHA_MAX)
 DEFAULT_DYNAMIC_RANGE_DB = 50.0
 _PRINCIPAL_DOMAIN_BOUNDARY = 0.5
+
+
+def _iter_scf_segments(
+    x: torch.Tensor,
+    *,
+    segment_samples: int,
+    segment_hop_samples: int,
+) -> Iterator[torch.Tensor]:
+    """迭代用于 SCF 计算的 IQ 分段：满长样本仅取完整段，短样本单段补零。"""
+    total_samples = x.numel()
+    if total_samples == 0:
+        return
+    if total_samples < segment_samples:
+        # 兼容短于单段长度的输入，避免整条样本被直接跳过。
+        yield from iter_padded_segments(
+            x,
+            segment_samples=segment_samples,
+            segment_hop_samples=segment_hop_samples,
+        )
+        return
+    # 舍弃不足一整段的尾部残段，避免大比例补零在时间维形成阶跃截断并向非零 alpha 泄漏旁瓣。
+    for start in range(0, total_samples - segment_samples + 1, segment_hop_samples):
+        yield x[start : start + segment_samples]
 
 
 def _build_principal_domain_mask(
@@ -40,8 +69,10 @@ def _validate_scf_args(
     segment_hop_samples: int | None,
     fam_merge: str,
     dynamic_range_db: float,
+    f_range: tuple[float, float],
+    alpha_range: tuple[float, float],
 ) -> None:
-    """校验 SCF 计算的输入张量、分段参数、合并模式和动态范围。"""
+    """校验 SCF 计算的输入张量、分段参数、合并模式、坐标范围和动态范围。"""
     if not isinstance(x, torch.Tensor):
         raise TypeError("x must be a torch.Tensor")
     if segment_samples <= 0:
@@ -52,6 +83,10 @@ def _validate_scf_args(
         raise ValueError(f"unsupported merge mode: {fam_merge}")
     if dynamic_range_db <= 0:
         raise ValueError("dynamic_range_db must be positive")
+    if f_range[0] >= f_range[1]:
+        raise ValueError("f_range must be strictly increasing")
+    if alpha_range[0] >= alpha_range[1]:
+        raise ValueError("alpha_range must be strictly increasing")
     if x.ndim != 1:
         raise ValueError("x must be a one-dimensional complex IQ sequence")
 
@@ -66,8 +101,11 @@ def compute_scf(
     alpha_bins: int,
     device: str,
     pair_chunk_size: int,
-    fam_nfft: int = 256,
-    fam_hop: int = 64,
+    fam_nfft: int = DEFAULT_FAM_NFFT,
+    fam_hop: int = DEFAULT_FAM_HOP,
+    f_range: tuple[float, float] = FAM_F_RANGE,
+    alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
+    exclude_zero_alpha: bool = True,
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     remove_dc: bool = True,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
@@ -79,6 +117,8 @@ def compute_scf(
         segment_hop_samples=segment_hop_samples,
         fam_merge=fam_merge,
         dynamic_range_db=dynamic_range_db,
+        f_range=f_range,
+        alpha_range=alpha_range,
     )
     if segment_hop_samples is None:
         segment_hop_samples = segment_samples
@@ -91,7 +131,7 @@ def compute_scf(
     f_axis: np.ndarray | None = None        # FAM 网格的频率轴
     alpha_axis: np.ndarray | None = None    # FAM 网格的循环频率轴
 
-    for segment in iter_padded_segments(
+    for segment in _iter_scf_segments(
         x,
         segment_samples=segment_samples,
         segment_hop_samples=segment_hop_samples,
@@ -106,8 +146,9 @@ def compute_scf(
             device=device,
             dtype=torch.complex64,
             pair_chunk_size=pair_chunk_size,
-            f_range=FAM_F_RANGE,
-            alpha_range=FAM_ALPHA_RANGE,
+            f_range=f_range,
+            alpha_range=alpha_range,
+            exclude_zero_alpha=exclude_zero_alpha,
         )
 
         # 按合并模式初始化结果：max 复制首个分段网格，mean 创建零张量用于累加。
@@ -135,13 +176,15 @@ def compute_scf(
     if fam_merge == "mean":
         merged_fam_grid = merged_fam_grid / segment_count
 
-    # 相对峰值 dB 压缩：将 [-dynamic_range_db, 0] dB 映射到 [0, 1]，主定义域外无落点区域保持为 0。
+    # 在 dB 压缩前记录有实际落点的像素，区分“空 bin”与“落到动态范围下限的有效 bin”。
+    populated_mask = merged_fam_grid > 0.0
+
+    # 相对峰值 dB 压缩：将 [-dynamic_range_db, 0] dB 映射到 [0, 1]，无落点区域保持为 0。
     max_value = (
         float(torch.max(merged_fam_grid)) if merged_fam_grid.numel() else 0.0
     )
     if max_value > 0.0:
         floor_ratio = 10.0 ** (-dynamic_range_db / 10.0)
-        valid_mask = merged_fam_grid > 0.0
         relative_mag = torch.clamp(merged_fam_grid / max_value, min=floor_ratio)
         db_normalized = torch.clamp(
             (10.0 * torch.log10(relative_mag) + dynamic_range_db) / dynamic_range_db,
@@ -149,7 +192,7 @@ def compute_scf(
             max=1.0,
         )
         merged_fam_grid = torch.where(
-            valid_mask,
+            populated_mask,
             db_normalized,
             torch.zeros_like(merged_fam_grid),
         )
@@ -158,9 +201,10 @@ def compute_scf(
     alpha_axis_f32 = alpha_axis.astype(np.float32)
     # unsqueeze(0)：在最前面增加通道维度，使形状从 (alpha_bins, f_bins) 变为 (1, alpha_bins, f_bins)。
     scf = merged_fam_grid.unsqueeze(0).to(dtype=torch.float32)
-    # 仅在主定义域内做 z-score 标准化，避免主定义域外零值拉偏均值与标准差。
-    valid_mask = _build_principal_domain_mask(
+    # 仅在主定义域内有实际落点的像素上做 z-score 标准化，避免域外零值和空 bin 拉偏均值与标准差。
+    principal_mask = _build_principal_domain_mask(
         f_axis_f32, alpha_axis_f32, device=scf.device
     )
+    valid_mask = principal_mask & populated_mask
     scf = normalize_zscore(scf, valid_mask=valid_mask)
     return scf, f_axis_f32, alpha_axis_f32

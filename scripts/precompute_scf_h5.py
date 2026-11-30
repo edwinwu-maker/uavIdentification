@@ -7,11 +7,11 @@ Usage:
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-samples-per-file 1
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device mps
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device cuda:0 --pair-chunk-size 4096
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 64 --fam-hop 16
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 512 --fam-hop 128 --alpha-max 0.2
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --include-labels 0 2 3 4 --files-per-class 12
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --snr-min -5 --snr-max 15 --noise-seed 42
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --clean
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --clean --keep-zero-alpha
 """
 
 from __future__ import annotations
@@ -32,6 +32,10 @@ from tqdm import tqdm
 from src.data.drone_rfa_io import count_iq_samples, parse_label, read_iq_samples, rf_channels_from_filename
 from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
+    DEFAULT_FAM_HOP,
+    DEFAULT_FAM_NFFT,
+    DEFAULT_SCF_ALPHA_MAX,
+    DEFAULT_SCF_ALPHA_RANGE,
     DEFAULT_SEGMENT_SAMPLES,
     SUPPORTED_FAM_MERGE_MODES,
     compute_scf,
@@ -68,10 +72,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Hop size between internal FAM segments. Defaults to --segment-samples")
     parser.add_argument("--fam-merge", choices=SUPPORTED_FAM_MERGE_MODES, default="mean",
                         help="How to merge segmented FAM grids: mean or max")
-    parser.add_argument("--fam-nfft", type=int, default=256,
+    parser.add_argument("--fam-nfft", type=int, default=DEFAULT_FAM_NFFT,
                         help="FAM FFT size")
-    parser.add_argument("--fam-hop", type=int, default=64,
+    parser.add_argument("--fam-hop", type=int, default=DEFAULT_FAM_HOP,
                         help="FAM hop size")
+    parser.add_argument("--alpha-max", type=float, default=DEFAULT_SCF_ALPHA_MAX,
+                        help="Half-width of normalized cyclic frequency range [-alpha_max, alpha_max]")
+    parser.add_argument("--keep-zero-alpha", action="store_true",
+                        help="Keep exact alpha=0 stationary PSD points instead of excluding them")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--f-bins", type=int, default=F_BINS,
@@ -111,6 +119,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
 
     # 转换前校验噪声范围与互斥选项，避免无效配置进入文件处理。
+    if not (0.0 < args.alpha_max <= 1.0):
+        parser.error("--alpha-max must be in (0, 1]")
     if args.dynamic_range_db <= 0:
         parser.error("--dynamic-range-db must be positive")
     if args.snr_min > args.snr_max:
@@ -139,8 +149,10 @@ def process_one_mat(
     device: str,
     pair_chunk_size: int,
     max_samples_per_file: int | None,
-    fam_nfft: int = 256,
-    fam_hop: int = 64,
+    fam_nfft: int = DEFAULT_FAM_NFFT,
+    fam_hop: int = DEFAULT_FAM_HOP,
+    alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
+    exclude_zero_alpha: bool = True,
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     noise_profile: str = "random",
     snr_min: float = -5.0,
@@ -197,11 +209,16 @@ def process_one_mat(
             h5f.create_dataset("rf_channel", shape=(num_samples,), dtype="i1")
             h5f.create_dataset("augmentation_variant", shape=(num_samples,), dtype="S16")
             h5f.attrs["noise_profile"] = "clean" if noise_profile == "clean" else noise_profile
+            h5f.attrs["segment_samples"] = int(segment_samples)
+            h5f.attrs["fam_nfft"] = int(fam_nfft)
+            h5f.attrs["fam_hop"] = int(fam_hop)
+            h5f.attrs["alpha_range"] = np.asarray(alpha_range, dtype=np.float32)
+            h5f.attrs["exclude_zero_alpha"] = bool(exclude_zero_alpha)
             h5f.attrs["dynamic_range_db"] = float(dynamic_range_db)
             h5f.attrs["normalization"] = "db_principal_zscore"
 
             f_axis = np.linspace(-0.5, 0.5, f_bins, dtype=np.float32)
-            alpha_axis = np.linspace(-1.0, 1.0, alpha_bins, dtype=np.float32)
+            alpha_axis = np.linspace(alpha_range[0], alpha_range[1], alpha_bins, dtype=np.float32)
             channel_offset = 0
             for rf_channel, num_source_samples in channel_sample_counts.items():
                 for sample_idx in tqdm(
@@ -260,6 +277,8 @@ def process_one_mat(
                             pair_chunk_size=pair_chunk_size,
                             fam_nfft=fam_nfft,
                             fam_hop=fam_hop,
+                            alpha_range=alpha_range,
+                            exclude_zero_alpha=exclude_zero_alpha,
                             dynamic_range_db=dynamic_range_db,
                         )
                         # 按 RF 通道分组，组内以源样本、增强版本的顺序保存。
@@ -318,6 +337,8 @@ def main() -> None:
             "alpha_bins": args.alpha_bins,
             "fam_nfft": args.fam_nfft,
             "fam_hop": args.fam_hop,
+            "alpha_range": (-args.alpha_max, args.alpha_max),
+            "exclude_zero_alpha": not args.keep_zero_alpha,
             "dynamic_range_db": args.dynamic_range_db,
             "device": args.device,
             "pair_chunk_size": args.pair_chunk_size,
