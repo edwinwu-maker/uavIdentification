@@ -11,7 +11,6 @@ from src.preprocess.fam import FAM_F_RANGE, compute_fam_grid
 from src.preprocess.normalization import normalize_zscore
 from src.utils.samples import iter_padded_segments
 
-SUPPORTED_FAM_MERGE_MODES = ("mean", "max")
 DEFAULT_SEGMENT_SAMPLES = 1_000_000
 DEFAULT_FAM_NFFT = 512
 DEFAULT_FAM_HOP = 128
@@ -67,20 +66,17 @@ def _validate_scf_args(
     *,
     segment_samples: int,
     segment_hop_samples: int | None,
-    fam_merge: str,
     dynamic_range_db: float,
     f_range: tuple[float, float],
     alpha_range: tuple[float, float],
 ) -> None:
-    """校验 SCF 计算的输入张量、分段参数、合并模式、坐标范围和动态范围。"""
+    """校验 SCF 计算的输入张量、分段参数、坐标范围和动态范围。"""
     if not isinstance(x, torch.Tensor):
         raise TypeError("x must be a torch.Tensor")
     if segment_samples <= 0:
         raise ValueError("segment_samples must be positive")
     if segment_hop_samples is not None and segment_hop_samples <= 0:
         raise ValueError("segment_hop_samples must be positive")
-    if fam_merge not in SUPPORTED_FAM_MERGE_MODES:
-        raise ValueError(f"unsupported merge mode: {fam_merge}")
     if dynamic_range_db <= 0:
         raise ValueError("dynamic_range_db must be positive")
     if f_range[0] >= f_range[1]:
@@ -96,7 +92,6 @@ def compute_scf(
     *,
     segment_samples: int,
     segment_hop_samples: int | None,
-    fam_merge: str,
     f_bins: int,
     alpha_bins: int,
     device: str,
@@ -109,13 +104,12 @@ def compute_scf(
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     remove_dc: bool = True,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
-    """计算单通道复数 IQ 序列的 SCF 矩阵及其坐标轴（含 dB 压缩与主定义域 z-score 标准化）。"""
+    """计算单通道复数 IQ 序列的 SCF 矩阵及其坐标轴（跨分段均值、dB 压缩与主定义域 z-score 标准化）。"""
 
     _validate_scf_args(
         x,
         segment_samples=segment_samples,
         segment_hop_samples=segment_hop_samples,
-        fam_merge=fam_merge,
         dynamic_range_db=dynamic_range_db,
         f_range=f_range,
         alpha_range=alpha_range,
@@ -126,7 +120,7 @@ def compute_scf(
         # 去除 IQ 直流偏置，避免 (f=0, alpha=0) 尖峰抬高全局峰值并压扁其余循环谱特征。
         x = x - x.mean()
 
-    merged_fam_grid: torch.Tensor | None = None  # 所有分段 FAM 网格的合并结果
+    merged_fam_grid: torch.Tensor | None = None  # 所有分段 FAM 网格的累加结果
     segment_count = 0                       # 已处理的信号分段数量
     f_axis: np.ndarray | None = None        # FAM 网格的频率轴
     alpha_axis: np.ndarray | None = None    # FAM 网格的循环频率轴
@@ -151,16 +145,9 @@ def compute_scf(
             exclude_zero_alpha=exclude_zero_alpha,
         )
 
-        # 按合并模式初始化结果：max 复制首个分段网格，mean 创建零张量用于累加。
+        # 逐段累加 FAM 网格，后续取跨分段均值以抑制噪声方差。
         if merged_fam_grid is None:
-            merged_fam_grid = (
-                segment_fam_grid.clone()
-                if fam_merge == "max"
-                else torch.zeros_like(segment_fam_grid)
-            )
-
-        if fam_merge == "max":
-            merged_fam_grid = torch.maximum(merged_fam_grid, segment_fam_grid)
+            merged_fam_grid = segment_fam_grid.clone()
         else:
             merged_fam_grid += segment_fam_grid
         segment_count += 1
@@ -173,8 +160,7 @@ def compute_scf(
     ):
         raise ValueError("input signal is empty")
 
-    if fam_merge == "mean":
-        merged_fam_grid = merged_fam_grid / segment_count
+    merged_fam_grid = merged_fam_grid / segment_count
 
     # 在 dB 压缩前记录有实际落点的像素，区分“空 bin”与“落到动态范围下限的有效 bin”。
     populated_mask = merged_fam_grid > 0.0

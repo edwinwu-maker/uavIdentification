@@ -59,7 +59,6 @@ from src.utils.paths import default_raw_data_dir, model_dir, figures_dir, metric
 DEFAULT_SNRS = [-15, -10, -7.5, -5, -2.5, 0, 2.5, 5, 7.5, 10]
 DEFAULT_SAMPLE_LENGTH = 1_000_000
 DEFAULT_SEGMENT_HOP_SAMPLES = None
-DEFAULT_FAM_MERGE = "mean"
 DEFAULT_F_BINS = 257
 DEFAULT_ALPHA_BINS = 257
 DEFAULT_PAIR_CHUNK_SIZE = 8192
@@ -90,7 +89,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH)
     parser.add_argument("--segment-samples", type=int, default=DEFAULT_SEGMENT_SAMPLES)
     parser.add_argument("--segment-hop-samples", type=int, default=DEFAULT_SEGMENT_HOP_SAMPLES)
-    parser.add_argument("--fam-merge", type=str, default=DEFAULT_FAM_MERGE, choices=("mean", "max"))
     parser.add_argument("--f-bins", type=int, default=DEFAULT_F_BINS)
     parser.add_argument("--alpha-bins", type=int, default=DEFAULT_ALPHA_BINS)
     parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE)
@@ -220,7 +218,6 @@ def main() -> None:
                             signal,
                             segment_samples=args.segment_samples,
                             segment_hop_samples=args.segment_hop_samples,
-                            fam_merge=args.fam_merge,
                             f_bins=args.f_bins,
                             alpha_bins=args.alpha_bins,
                             device=args.device,

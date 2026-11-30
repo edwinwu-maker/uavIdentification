@@ -37,7 +37,6 @@ from src.preprocess.scf import (
     DEFAULT_SCF_ALPHA_MAX,
     DEFAULT_SCF_ALPHA_RANGE,
     DEFAULT_SEGMENT_SAMPLES,
-    SUPPORTED_FAM_MERGE_MODES,
     compute_scf,
 )
 from src.preprocess.h5_precompute import run_precompute_batch
@@ -70,8 +69,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Number of IQ samples per internal FAM segment")
     parser.add_argument("--segment-hop-samples", type=int, default=None,
                         help="Hop size between internal FAM segments. Defaults to --segment-samples")
-    parser.add_argument("--fam-merge", choices=SUPPORTED_FAM_MERGE_MODES, default="mean",
-                        help="How to merge segmented FAM grids: mean or max")
     parser.add_argument("--fam-nfft", type=int, default=DEFAULT_FAM_NFFT,
                         help="FAM FFT size")
     parser.add_argument("--fam-hop", type=int, default=DEFAULT_FAM_HOP,
@@ -143,7 +140,6 @@ def process_one_mat(
     sample_length: int,
     segment_samples: int,
     segment_hop_samples: int | None,
-    fam_merge: str,
     f_bins: int,
     alpha_bins: int,
     device: str,
@@ -270,7 +266,6 @@ def process_one_mat(
                             signal,
                             segment_samples=segment_samples,
                             segment_hop_samples=segment_hop_samples,
-                            fam_merge=fam_merge,
                             f_bins=f_bins,
                             alpha_bins=alpha_bins,
                             device=device,
@@ -332,7 +327,6 @@ def main() -> None:
             "sample_length": args.sample_length,
             "segment_samples": args.segment_samples,
             "segment_hop_samples": args.segment_hop_samples,
-            "fam_merge": args.fam_merge,
             "f_bins": args.f_bins,
             "alpha_bins": args.alpha_bins,
             "fam_nfft": args.fam_nfft,

@@ -42,7 +42,6 @@ from src.preprocess.scf import (
     DEFAULT_SCF_ALPHA_MAX,
     DEFAULT_SCF_ALPHA_RANGE,
     DEFAULT_SEGMENT_SAMPLES,
-    SUPPORTED_FAM_MERGE_MODES,
     compute_scf,
 )
 from src.preprocess.random_snr_awgn import add_random_snr_awgn_with_snr
@@ -68,7 +67,6 @@ def process_one_mat(
     sample_length: int,
     segment_samples: int,
     segment_hop_samples: int | None,
-    fam_merge: str,
     fam_nfft: int,
     fam_hop: int,
     alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
@@ -131,7 +129,7 @@ def process_one_mat(
                         # 单样本 IQ (1, 1, L) 取为一维信号，供分段 FAM 计算与 dB 压缩。
                         scf, f_axis, alpha_axis = compute_scf(
                             variant_iq[0, 0, :], segment_samples=segment_samples,
-                            segment_hop_samples=segment_hop_samples, fam_merge=fam_merge,
+                            segment_hop_samples=segment_hop_samples,
                             f_bins=f_bins, alpha_bins=alpha_bins, device=device,
                             pair_chunk_size=pair_chunk_size, fam_nfft=fam_nfft, fam_hop=fam_hop,
                             alpha_range=alpha_range, exclude_zero_alpha=exclude_zero_alpha,
@@ -180,8 +178,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Number of IQ samples per internal FAM segment")
     parser.add_argument("--segment-hop-samples", type=int, default=None,
                         help="Hop between FAM segments (default: --segment-samples)")
-    parser.add_argument("--fam-merge", choices=SUPPORTED_FAM_MERGE_MODES, default="mean",
-                        help="How to merge segmented FAM grids")
     parser.add_argument("--fam-nfft", type=int, default=FAM_NFFT,
                         help="FAM FFT size")
     parser.add_argument("--fam-hop", type=int, default=FAM_HOP,
@@ -252,7 +248,6 @@ def main() -> None:
             sample_length=args.sample_length,
             segment_samples=args.segment_samples,
             segment_hop_samples=args.segment_hop_samples,
-            fam_merge=args.fam_merge,
             fam_nfft=args.fam_nfft,
             fam_hop=args.fam_hop,
             alpha_range=(-args.alpha_max, args.alpha_max),
