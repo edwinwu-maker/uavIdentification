@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 import math
-from typing import Final, Optional
+from typing import Final, Literal, Optional
 
 import numpy as np
 import torch
@@ -22,6 +22,7 @@ FAM_ALPHA_RANGE: Final[tuple[float, float]] = (-1.0, 1.0)
 
 _PRINCIPAL_DOMAIN_BOUNDARY: Final[float] = 0.5
 _FAM_NYQUIST_BIN: Final[float] = -0.5
+_VALID_AGGREGATIONS: Final[tuple[str, str]] = ("max", "coherent_mean")
 
 
 def _validate_fam_grid_args(
@@ -35,6 +36,7 @@ def _validate_fam_grid_args(
     pair_chunk_size: int,
     f_range: tuple[float, float],
     alpha_range: tuple[float, float],
+    aggregation: str,
 ) -> None:
     """统一校验 FAM 网格计算的输入张量、正整数参数和坐标范围。"""
     if not isinstance(x, torch.Tensor):
@@ -57,6 +59,10 @@ def _validate_fam_grid_args(
         raise ValueError("f_range must be strictly increasing")
     if alpha_range[0] >= alpha_range[1]:
         raise ValueError("alpha_range must be strictly increasing")
+    if aggregation not in _VALID_AGGREGATIONS:
+        raise ValueError(
+            f"aggregation must be one of {_VALID_AGGREGATIONS}, got {aggregation!r}"
+        )
 
 
 def _frame_iq_signal(
@@ -431,9 +437,13 @@ def compute_fam_grid(
     f_range: tuple[float, float] = FAM_F_RANGE,
     alpha_range: tuple[float, float] = FAM_ALPHA_RANGE,
     exclude_zero_alpha: bool = True,
+    aggregation: Literal["max", "coherent_mean"] = "max",
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
-    """
-    Use FAM to estimate |SCF| and aggregate it into a grid on the torch device.
+    """使用 FAM 估计 |SCF| 并聚合到二维 (alpha, f) 网格。
+
+    aggregation 支持两种 bin 内聚合方式：
+    - "max"（默认）：取 bin 内最大幅值 max(|z|)，避免窄谱峰在宽 bin 内被平均稀释或相位抵消。
+    - "coherent_mean"：取 bin 内复数相干均值幅值 |mean(z)|。
     """
 
     _validate_fam_grid_args(
@@ -446,16 +456,25 @@ def compute_fam_grid(
         pair_chunk_size=pair_chunk_size,
         f_range=f_range,
         alpha_range=alpha_range,
+        aggregation=aggregation,
     )
 
     resolved_device = resolve_device(device)
     real_dtype = get_real_dtype(dtype)
     grid_size = alpha_bins * f_bins
+    use_max = aggregation == "max"
 
-    # 累计每个网格 bin 的复数 SCF 实部/虚部总和及落点数量（拆实虚部累加，兼容 CPU/CUDA/MPS）。
-    bin_real_sum = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
-    bin_imag_sum = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
-    bin_point_count = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
+    # 初始化展平的 SCF 幅值网格，空 bin 保持为零。
+    scf_magnitude_grid = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
+    if use_max:
+        bin_real_sum: Optional[torch.Tensor] = None
+        bin_imag_sum: Optional[torch.Tensor] = None
+        bin_point_count: Optional[torch.Tensor] = None
+    else:
+        # 累计每个网格 bin 的复数 SCF 实部/虚部总和及落点数量（拆实虚部累加，兼容 CPU/CUDA/MPS）。
+        bin_real_sum = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
+        bin_imag_sum = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
+        bin_point_count = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
 
     x_tensor = x.to(device=resolved_device, dtype=dtype)
     x_tilde, freqs, window_energy = _channelize_iq_signal(
@@ -494,12 +513,15 @@ def compute_fam_grid(
         l = torch.as_tensor(l_np, dtype=torch.long, device=resolved_device)
         f_idx_batch = torch.as_tensor(f_idx_np, dtype=torch.long, device=resolved_device)
 
-        # Step4：对打包后的通道对整批做复数乘积与第二级 FFT，并用零拷贝实数视图做切片归约。
+        # Step4：对打包后的通道对整批做复数乘积与第二级 FFT，并准备切片归约输入。
         product = x_tilde[:, k] * torch.conj(x_tilde[:, l])
         z_raw = torch.fft.fft(product.T, dim=1)
-        z_ri = torch.view_as_real(z_raw)
+        # max 模式只需幅值 |z|（对共轭侧 |conj(z)| == |z| 同样成立）；相干均值模式用零拷贝实虚视图。
+        z_mag = torch.abs(z_raw) if use_max else None
+        z_ri = None if use_max else torch.view_as_real(z_raw)
 
         batch_flat_idx: list[torch.Tensor] = []
+        batch_max: list[torch.Tensor] = []
         batch_real: list[torch.Tensor] = []
         batch_imag: list[torch.Tensor] = []
         batch_count: list[torch.Tensor] = []
@@ -517,20 +539,32 @@ def compute_fam_grid(
                     interior_pos = np.flatnonzero(interior)
                     i0 = int(interior_pos[0])
                     i1 = int(interior_pos[-1]) + 1
-                    sum_ri = z_ri[
-                        row_start + i0 : row_start + i1, s.col_start : s.col_end, :
-                    ].sum(dim=1)
                     batch_flat_idx.append(s.a_idx * f_bins + f_idx_sub[i0:i1])
-                    batch_real.append(sum_ri[:, 0])
-                    batch_imag.append(-sum_ri[:, 1] if s.conjugate else sum_ri[:, 1])
-                    batch_count.append(
-                        torch.full(
-                            (i1 - i0,),
-                            float(s.col_end - s.col_start),
-                            device=resolved_device,
-                            dtype=real_dtype,
+                    if use_max:
+                        assert z_mag is not None
+                        batch_max.append(
+                            z_mag[
+                                row_start + i0 : row_start + i1,
+                                s.col_start : s.col_end,
+                            ].amax(dim=1)
                         )
-                    )
+                    else:
+                        assert z_ri is not None
+                        sum_ri = z_ri[
+                            row_start + i0 : row_start + i1, s.col_start : s.col_end, :
+                        ].sum(dim=1)
+                        batch_real.append(sum_ri[:, 0])
+                        batch_imag.append(
+                            -sum_ri[:, 1] if s.conjugate else sum_ri[:, 1]
+                        )
+                        batch_count.append(
+                            torch.full(
+                                (i1 - i0,),
+                                float(s.col_end - s.col_start),
+                                device=resolved_device,
+                                dtype=real_dtype,
+                            )
+                        )
 
                 boundary_pos = np.flatnonzero(
                     (~interior) & ((abs_f_sub + half * min_a) < boundary)
@@ -552,32 +586,53 @@ def compute_fam_grid(
                     b_mask = (
                         abs_f_b[:, None] + 0.5 * abs_a_b[None, :]
                     ) < _PRINCIPAL_DOMAIN_BOUNDARY
-                    b_weights = b_mask.to(real_dtype)
-                    b_slice = z_ri[b_rows, s.col_start : s.col_end, :]
-                    sum_ri = (b_slice * b_weights[..., None]).sum(dim=1)
                     batch_flat_idx.append(s.a_idx * f_bins + f_idx_sub[b_local])
-                    batch_real.append(sum_ri[:, 0])
-                    batch_imag.append(-sum_ri[:, 1] if s.conjugate else sum_ri[:, 1])
-                    batch_count.append(b_weights.sum(dim=1))
+                    if use_max:
+                        assert z_mag is not None
+                        b_slice = z_mag[b_rows, s.col_start : s.col_end]
+                        batch_max.append(b_slice.masked_fill(~b_mask, 0.0).amax(dim=1))
+                    else:
+                        assert z_ri is not None
+                        b_weights = b_mask.to(real_dtype)
+                        b_slice = z_ri[b_rows, s.col_start : s.col_end, :]
+                        sum_ri = (b_slice * b_weights[..., None]).sum(dim=1)
+                        batch_real.append(sum_ri[:, 0])
+                        batch_imag.append(
+                            -sum_ri[:, 1] if s.conjugate else sum_ri[:, 1]
+                        )
+                        batch_count.append(b_weights.sum(dim=1))
 
         if not batch_flat_idx:
             continue
 
-        # 整批合并后统一除以 scale 并执行一次 scatter_add_，兼顾防溢出与最少 kernel 启动次数。
+        # 整批合并后统一除以 scale 并执行一次 scatter 归约，兼顾防溢出与最少 kernel 启动次数。
         flat_idx = torch.cat(batch_flat_idx)
-        bin_real_sum.scatter_add_(0, flat_idx, torch.cat(batch_real) / scale)
-        bin_imag_sum.scatter_add_(0, flat_idx, torch.cat(batch_imag) / scale)
-        bin_point_count.scatter_add_(0, flat_idx, torch.cat(batch_count))
+        if use_max:
+            scf_magnitude_grid.scatter_reduce_(
+                0,
+                flat_idx,
+                torch.cat(batch_max) / scale,
+                reduce="amax",
+                include_self=True,
+            )
+        else:
+            assert bin_real_sum is not None
+            assert bin_imag_sum is not None
+            assert bin_point_count is not None
+            bin_real_sum.scatter_add_(0, flat_idx, torch.cat(batch_real) / scale)
+            bin_imag_sum.scatter_add_(0, flat_idx, torch.cat(batch_imag) / scale)
+            bin_point_count.scatter_add_(0, flat_idx, torch.cat(batch_count))
 
-    # 初始化展平的 SCF 幅值网格，空 bin 保持为零。
-    scf_magnitude_grid = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
-    # 标记至少包含一个 FAM 点的非空 bin。
-    count_mask = bin_point_count > 0
-    # 先对复数累加和取模再除以落点数（即 |mean(z)|），避免除零。
-    scf_magnitude_grid[count_mask] = (
-        torch.hypot(bin_real_sum[count_mask], bin_imag_sum[count_mask])
-        / bin_point_count[count_mask]
-    )
+    if not use_max:
+        assert bin_real_sum is not None
+        assert bin_imag_sum is not None
+        assert bin_point_count is not None
+        # 标记至少包含一个 FAM 点的非空 bin，先对复数累加和取模再除以落点数（即 |mean(z)|），避免除零。
+        count_mask = bin_point_count > 0
+        scf_magnitude_grid[count_mask] = (
+            torch.hypot(bin_real_sum[count_mask], bin_imag_sum[count_mask])
+            / bin_point_count[count_mask]
+        )
     # 恢复为 (alpha, f) 二维网格。
     scf_magnitude_grid = scf_magnitude_grid.reshape(alpha_bins, f_bins)
 
