@@ -1,7 +1,10 @@
 """Evaluate SCF ResNet robustness under synthetic SNR levels.
 
 Usage:
-  python scripts/eval_snr_accuracy_scf.py --split-manifest outputs/splits/full.csv
+  python scripts/eval_snr_accuracy_scf.py --split-manifest outputs/splits/full.csv \
+    --model-path outputs/models/scf_100ms.pth --snrs -15 -10 \
+    --output-csv outputs/metrics/scf_100ms.csv --output-png outputs/figures/scf_100ms.png \
+    --output-cm-prefix scf_100ms_cm
   python scripts/eval_snr_accuracy_scf.py --data-dir E:/dataSet/DroneRFa --snrs -10 0 10 --alpha-max 0.2 --split-manifest outputs/splits/full.csv
   python scripts/eval_snr_accuracy_scf.py --split-manifest outputs/splits/select12.csv \
     --predictions-csv outputs/metrics/select12_scf_predictions.csv \
@@ -45,8 +48,9 @@ from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_FAM_HOP,
     DEFAULT_FAM_NFFT,
+    DEFAULT_PAIR_CHUNK_SIZE,
+    DEFAULT_SAMPLE_LENGTH,
     DEFAULT_SCF_ALPHA_MAX,
-    DEFAULT_SEGMENT_SAMPLES,
     compute_scf,
 )
 from src.training.model_io import load_model
@@ -57,11 +61,9 @@ from src.utils.logger import logger
 from src.utils.paths import default_raw_data_dir, model_dir, figures_dir, metrics_dir
 
 DEFAULT_SNRS = [-15, -10, -7.5, -5, -2.5, 0, 2.5, 5, 7.5, 10]
-DEFAULT_SAMPLE_LENGTH = 1_000_000
 DEFAULT_SEGMENT_HOP_SAMPLES = None
 DEFAULT_F_BINS = 257
 DEFAULT_ALPHA_BINS = 257
-DEFAULT_PAIR_CHUNK_SIZE = 8192
 DEFAULT_BATCH_SIZE = 1
 DEFAULT_SEED = 42
 DEFAULT_MODEL_NAME = "best_scf_16class_model.pth"
@@ -86,12 +88,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Device, e.g. 'cuda:0', 'mps', or 'cpu'")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--snrs", type=float, nargs="+", default=DEFAULT_SNRS)
-    parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH)
-    parser.add_argument("--segment-samples", type=int, default=DEFAULT_SEGMENT_SAMPLES)
+    parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH,
+                        help="Number of IQ points per SCF sample (default: %(default)s, 100 ms at 100 MHz)")
+    parser.add_argument("--segment-samples", type=int, default=None,
+                        help="IQ points per FAM segment (default: full --sample-length)")
     parser.add_argument("--segment-hop-samples", type=int, default=DEFAULT_SEGMENT_HOP_SAMPLES)
     parser.add_argument("--f-bins", type=int, default=DEFAULT_F_BINS)
     parser.add_argument("--alpha-bins", type=int, default=DEFAULT_ALPHA_BINS)
-    parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE)
+    parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE,
+                        help="Number of (k, l) channel pairs per torch batch (default: %(default)s)")
     parser.add_argument("--fam-nfft", type=int, default=DEFAULT_FAM_NFFT)
     parser.add_argument("--fam-hop", type=int, default=DEFAULT_FAM_HOP)
     parser.add_argument("--alpha-max", type=float, default=DEFAULT_SCF_ALPHA_MAX,
@@ -112,6 +117,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exclude-labels", type=int, nargs="*", default=None,
                         help="Original class labels excluded during training")
     args = parser.parse_args(argv)
+    if args.segment_samples is None:
+        args.segment_samples = args.sample_length
     if not (0.0 < args.alpha_max <= 1.0):
         parser.error("--alpha-max must be in (0, 1]")
     if args.dynamic_range_db <= 0:

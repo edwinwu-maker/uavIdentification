@@ -119,11 +119,26 @@ python scripts/precompute_stft_h5.py \
 
 ### 预计算 SCF/FAM 特征
 
+预计算、原始 IQ 绘图和固定 SNR 评估默认每条读取 10,000,000 点，在 100 MHz 下对应 100 ms。省略 `--segment-samples` 时，整条样本做一次 FAM；每批处理 512 对频率通道。
+
 ```bash
 python scripts/precompute_scf_h5.py \
   --data-dir ~/Desktop/dataset/droneRFa \
-  --output-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 \
+  --output-dir ~/Desktop/dataset/scf_100ms_h5 \
   --device mps
+```
+
+同一批 100 ms 样本上，10 ms 分段平均基线使用 `--segment-samples 1000000`，约 84 ms 对照使用 `--segment-samples 8388608`（取前 2²³ 点）。复现旧版绘图或评估的 10 ms 输入时使用 `--sample-length 1000000`。
+
+对照实验为每组指定独立的 H5 目录、模型文件和评估输出。训练共用同一文件级划分，固定 SNR 评估使用与对应预计算一致的段长。例如，100 ms 组使用：
+
+```bash
+python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/scf_100ms_h5 \
+  --split-manifest outputs/splits/full_16class_seed42.csv --model-path outputs/models/scf_100ms.pth
+python scripts/eval_snr_accuracy_scf.py --model-path outputs/models/scf_100ms.pth \
+  --split-manifest outputs/splits/full_16class_seed42.csv --snrs -15 -10 \
+  --output-csv outputs/metrics/scf_100ms.csv --output-png outputs/figures/scf_100ms.png \
+  --output-cm-prefix scf_100ms_cm
 ```
 
 ### 生成特征图片

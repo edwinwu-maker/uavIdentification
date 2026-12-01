@@ -1,7 +1,7 @@
 """Generate single-channel SCF/FAM PNGs directly from raw DroneRFa IQ files.
 
 Usage:
-  python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --snrs -10 0 10
+  python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --snrs -15 -10 --save-root ~/Desktop/dataset/scf_100ms_png
   python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --clean
   python scripts/generate_raw_scf_png.py --data-dir ... --clean --alpha-max 0.2 --fam-nfft 1024 --fam-hop 256
   python scripts/generate_raw_scf_png.py --data-dir ... --snrs 0 --device cuda:0 --pair-chunk-size 4096
@@ -39,9 +39,10 @@ from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_FAM_HOP,
     DEFAULT_FAM_NFFT,
+    DEFAULT_PAIR_CHUNK_SIZE,
+    DEFAULT_SAMPLE_LENGTH,
     DEFAULT_SCF_ALPHA_MAX,
     DEFAULT_SCF_ALPHA_RANGE,
-    DEFAULT_SEGMENT_SAMPLES,
     compute_scf,
 )
 from src.preprocess.random_snr_awgn import add_random_snr_awgn_with_snr
@@ -51,7 +52,6 @@ from src.utils.logger import logger
 from src.utils.paths import build_raw_sample_png_path, default_raw_data_dir
 from src.utils.plot import ScfSamplePlotter
 
-SAMPLE_LENGTH = 1_000_000
 F_BINS = 257
 ALPHA_BINS = 257
 FAM_NFFT = DEFAULT_FAM_NFFT
@@ -172,10 +172,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              help="Use the selected raw IQ channel without adding AWGN")
     parser.add_argument("--save-root", type=str, default=None,
                         help="Output root (default: <data-dir-parent>/DroneRFa_scf_snr_png)")
-    parser.add_argument("--sample-length", type=int, default=SAMPLE_LENGTH,
-                        help="Number of IQ points per SCF sample")
-    parser.add_argument("--segment-samples", type=int, default=DEFAULT_SEGMENT_SAMPLES,
-                        help="Number of IQ samples per internal FAM segment")
+    parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH,
+                        help="Number of IQ points per SCF sample (default: %(default)s, 100 ms at 100 MHz)")
+    parser.add_argument("--segment-samples", type=int, default=None,
+                        help="IQ points per FAM segment (default: full --sample-length)")
     parser.add_argument("--segment-hop-samples", type=int, default=None,
                         help="Hop between FAM segments (default: --segment-samples)")
     parser.add_argument("--fam-nfft", type=int, default=FAM_NFFT,
@@ -194,8 +194,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Number of cyclic-frequency bins in the SCF grid")
     parser.add_argument("--device", type=str, default=default_device(),
                         help='FAM compute device: "cpu", "cuda:0", or "mps"')
-    parser.add_argument("--pair-chunk-size", type=int, default=8192,
-                        help="Number of (k, l) channel pairs per torch batch")
+    parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE,
+                        help="Number of (k, l) channel pairs per torch batch (default: %(default)s)")
     parser.add_argument("--max-files", type=int, default=None,
                         help="Process at most this many .mat files")
     parser.add_argument("--max-samples-per-file", type=int, default=None,
@@ -203,6 +203,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--noise-seed", type=int, default=42,
                         help="Seed for deterministic AWGN")
     args = parser.parse_args(argv)
+    if args.segment_samples is None:
+        args.segment_samples = args.sample_length
     if not (0.0 < args.alpha_max <= 1.0):
         parser.error("--alpha-max must be in (0, 1]")
     if args.dynamic_range_db <= 0:

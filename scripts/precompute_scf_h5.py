@@ -1,8 +1,8 @@
 """Convert DroneRFa .mat IQ files to pre-computed SCF/FAM .h5 files.
 
 Usage:
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/droneRFa/scf_h5
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/scf_100ms_h5
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --segment-samples 1000000 --output-dir ~/Desktop/dataset/scf_10ms_avg_h5
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-files 1
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-samples-per-file 1
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device mps
@@ -34,9 +34,10 @@ from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_FAM_HOP,
     DEFAULT_FAM_NFFT,
+    DEFAULT_PAIR_CHUNK_SIZE,
+    DEFAULT_SAMPLE_LENGTH,
     DEFAULT_SCF_ALPHA_MAX,
     DEFAULT_SCF_ALPHA_RANGE,
-    DEFAULT_SEGMENT_SAMPLES,
     compute_scf,
 )
 from src.preprocess.h5_precompute import run_precompute_batch
@@ -47,7 +48,6 @@ from src.utils.files import get_filename_with_suffix
 from src.utils.logger import logger
 from src.utils.paths import default_raw_data_dir
 
-SAMPLE_LENGTH = 10_000_000
 F_BINS = 257
 ALPHA_BINS = 257
 SUPPORTED_NOISE_PROFILES = ("random", "mixed-3x")
@@ -63,10 +63,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Directory for output .h5 files (default: <data-dir-parent>/DroneRFa_scf_awgn_random_16class_h5, "
                              "DroneRFa_scf_awgn_mixed3x_16class_h5 for mixed-3x, or "
                              "DroneRFa_scf_16class_h5 with --clean)")
-    parser.add_argument("--sample-length", type=int, default=SAMPLE_LENGTH,
-                        help="Number of IQ samples per output SCF sample")
-    parser.add_argument("--segment-samples", type=int, default=DEFAULT_SEGMENT_SAMPLES,
-                        help="Number of IQ samples per internal FAM segment")
+    parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH,
+                        help="Number of IQ points per SCF sample (default: %(default)s, 100 ms at 100 MHz)")
+    parser.add_argument("--segment-samples", type=int, default=None,
+                        help="IQ points per FAM segment (default: full --sample-length)")
     parser.add_argument("--segment-hop-samples", type=int, default=None,
                         help="Hop size between internal FAM segments. Defaults to --segment-samples")
     parser.add_argument("--fam-nfft", type=int, default=DEFAULT_FAM_NFFT,
@@ -85,8 +85,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Number of cyclic-frequency bins in the SCF grid")
     parser.add_argument("--device", type=str, default=default_device(),
                         help='FAM compute device: "cpu", "cuda", "cuda:0", or "mps"')
-    parser.add_argument("--pair-chunk-size", type=int, default=8192,
-                        help="Number of (k, l) channel pairs per torch batch")
+    parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE,
+                        help="Number of (k, l) channel pairs per torch batch (default: %(default)s)")
     parser.add_argument("--max-files", type=int, default=None,
                         help="Process at most this many .mat files")
     parser.add_argument("--files-per-class", type=int, default=None,
@@ -114,6 +114,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--noise-seed", type=int, default=42,
                         help="Seed for deterministic AWGN")
     args = parser.parse_args(argv)
+    if args.segment_samples is None:
+        args.segment_samples = args.sample_length
 
     # 转换前校验噪声范围与互斥选项，避免无效配置进入文件处理。
     if not (0.0 < args.alpha_max <= 1.0):
@@ -168,6 +170,9 @@ def process_one_mat(
     if snr_high_min >= snr_high_max:
         raise ValueError("snr_high_min must be less than snr_high_max")
 
+    if segment_hop_samples is None:
+        segment_hop_samples = segment_samples
+
     mat_name = os.path.basename(mat_path)
     out_path = os.path.join(output_dir, get_filename_with_suffix(mat_path, ".h5"))
     label = parse_label(mat_name)
@@ -205,7 +210,9 @@ def process_one_mat(
             h5f.create_dataset("rf_channel", shape=(num_samples,), dtype="i1")
             h5f.create_dataset("augmentation_variant", shape=(num_samples,), dtype="S16")
             h5f.attrs["noise_profile"] = "clean" if noise_profile == "clean" else noise_profile
+            h5f.attrs["sample_length"] = int(sample_length)
             h5f.attrs["segment_samples"] = int(segment_samples)
+            h5f.attrs["segment_hop_samples"] = int(segment_hop_samples)
             h5f.attrs["fam_nfft"] = int(fam_nfft)
             h5f.attrs["fam_hop"] = int(fam_hop)
             h5f.attrs["alpha_range"] = np.asarray(alpha_range, dtype=np.float32)

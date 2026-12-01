@@ -11,6 +11,7 @@ import torch
 from src.preprocess.window import create_window
 from src.utils.device import resolve_device
 from src.utils.dtype import get_real_dtype
+from src.utils.logger import logger
 
 
 # 声明模块的公开接口，IDE 和静态检查工具依此识别公开 API。
@@ -22,6 +23,36 @@ FAM_ALPHA_RANGE: Final[tuple[float, float]] = (-1.0, 1.0)
 
 _PRINCIPAL_DOMAIN_BOUNDARY: Final[float] = 0.5
 _FAM_NYQUIST_BIN: Final[float] = -0.5
+# 记录已告警过的超限参数组合，避免批量分段计算时重复刷屏。
+_WARNED_SPARSE_ALPHA_CONFIGS: set[tuple[int, tuple[float, float], int, int]] = set()
+
+
+def _warn_if_alpha_bins_exceeds_resolution(
+    *,
+    alpha_bins: int,
+    alpha_range: tuple[float, float],
+    frame_count: int,
+    hop: int,
+) -> None:
+    """当 alpha_bins 超出 FAM 循环频率分辨率上限时按配置去重告警。"""
+    max_dense_alpha_bins = int((alpha_range[1] - alpha_range[0]) * frame_count * hop)
+    if alpha_bins <= max_dense_alpha_bins:
+        return
+    normalized_range = (float(alpha_range[0]), float(alpha_range[1]))
+    config_key = (alpha_bins, normalized_range, frame_count, hop)
+    if config_key in _WARNED_SPARSE_ALPHA_CONFIGS:
+        return
+    _WARNED_SPARSE_ALPHA_CONFIGS.add(config_key)
+    logger.warning(
+        "alpha_bins=%d exceeds FAM cyclic-frequency resolution limit %d "
+        "(int((alpha_max - alpha_min) * frame_count * hop), alpha_range=%s, "
+        "frame_count=%d, hop=%d); empty alpha rows may appear as comb stripes.",
+        alpha_bins,
+        max_dense_alpha_bins,
+        normalized_range,
+        frame_count,
+        hop,
+    )
 
 
 def _validate_fam_grid_args(
@@ -461,6 +492,12 @@ def compute_fam_grid(
         real_dtype=real_dtype,
     )
     frame_count = x_tilde.shape[0]
+    _warn_if_alpha_bins_exceeds_resolution(
+        alpha_bins=alpha_bins,
+        alpha_range=alpha_range,
+        frame_count=frame_count,
+        hop=hop,
+    )
     np_real_dtype = np.dtype(np.float64 if real_dtype == torch.float64 else np.float32)
     freqs_cpu = freqs.detach().cpu()
 

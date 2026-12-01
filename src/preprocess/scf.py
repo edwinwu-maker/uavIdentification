@@ -11,7 +11,8 @@ from src.preprocess.fam import FAM_F_RANGE, compute_fam_grid
 from src.preprocess.normalization import normalize_zscore
 from src.utils.samples import iter_padded_segments
 
-DEFAULT_SEGMENT_SAMPLES = 1_000_000
+DEFAULT_SAMPLE_LENGTH = 10_000_000
+DEFAULT_PAIR_CHUNK_SIZE = 512
 DEFAULT_FAM_NFFT = 1024
 DEFAULT_FAM_HOP = 256
 DEFAULT_SCF_ALPHA_MAX = 0.2
