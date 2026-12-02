@@ -9,6 +9,7 @@ import torch
 from scripts import eval_snr_accuracy_scf, generate_raw_scf_png, precompute_scf_h5
 from src.preprocess import fam as fam_module
 from src.preprocess.fam import (
+    DEFAULT_NYQUIST_GUARD_BINS,
     FAM_ALPHA_RANGE,
     FAM_F_RANGE,
     _build_diagonal_plans,
@@ -37,6 +38,7 @@ def _reference_full_fam_grid(
     alpha_range: tuple[float, float],
     exclude_zero_alpha: bool,
     n_blocks: int | None = None,
+    nyquist_guard_bins: int = DEFAULT_NYQUIST_GUARD_BINS,
 ) -> torch.Tensor:
     """用全量 nfft×nfft 通道对构造参考网格，用于核对对角带剪枝与共轭对称复用的数值一致性。"""
     x_tilde, freqs, window_energy = _channelize_iq_signal(
@@ -57,11 +59,14 @@ def _reference_full_fam_grid(
     k_all, l_all = torch.meshgrid(channel, channel, indexing="ij")
     k_all = k_all.reshape(-1)
     l_all = l_all.reshape(-1)
-    nyquist = torch.tensor(-0.5, dtype=torch.float32)
+    min_channel = nyquist_guard_bins + (1 if nfft % 2 == 0 else 0)
+    max_channel = nfft - 1 - nyquist_guard_bins
     f_mid = 0.5 * (freqs[k_all] + freqs[l_all])
     valid = (
-        (~torch.isclose(freqs[k_all], nyquist))
-        & (~torch.isclose(freqs[l_all], nyquist))
+        (k_all >= min_channel)
+        & (k_all <= max_channel)
+        & (l_all >= min_channel)
+        & (l_all <= max_channel)
         & (f_mid >= f_range[0])
         & (f_mid <= f_range[1])
     )
@@ -208,9 +213,9 @@ def test_conjugate_symmetry_halves_second_stage_fft_pairs(monkeypatch):
 
     # 第一次 fft 为通道化（shape=(frame_count, nfft)），其余均为第二级通道对 FFT。
     second_stage_pairs = sum(rows for rows, _ in fft_calls[1:])
-    # 去掉 Nyquist 后有效通道数 m = nfft - 1 = 31；d_max = ceil(0.2 * 32) + 1 = 8。
+    # 去掉 Nyquist 及默认 ±1 保护通道后有效通道数 m = nfft - 3 = 29；d_max = ceil(0.2 * 32) + 1 = 8。
     # 共轭对称复用仅算 d in [0, 8]，且进一步剪除了完全在菱形主定义域之外的通道对。
-    m = nfft - 1
+    m = nfft - 1 - 2 * DEFAULT_NYQUIST_GUARD_BINS
     d_max = int(np.ceil(alpha_max * nfft)) + 1
     expected_half_pairs = sum(m - d for d in range(0, d_max + 1))
     full_pairs = m + 2 * sum(m - d for d in range(1, d_max + 1))
@@ -537,6 +542,8 @@ def test_scf_scripts_parse_new_defaults_and_validate_alpha_max():
         assert args.fam_hop == DEFAULT_FAM_HOP
         assert args.alpha_max == pytest.approx(DEFAULT_SCF_ALPHA_MAX)
         assert args.keep_zero_alpha is False
+        assert args.nyquist_guard_bins == DEFAULT_NYQUIST_GUARD_BINS
+        assert parse([*required, "--nyquist-guard-bins", "2"]).nyquist_guard_bins == 2
         assert parse([*required, "--sample-length", "1000"]).segment_samples == 1000
         baseline = parse([*required, "--segment-samples", "1000000", "--pair-chunk-size", "32"])
         assert baseline.sample_length == 10_000_000
@@ -550,6 +557,13 @@ def test_scf_scripts_parse_new_defaults_and_validate_alpha_max():
             generate_raw_scf_png.parse_args(["--clean", "--alpha-max", invalid])
         with pytest.raises(SystemExit):
             eval_snr_accuracy_scf.parse_args(["--split-manifest", "dummy.csv", "--alpha-max", invalid])
+
+    with pytest.raises(SystemExit):
+        precompute_scf_h5.parse_args(["--nyquist-guard-bins", "-1"])
+    with pytest.raises(SystemExit):
+        generate_raw_scf_png.parse_args(["--clean", "--nyquist-guard-bins", "-1"])
+    with pytest.raises(SystemExit):
+        eval_snr_accuracy_scf.parse_args(["--split-manifest", "dummy.csv", "--nyquist-guard-bins", "-1"])
 
     # 确认 --fam-merge 已从三个脚本的 CLI 中移除。
     with pytest.raises(SystemExit):
@@ -621,6 +635,180 @@ def test_precompute_scf_h5_writes_alpha_range_and_metadata(tmp_path: Path, segme
         assert int(h5f.attrs["fam_nfft"]) == 32
         assert int(h5f.attrs["fam_hop"]) == 8
         assert bool(h5f.attrs["exclude_zero_alpha"]) is True
+        assert int(h5f.attrs["nyquist_guard_bins"]) == DEFAULT_NYQUIST_GUARD_BINS
+
+
+def test_nyquist_guard_bins_excludes_hann_adjacent_channels_and_suppresses_nyquist_leakage():
+    nfft = 64
+    hop = 16
+    freqs_cpu = torch.fft.fftshift(torch.fft.fftfreq(nfft, d=1.0, dtype=torch.float32))
+    for guard in (0, 1, 2):
+        plans = _build_diagonal_plans(
+            nfft=nfft,
+            hop=hop,
+            frame_count=32,
+            freqs_cpu=freqs_cpu,
+            f_range=FAM_F_RANGE,
+            alpha_range=(-0.2, 0.2),
+            f_bins=33,
+            alpha_bins=33,
+            exclude_zero_alpha=True,
+            real_dtype=torch.float32,
+            nyquist_guard_bins=guard,
+        )
+        used = set()
+        for plan in plans:
+            used.update(plan.k_idx.tolist())
+            used.update(plan.l_idx.tolist())
+        expected_excluded = {0, *range(1, guard + 1), *range(nfft - guard, nfft)}
+        assert used.isdisjoint(expected_excluded)
+        assert (guard + 1) in used
+        assert (nfft - 1 - guard) in used
+
+    # 构造在 |f| > 0.35 滚降的带限信号，并在 Nyquist (f = ±0.5) 叠加缓变强杂散 c(t) * (-1)^n。
+    n_samples = 16384
+    gen = torch.Generator().manual_seed(2026)
+    white = torch.randn(n_samples, generator=gen) + 1j * torch.randn(n_samples, generator=gen)
+    freqs_full = torch.fft.fftfreq(n_samples)
+    gain = torch.where(torch.abs(freqs_full) <= 0.35, 1.0, 1e-2)
+    base_sig = torch.fft.ifft(torch.fft.fft(white) * gain).to(torch.complex64)
+    n_idx = torch.arange(n_samples, dtype=torch.float32)
+    alt = torch.where((torch.arange(n_samples) % 2) == 0, 1.0, -1.0)
+    # 缓变包络使 Nyquist 杂散能量落在非零小 alpha 上。
+    nyquist_spur = (2.0 * (1.0 + 0.5 * torch.cos(2.0 * torch.pi * 0.0005 * n_idx)) * alt).to(torch.complex64)
+    sig = base_sig + nyquist_spur
+
+    raw_no_guard, _, _ = compute_fam_grid(
+        sig,
+        nfft=128,
+        hop=32,
+        f_bins=17,
+        alpha_bins=17,
+        window="hann",
+        device="cpu",
+        alpha_range=(-0.002, 0.002),
+        nyquist_guard_bins=0,
+    )
+    raw_guarded, _, _ = compute_fam_grid(
+        sig,
+        nfft=128,
+        hop=32,
+        f_bins=17,
+        alpha_bins=17,
+        window="hann",
+        device="cpu",
+        alpha_range=(-0.002, 0.002),
+        nyquist_guard_bins=1,
+    )
+    assert float(raw_guarded[:, 0].max()) < 1e-2 * float(raw_no_guard[:, 0].max())
+    assert float(raw_guarded[:, 15].max()) < 1e-2 * float(raw_no_guard[:, 15].max())
+
+    scf_no_guard, _, _ = compute_scf(
+        sig,
+        segment_samples=n_samples,
+        segment_hop_samples=n_samples,
+        f_bins=17,
+        alpha_bins=17,
+        device="cpu",
+        pair_chunk_size=128,
+        fam_nfft=128,
+        fam_hop=32,
+        alpha_range=(-0.002, 0.002),
+        nyquist_guard_bins=0,
+    )
+    scf_guarded, _, _ = compute_scf(
+        sig,
+        segment_samples=n_samples,
+        segment_hop_samples=n_samples,
+        f_bins=17,
+        alpha_bins=17,
+        device="cpu",
+        pair_chunk_size=128,
+        fam_nfft=128,
+        fam_hop=32,
+        alpha_range=(-0.002, 0.002),
+        nyquist_guard_bins=1,
+    )
+    # guard=0 时 Hann 主瓣 ±1 bin 泄漏使最外侧两列（0 与 15）冲到高位正异常；
+    # guard=1 排除 k ∈ {0, 1, nfft-1} 后，两列回落至深阻带负值。
+    assert float(scf_no_guard[0, :, 0].max()) > 2.0
+    assert float(scf_no_guard[0, :, 15].max()) > 2.0
+    assert float(scf_guarded[0, :, 0].max()) < 0.0
+    assert float(scf_guarded[0, :, 15].max()) < 0.0
+
+    with pytest.raises(ValueError, match="nyquist_guard_bins"):
+        compute_fam_grid(
+            sig[:256],
+            nfft=32,
+            hop=8,
+            f_bins=9,
+            alpha_bins=9,
+            device="cpu",
+            nyquist_guard_bins=-1,
+        )
+    with pytest.raises(ValueError, match="nyquist_guard_bins"):
+        compute_scf(
+            sig[:256],
+            segment_samples=256,
+            segment_hop_samples=256,
+            f_bins=9,
+            alpha_bins=9,
+            device="cpu",
+            pair_chunk_size=32,
+            fam_nfft=32,
+            fam_hop=8,
+            nyquist_guard_bins=-1,
+        )
+
+
+def test_channelize_and_fam_float32_phase_precision_matches_float64_for_long_sequences():
+    # 沿用生产比例 hop = nfft // 4 且保持长帧数，使未折返相位 2π * frame * hop * f 超 1.6e6 rad，
+    # 验证 int64 模折返在非零分数相位旋转下仍能消除 float32 相位漂移。
+    nfft = 128
+    hop = 32
+    n_blocks = 16384
+    gen = torch.Generator().manual_seed(7)
+    x = (torch.randn(n_blocks * hop + nfft, generator=gen) + 1j * torch.randn(n_blocks * hop + nfft, generator=gen))
+    x64 = x.to(torch.complex128)
+    x32 = x.to(torch.complex64)
+
+    xt32, _, _ = _channelize_iq_signal(
+        x32, nfft=nfft, hop=hop, window="hann", num_frames=n_blocks, real_dtype=torch.float32
+    )
+    xt64, _, _ = _channelize_iq_signal(
+        x64, nfft=nfft, hop=hop, window="hann", num_frames=n_blocks, real_dtype=torch.float64
+    )
+    torch.testing.assert_close(xt32, xt64.to(torch.complex64), atol=1e-4, rtol=1e-4)
+
+    grid32, _, _ = compute_fam_grid(
+        x32,
+        nfft=nfft,
+        hop=hop,
+        f_bins=33,
+        alpha_bins=33,
+        n_blocks=n_blocks,
+        window="hann",
+        device="cpu",
+        dtype=torch.complex64,
+        pair_chunk_size=128,
+        alpha_range=(-0.0001, 0.0001),
+        exclude_zero_alpha=True,
+    )
+    grid64, _, _ = compute_fam_grid(
+        x64,
+        nfft=nfft,
+        hop=hop,
+        f_bins=33,
+        alpha_bins=33,
+        n_blocks=n_blocks,
+        window="hann",
+        device="cpu",
+        dtype=torch.complex128,
+        pair_chunk_size=128,
+        alpha_range=(-0.0001, 0.0001),
+        exclude_zero_alpha=True,
+    )
+    torch.testing.assert_close(grid32, grid64.to(torch.float32), atol=1e-5, rtol=1e-4)
 
 
 def test_alpha_bins_resolution_warning_dedup_and_preserves_shape(monkeypatch, caplog):

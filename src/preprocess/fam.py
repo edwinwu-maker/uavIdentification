@@ -15,14 +15,21 @@ from src.utils.logger import logger
 
 
 # 声明模块的公开接口，IDE 和静态检查工具依此识别公开 API。
-__all__ = ["FAM_F_RANGE", "FAM_ALPHA_RANGE", "compute_fam_grid"]
+__all__ = [
+    "DEFAULT_NYQUIST_GUARD_BINS",
+    "FAM_F_RANGE",
+    "FAM_ALPHA_RANGE",
+    "compute_fam_grid",
+]
 
 # FAM/SCF 网格默认的归一化频率 f 与循环频率 alpha 范围。
 FAM_F_RANGE: Final[tuple[float, float]] = (-0.5, 0.5)
 FAM_ALPHA_RANGE: Final[tuple[float, float]] = (-1.0, 1.0)
+# 默认在 Nyquist（k=0）两侧各多排除 1 个相邻 FFT 通道（即排除 k ∈ {0, 1, nfft-1}），
+# 以屏蔽 Hann/Hamming 窗主瓣的 ±1 bin 对称泄漏。
+DEFAULT_NYQUIST_GUARD_BINS: Final[int] = 1
 
 _PRINCIPAL_DOMAIN_BOUNDARY: Final[float] = 0.5
-_FAM_NYQUIST_BIN: Final[float] = -0.5
 # 记录已告警过的超限参数组合，避免批量分段计算时重复刷屏。
 _WARNED_SPARSE_ALPHA_CONFIGS: set[tuple[int, tuple[float, float], int, int]] = set()
 
@@ -66,6 +73,7 @@ def _validate_fam_grid_args(
     pair_chunk_size: int,
     f_range: tuple[float, float],
     alpha_range: tuple[float, float],
+    nyquist_guard_bins: int,
 ) -> None:
     """统一校验 FAM 网格计算的输入张量、正整数参数和坐标范围。"""
     if not isinstance(x, torch.Tensor):
@@ -88,6 +96,8 @@ def _validate_fam_grid_args(
         raise ValueError("f_range must be strictly increasing")
     if alpha_range[0] >= alpha_range[1]:
         raise ValueError("alpha_range must be strictly increasing")
+    if nyquist_guard_bins < 0:
+        raise ValueError("nyquist_guard_bins must be non-negative")
 
 
 def _frame_iq_signal(
@@ -158,11 +168,20 @@ def _channelize_iq_signal(
     spectrum = torch.fft.fftshift(spectrum, dim=1)
     freqs = torch.fft.fftshift(freqs)
 
-    frame_indices = torch.arange(frame_count, device=x.device, dtype=real_dtype)
     # 补偿分帧引入的相位偏移，统一各帧的时间原点。
-    phase = torch.exp(
-        -1j * 2.0 * torch.pi * frame_indices[:, None] * hop * freqs[None, :]
+    # freqs = (arange(nfft) - nfft // 2) / nfft，先在 int64 下对 (frame * hop * freq_bin) mod nfft
+    # 精确折返，再映射到 (-2π, 0]，避免长序列下 float32 大相位自变量发生三角函数舍入失真，并兼容 MPS。
+    frame_mod = torch.remainder(
+        torch.arange(frame_count, device=x.device, dtype=torch.int64) * (hop % nfft),
+        nfft,
     )
+    freq_bins = torch.remainder(
+        torch.arange(nfft, device=x.device, dtype=torch.int64) - (nfft // 2),
+        nfft,
+    )
+    phase_bins = torch.remainder(frame_mod[:, None] * freq_bins[None, :], nfft)
+    phase_angle = (-2.0 * torch.pi / nfft) * phase_bins.to(dtype=real_dtype)
+    phase = torch.complex(torch.cos(phase_angle), torch.sin(phase_angle))
     x_tilde = spectrum * phase
 
     return x_tilde, freqs, window_energy
@@ -269,8 +288,16 @@ def _build_diagonal_plans(
     alpha_bins: int,
     exclude_zero_alpha: bool,
     real_dtype: torch.dtype,
+    nyquist_guard_bins: int = DEFAULT_NYQUIST_GUARD_BINS,
 ) -> list[_DiagonalPlan]:
     """在 CPU 上规划需计算 FFT 的对角线、有效通道对及 beta 连续归约切片。"""
+    # 排除 Nyquist（偶数 nfft 的 k=0）及其循环两侧各 nyquist_guard_bins 个相邻通道：
+    # 默认 nyquist_guard_bins=1 排除 k ∈ {0, 1, nfft-1}，屏蔽 Hann/Hamming 窗 ±1 bin 主瓣泄漏。
+    min_channel = nyquist_guard_bins + (1 if nfft % 2 == 0 else 0)
+    max_channel = nfft - 1 - nyquist_guard_bins
+    if min_channel > max_channel:
+        return []
+
     # 使用未 fftshift 的频点索引直接截取 FAM 有效中心带 [-1/nfft, 1/nfft)，舍弃外侧抗混叠保护带。
     beta_raw = torch.fft.fftfreq(frame_count, d=hop, dtype=real_dtype)
     beta_limit = 1.0 / nfft
@@ -306,7 +333,6 @@ def _build_diagonal_plans(
     zero_alpha_tol = 0.5 * min(1.0 / (frame_count * hop), 1.0 / nfft)
 
     f_min, f_max = f_range
-    nyquist = torch.tensor(_FAM_NYQUIST_BIN, dtype=real_dtype)
 
     plans: list[_DiagonalPlan] = []
     for diagonals, emit_conjugate in (
@@ -314,8 +340,9 @@ def _build_diagonal_plans(
         (paired_diagonals, True),
     ):
         for d in diagonals:
-            l_start = max(0, -d)
-            l_end = min(nfft, nfft - d)
+            # 要求 k = l + d 与 l 同时落在有效通道区间 [min_channel, max_channel] 内。
+            l_start = max(min_channel, min_channel - d)
+            l_end = min(max_channel, max_channel - d) + 1
             if l_start >= l_end:
                 continue
 
@@ -361,12 +388,10 @@ def _build_diagonal_plans(
                 (f_mid - f_min) / (f_max - f_min) * (f_bins - 1)
             ).to(torch.long)
 
-            # 过滤 Nyquist 频点、f_range/网格越界点，并提前剪除必然落在主定义域菱形外的通道对。
+            # 过滤 f_range/网格越界点，并提前剪除必然落在主定义域菱形外的通道对。
             min_abs_alpha = min(s.min_abs_alpha for s in slices)
             valid = (
-                (~torch.isclose(fk, nyquist))
-                & (~torch.isclose(fl, nyquist))
-                & (f_mid >= f_min)
+                (f_mid >= f_min)
                 & (f_mid <= f_max)
                 & (f_idx >= 0)
                 & (f_idx < f_bins)
@@ -460,6 +485,7 @@ def compute_fam_grid(
     f_range: tuple[float, float] = FAM_F_RANGE,
     alpha_range: tuple[float, float] = FAM_ALPHA_RANGE,
     exclude_zero_alpha: bool = True,
+    nyquist_guard_bins: int = DEFAULT_NYQUIST_GUARD_BINS,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
     """使用 FAM 估计 |SCF| 并按 bin 内最大幅值 max(|z|) 聚合到二维 (alpha, f) 网格。"""
 
@@ -473,6 +499,7 @@ def compute_fam_grid(
         pair_chunk_size=pair_chunk_size,
         f_range=f_range,
         alpha_range=alpha_range,
+        nyquist_guard_bins=nyquist_guard_bins,
     )
 
     resolved_device = resolve_device(device)
@@ -512,6 +539,7 @@ def compute_fam_grid(
         alpha_bins=alpha_bins,
         exclude_zero_alpha=exclude_zero_alpha,
         real_dtype=real_dtype,
+        nyquist_guard_bins=nyquist_guard_bins,
     )
 
     scale = frame_count * window_energy

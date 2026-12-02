@@ -39,6 +39,7 @@ from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_FAM_HOP,
     DEFAULT_FAM_NFFT,
+    DEFAULT_NYQUIST_GUARD_BINS,
     DEFAULT_PAIR_CHUNK_SIZE,
     DEFAULT_SAMPLE_LENGTH,
     DEFAULT_SCF_ALPHA_MAX,
@@ -71,6 +72,7 @@ def process_one_mat(
     fam_hop: int,
     alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
     exclude_zero_alpha: bool = True,
+    nyquist_guard_bins: int = DEFAULT_NYQUIST_GUARD_BINS,
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     f_bins: int,
     alpha_bins: int,
@@ -133,6 +135,7 @@ def process_one_mat(
                             f_bins=f_bins, alpha_bins=alpha_bins, device=device,
                             pair_chunk_size=pair_chunk_size, fam_nfft=fam_nfft, fam_hop=fam_hop,
                             alpha_range=alpha_range, exclude_zero_alpha=exclude_zero_alpha,
+                            nyquist_guard_bins=nyquist_guard_bins,
                             dynamic_range_db=dynamic_range_db,
                         )
                         # compute_scf 已返回主定义域 z-score 标准化后的 (1, H, W) 单通道 SCF，沿用其坐标轴。
@@ -186,6 +189,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Half-width of normalized cyclic frequency range [-alpha_max, alpha_max]")
     parser.add_argument("--keep-zero-alpha", action="store_true",
                         help="Keep exact alpha=0 stationary PSD points instead of excluding them")
+    parser.add_argument("--nyquist-guard-bins", type=int, default=DEFAULT_NYQUIST_GUARD_BINS,
+                        help="Number of circular FFT channels adjacent to Nyquist excluded on each side (default: %(default)s)")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--f-bins", type=int, default=F_BINS,
@@ -207,6 +212,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.segment_samples = args.sample_length
     if not (0.0 < args.alpha_max <= 1.0):
         parser.error("--alpha-max must be in (0, 1]")
+    if args.nyquist_guard_bins < 0:
+        parser.error("--nyquist-guard-bins must be non-negative")
     if args.dynamic_range_db <= 0:
         parser.error("--dynamic-range-db must be positive")
     return args
@@ -254,6 +261,7 @@ def main() -> None:
             fam_hop=args.fam_hop,
             alpha_range=(-args.alpha_max, args.alpha_max),
             exclude_zero_alpha=not args.keep_zero_alpha,
+            nyquist_guard_bins=args.nyquist_guard_bins,
             dynamic_range_db=args.dynamic_range_db,
             f_bins=args.f_bins,
             alpha_bins=args.alpha_bins,

@@ -7,7 +7,7 @@ from collections.abc import Iterator
 import numpy as np
 import torch
 
-from src.preprocess.fam import FAM_F_RANGE, compute_fam_grid
+from src.preprocess.fam import DEFAULT_NYQUIST_GUARD_BINS, FAM_F_RANGE, compute_fam_grid
 from src.preprocess.normalization import normalize_zscore
 from src.utils.samples import iter_padded_segments
 
@@ -70,6 +70,7 @@ def _validate_scf_args(
     dynamic_range_db: float,
     f_range: tuple[float, float],
     alpha_range: tuple[float, float],
+    nyquist_guard_bins: int,
 ) -> None:
     """校验 SCF 计算的输入张量、分段参数、坐标范围和动态范围。"""
     if not isinstance(x, torch.Tensor):
@@ -84,6 +85,8 @@ def _validate_scf_args(
         raise ValueError("f_range must be strictly increasing")
     if alpha_range[0] >= alpha_range[1]:
         raise ValueError("alpha_range must be strictly increasing")
+    if nyquist_guard_bins < 0:
+        raise ValueError("nyquist_guard_bins must be non-negative")
     if x.ndim != 1:
         raise ValueError("x must be a one-dimensional complex IQ sequence")
 
@@ -102,6 +105,7 @@ def compute_scf(
     f_range: tuple[float, float] = FAM_F_RANGE,
     alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
     exclude_zero_alpha: bool = True,
+    nyquist_guard_bins: int = DEFAULT_NYQUIST_GUARD_BINS,
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     remove_dc: bool = True,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
@@ -114,6 +118,7 @@ def compute_scf(
         dynamic_range_db=dynamic_range_db,
         f_range=f_range,
         alpha_range=alpha_range,
+        nyquist_guard_bins=nyquist_guard_bins,
     )
     if segment_hop_samples is None:
         segment_hop_samples = segment_samples
@@ -144,6 +149,7 @@ def compute_scf(
             f_range=f_range,
             alpha_range=alpha_range,
             exclude_zero_alpha=exclude_zero_alpha,
+            nyquist_guard_bins=nyquist_guard_bins,
         )
 
         # 逐段累加 FAM 网格，后续取跨分段均值以抑制噪声方差。
