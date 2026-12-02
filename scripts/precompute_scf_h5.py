@@ -3,12 +3,10 @@
 Usage:
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/scf_100ms_h5
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --segment-samples 1000000 --output-dir ~/Desktop/dataset/scf_10ms_avg_h5
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-files 1
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --max-samples-per-file 1
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device mps
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --device cuda:0 --pair-chunk-size 4096
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --files-per-class 1 --fam-nfft 1024 --fam-hop 256 --alpha-max 0.2
-  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --include-labels 0 2 3 4 --files-per-class 12
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --fam-nfft 1024 --fam-hop 256 --alpha-max 0.2
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --include-labels 0 2 3 4
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --snr-min -5 --snr-max 15 --noise-seed 42
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --clean --keep-zero-alpha
@@ -92,14 +90,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help='FAM compute device: "cpu", "cuda", "cuda:0", or "mps"')
     parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE,
                         help="Number of (k, l) channel pairs per torch batch (default: %(default)s)")
-    parser.add_argument("--max-files", type=int, default=None,
-                        help="Process at most this many .mat files")
-    parser.add_argument("--files-per-class", type=int, default=None,
-                        help="Process at most this many .mat files per selected class")
     parser.add_argument("--include-labels", type=int, nargs="+", default=None,
                         help="Only process these original class labels, e.g. --include-labels 0 2 3 4")
-    parser.add_argument("--max-samples-per-file", type=int, default=None,
-                        help="Process at most this many samples from each .mat file")
     parser.add_argument("--clean", action="store_true",
                         help="Skip AWGN noise; use clean IQ data for SCF precompute")
     parser.add_argument("--noise-profile", choices=SUPPORTED_NOISE_PROFILES, default="random",
@@ -137,8 +129,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--snr-high-min must be < --snr-high-max")
     if args.clean and args.noise_profile != "random":
         parser.error("--clean cannot be used with --noise-profile mixed-3x")
-    if args.files_per_class is not None and args.max_samples_per_file is not None:
-        parser.error("--max-samples-per-file cannot be used with --files-per-class")
     return args
 
 
@@ -153,7 +143,6 @@ def process_one_mat(
     alpha_bins: int,
     device: str,
     pair_chunk_size: int,
-    max_samples_per_file: int | None,
     fam_nfft: int = DEFAULT_FAM_NFFT,
     fam_hop: int = DEFAULT_FAM_HOP,
     alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
@@ -195,7 +184,6 @@ def process_one_mat(
                 src,
                 rf_channel=rf_channel,
                 sample_length=sample_length,
-                max_samples=max_samples_per_file,
             )
             for rf_channel in rf_channels
         }
@@ -360,7 +348,6 @@ def main() -> None:
             "dynamic_range_db": args.dynamic_range_db,
             "device": args.device,
             "pair_chunk_size": args.pair_chunk_size,
-            "max_samples_per_file": args.max_samples_per_file,
             "noise_profile": "clean" if args.clean else args.noise_profile,
             "snr_min": args.snr_min,
             "snr_max": args.snr_max,
@@ -370,8 +357,6 @@ def main() -> None:
             "snr_high_max": args.snr_high_max,
             "noise_seed": args.noise_seed,
         },
-        max_files=args.max_files,
-        files_per_class=args.files_per_class,
         include_labels=args.include_labels,
         log_label="SCF samples",
     )

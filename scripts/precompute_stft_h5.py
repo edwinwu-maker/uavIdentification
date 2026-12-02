@@ -22,10 +22,7 @@ Usage:
   python scripts/precompute_stft_h5.py --data-dir ... --device cuda:2 --batch-size 1
   python scripts/precompute_stft_h5.py --data-dir ... --sample-length 10000000
   python scripts/precompute_stft_h5.py --data-dir ... --device mps
-  python scripts/precompute_stft_h5.py --data-dir ... --max-files 1
-  python scripts/precompute_stft_h5.py --data-dir ... --files-per-class 1
-  python scripts/precompute_stft_h5.py --data-dir ... --include-labels 0 2 3 4 --files-per-class 12
-  python scripts/precompute_stft_h5.py --data-dir ... --max-samples-per-file 1
+  python scripts/precompute_stft_h5.py --data-dir ... --include-labels 0 2 3 4
   python scripts/precompute_stft_h5.py --data-dir ... --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
   python scripts/precompute_stft_h5.py --data-dir ... --snr-min -5 --snr-max 15 --noise-seed 42
   python scripts/precompute_stft_h5.py --data-dir ... --clean
@@ -86,14 +83,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", type=str, default=default_device(),
                         help='Torch device for STFT, e.g. "cpu", "cuda", "cuda:0", or "mps" '
                              '(default: auto-detect cuda/mps, fallback to cpu)')
-    parser.add_argument("--max-files", type=int, default=None,
-                        help="Process at most this many .mat files")
-    parser.add_argument("--files-per-class", type=int, default=None,
-                        help="Process at most this many .mat files per selected class")
     parser.add_argument("--include-labels", type=int, nargs="+", default=None,
                         help="Only process these original class labels, e.g. --include-labels 0 2 3 4")
-    parser.add_argument("--max-samples-per-file", type=int, default=None,
-                        help="Process at most this many samples from each .mat file")
     parser.add_argument("--clean", action="store_true",
                         help="Skip AWGN noise; use clean IQ data for STFT precompute")
     parser.add_argument("--noise-profile", choices=SUPPORTED_NOISE_PROFILES, default="random",
@@ -123,8 +114,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--snr-high-min must be < --snr-high-max")
     if args.clean and args.noise_profile != "random":
         parser.error("--clean cannot be used with --noise-profile mixed-3x")
-    if args.files_per_class is not None and args.max_samples_per_file is not None:
-        parser.error("--max-samples-per-file cannot be used with --files-per-class")
     return args
 
 
@@ -135,7 +124,6 @@ def process_one_mat(
     sample_length: int,
     batch_size: int,
     device: str,
-    max_samples_per_file: int | None,
     noise_profile: str = "random",
     snr_min: float = -5.0,
     snr_max: float = 15.0,
@@ -169,7 +157,6 @@ def process_one_mat(
                 src,
                 rf_channel=rf_channel,
                 sample_length=sample_length,
-                max_samples=max_samples_per_file,
             )
             for rf_channel in rf_channels
         }
@@ -307,7 +294,6 @@ def main() -> None:
             "sample_length": args.sample_length,
             "batch_size": args.batch_size,
             "device": device,
-            "max_samples_per_file": args.max_samples_per_file,
             "noise_profile": "clean" if args.clean else args.noise_profile,
             "snr_min": args.snr_min,
             "snr_max": args.snr_max,
@@ -317,8 +303,6 @@ def main() -> None:
             "snr_high_max": args.snr_high_max,
             "noise_seed": args.noise_seed,
         },
-        max_files=args.max_files,
-        files_per_class=args.files_per_class,
         include_labels=args.include_labels,
         log_label="stfts",
     )
