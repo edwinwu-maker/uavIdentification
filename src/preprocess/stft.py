@@ -79,6 +79,11 @@ def compute_stft(
         Zxx = torch.fft.fftshift(Zxx, dim=1)
         eps = torch.finfo(torch.float32).eps
         Zxx_db = 20.0 * torch.log10(Zxx.abs() + eps)
+        if Zxx_db.shape[1] > 4:
+            # 周期 Hann 窗下，Nyquist（±Fs/2）硬件杂散会集中落在 fftshift 后的
+            # bin 0、1 与 -1；池化及归一化前用相邻边缘频点替换，避免污染特征和色阶。
+            Zxx_db[:, :2, :] = Zxx_db[:, 2:3, :]
+            Zxx_db[:, -1, :] = Zxx_db[:, -2, :]
         target_time_bins = out_t or Zxx_db.shape[-1]
         if out_f != n_fft or target_time_bins != Zxx_db.shape[-1]:
             # 先在 dB 域规整尺寸，再做每通道归一化，避免池化改变归一化统计。
