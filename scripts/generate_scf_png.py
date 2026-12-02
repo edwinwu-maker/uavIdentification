@@ -3,7 +3,6 @@
 Usage:
   python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/droneRFa/scf_h5
   python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/droneRFa/scf_h5 --save-root outputs/figures/scf_png
-  python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/droneRFa/scf_h5 --max-files 1 --max-samples-per-file 1
 
 读取 precompute_scf_h5.py 生成的缓存，直接绘制 SCF/FAM，不重新计算或加噪。
 每张 PNG 对应一行样本，RF 通道取自该行的 rf_channel 元数据。
@@ -32,15 +31,9 @@ from src.utils.h5topng import (
 )
 from src.utils.logger import logger
 from src.utils.plot import ScfSamplePlotter
-from src.utils.samples import limited_samples
 
 
-def process_one_h5(
-    h5_path: str,
-    save_root: str,
-    *,
-    max_samples_per_file: int | None = None,
-) -> None:
+def process_one_h5(h5_path: str, save_root: str) -> None:
     """读取并校验 SCF H5，逐样本保存 PNG，绘图失败时记录并继续。"""
     h5_name = os.path.basename(h5_path)
     name_no_extension = os.path.splitext(h5_name)[0]
@@ -54,7 +47,7 @@ def process_one_h5(
         f_axis = h5f["f_axis"][:]
         alpha_axis = h5f["alpha_axis"][:]
         rf_channels = h5f["rf_channel"]
-        num_samples = limited_samples(scf.shape[0], max_samples_per_file)
+        num_samples = scf.shape[0]
 
         with ScfSamplePlotter(f_axis, alpha_axis) as plotter:
             for i in tqdm.tqdm(range(num_samples), total=num_samples, desc=f"  {h5_name}"):
@@ -78,10 +71,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Directory containing SCF .h5 files")
     parser.add_argument("--save-root", type=str, default=None,
                         help="Directory for output PNG files (default: sibling scf_png directory next to --h5-dir)")
-    parser.add_argument("--max-files", type=int, default=None,
-                        help="Process at most this many .h5 files")
-    parser.add_argument("--max-samples-per-file", type=int, default=None,
-                        help="Process at most this many samples from each .h5 file")
     return parser.parse_args(argv)
 
 
@@ -98,24 +87,18 @@ def main() -> None:
         save_root = os.path.expanduser(args.save_root)
     os.makedirs(save_root, exist_ok=True)
 
-    # 按稳定文件顺序扫描，先排除研究范围外的类别，再应用文件数量限制。
+    # 按稳定文件顺序扫描，排除研究范围外的类别。
     h5_files = [
         path for path in list_files_by_suffix(h5_dir, ".h5")
         if Path(path).stem.split("_")[0] not in EXCLUDED_CLASS_CODES
     ]
-    if args.max_files is not None:
-        h5_files = h5_files[:args.max_files]
 
     logger.info("Found %d .h5 files in %s", len(h5_files), h5_dir)
     logger.info("Output directory: %s", save_root)
 
     # 逐文件、逐样本顺序绘图；单文件处理函数负责校验及句柄关闭。
     for h5_path in tqdm.tqdm(h5_files, desc="Processing .h5 files"):
-        process_one_h5(
-            h5_path,
-            save_root,
-            max_samples_per_file=args.max_samples_per_file,
-        )
+        process_one_h5(h5_path, save_root)
 
     logger.info("All done!")
 

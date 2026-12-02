@@ -4,20 +4,6 @@ import numpy as np
 import torch
 
 
-def limited_samples(total_samples: int, max_samples: int | None) -> int:
-    """返回按上限限制后的样本数量。
-
-    输入：
-        total_samples: 样本总数，整数。
-        max_samples: 样本数量上限，整数或 None；None 表示不限制。
-    输出：
-        整数样本数量；上限为 None 时返回 total_samples，否则返回二者的较小值。
-    """
-    if max_samples is None:
-        return total_samples
-    return min(total_samples, max_samples)
-
-
 def allocate_evenly(total: int, group_count: int) -> list[int]:
     """将整数总量尽量均匀地分配到各组。
 
