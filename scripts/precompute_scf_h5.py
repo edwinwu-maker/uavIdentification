@@ -37,8 +37,10 @@ from src.preprocess.scf import (
     DEFAULT_NYQUIST_GUARD_BINS,
     DEFAULT_PAIR_CHUNK_SIZE,
     DEFAULT_SAMPLE_LENGTH,
+    DEFAULT_SCF_ALPHA_BINS,
     DEFAULT_SCF_ALPHA_MAX,
     DEFAULT_SCF_ALPHA_RANGE,
+    DEFAULT_SCF_F_BINS,
     compute_scf,
 )
 from src.preprocess.h5_precompute import run_precompute_batch
@@ -49,8 +51,8 @@ from src.utils.files import get_filename_with_suffix
 from src.utils.logger import logger
 from src.utils.paths import default_raw_data_dir
 
-F_BINS = 257
-ALPHA_BINS = 257
+F_BINS = DEFAULT_SCF_F_BINS
+ALPHA_BINS = DEFAULT_SCF_ALPHA_BINS
 SUPPORTED_NOISE_PROFILES = ("random", "mixed-3x")
 
 
@@ -227,8 +229,14 @@ def process_one_mat(
             h5f.attrs["dynamic_range_db"] = float(dynamic_range_db)
             h5f.attrs["normalization"] = "db_principal_zscore"
 
-            f_axis = np.linspace(-0.5, 0.5, f_bins, dtype=np.float32)
-            alpha_axis = np.linspace(alpha_range[0], alpha_range[1], alpha_bins, dtype=np.float32)
+            f_axis = (
+                -0.5 + (np.arange(f_bins, dtype=np.float64) + 0.5) * (1.0 / f_bins)
+            ).astype(np.float32)
+            alpha_axis = (
+                alpha_range[0]
+                + (np.arange(alpha_bins, dtype=np.float64) + 0.5)
+                * ((alpha_range[1] - alpha_range[0]) / alpha_bins)
+            ).astype(np.float32)
             channel_offset = 0
             for rf_channel, num_source_samples in channel_sample_counts.items():
                 for sample_idx in tqdm(

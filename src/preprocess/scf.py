@@ -17,6 +17,8 @@ DEFAULT_FAM_NFFT = 1024
 DEFAULT_FAM_HOP = 256
 DEFAULT_SCF_ALPHA_MAX = 0.2
 DEFAULT_SCF_ALPHA_RANGE = (-DEFAULT_SCF_ALPHA_MAX, DEFAULT_SCF_ALPHA_MAX)
+DEFAULT_SCF_F_BINS = 256
+DEFAULT_SCF_ALPHA_BINS = 256
 DEFAULT_DYNAMIC_RANGE_DB = 50.0
 _PRINCIPAL_DOMAIN_BOUNDARY = 0.5
 
@@ -50,15 +52,13 @@ def _build_principal_domain_mask(
     *,
     device: str | torch.device | None = None,
 ) -> torch.Tensor:
-    """根据 FAM 坐标轴构造与 floor 网格映射对齐的主定义域布尔掩码，形状为 (alpha_bins, f_bins)。"""
+    """根据 FAM 等宽 bin 中心坐标轴构造主定义域布尔掩码，形状为 (alpha_bins, f_bins)。"""
+    # fam.py 返回的 f_axis 与 alpha_axis 已为等宽半开 bin 的中心坐标，直接用于判定主定义域菱形边界。
     f_arr = np.asarray(f_axis, dtype=np.float64)
     alpha_arr = np.asarray(alpha_axis, dtype=np.float64)
-    # fam.py 使用 floor 将坐标落入 [axis[i], axis[i] + step) 网格，使用 bin 中心对齐四条菱形边界。
-    df = (f_arr[-1] - f_arr[0]) / (len(f_arr) - 1) if len(f_arr) > 1 else 0.0
-    da = (alpha_arr[-1] - alpha_arr[0]) / (len(alpha_arr) - 1) if len(alpha_arr) > 1 else 0.0
-    f_centers = f_arr + 0.5 * df
-    alpha_centers = alpha_arr + 0.5 * da
-    mask_np = (np.abs(f_centers)[None, :] + 0.5 * np.abs(alpha_centers)[:, None]) < _PRINCIPAL_DOMAIN_BOUNDARY
+    mask_np = (
+        np.abs(f_arr)[None, :] + 0.5 * np.abs(alpha_arr)[:, None]
+    ) < _PRINCIPAL_DOMAIN_BOUNDARY
     return torch.as_tensor(mask_np, dtype=torch.bool, device=device)
 
 

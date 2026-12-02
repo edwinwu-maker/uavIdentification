@@ -227,14 +227,19 @@ def _build_beta_bin_slices(
 ) -> list[_BetaBinSlice]:
     """为单条对角偏移 d_eff 构造按 a_idx 分组的 z_raw 连续列切片。"""
     alpha_min, alpha_max = alpha_range
-    # 使用与原实现一致的 PyTorch 1D 浮点算术，保证 bin 边界 floor 行为完全对齐。
+    # 等宽半开区间 [alpha_min, alpha_max) 映射，使用 PyTorch 1D 浮点 floor 确定 bin 索引。
     alpha = torch.tensor(d_eff / nfft, dtype=real_dtype) + beta_valid
     abs_alpha = torch.abs(alpha)
     a_idx = torch.floor(
-        (alpha - alpha_min) / (alpha_max - alpha_min) * (alpha_bins - 1)
+        (alpha - alpha_min) / (alpha_max - alpha_min) * alpha_bins
     ).to(torch.long)
 
-    keep = (a_idx >= 0) & (a_idx < alpha_bins)
+    keep = (
+        (alpha >= alpha_min)
+        & (alpha < alpha_max)
+        & (a_idx >= 0)
+        & (a_idx < alpha_bins)
+    )
     if exclude_zero_alpha:
         keep = keep & (abs_alpha > zero_alpha_tol)
     if not torch.any(keep):
@@ -308,16 +313,11 @@ def _build_diagonal_plans(
     beta_valid = beta_raw[m_valid_t]
     m_valid = m_valid_t.numpy()
 
-    # 按目标 alpha 范围构造对角偏移 d = k - l：
-    # floor 网格的最后一个 bin（a_idx == alpha_bins - 1）覆盖 [alpha_max, alpha_max + da)，
-    # 上界需计入 da，避免大步长时漏掉最顶行的相邻对角线贡献；
+    # 按目标等宽半开区间 [alpha_min, alpha_max) 构造对角偏移 d = k - l（保留 ±1 通道余量覆盖 beta 偏移）；
     # 当 +d 与 -d 均需要时，利用复数循环谱共轭对称性 Z_{l,k}[m] = conj(Z_{k,l}[(-m) % P])，
     # 仅对 d > 0 计算一次通道乘积与第二级 FFT，同时为 +d 与 -d 规划切片。
-    alpha_step = (
-        (alpha_range[1] - alpha_range[0]) / (alpha_bins - 1) if alpha_bins > 1 else 0.0
-    )
     d_min = max(-(nfft - 1), math.floor(alpha_range[0] * nfft) - 1)
-    d_max = min(nfft - 1, math.ceil((alpha_range[1] + alpha_step) * nfft) + 1)
+    d_max = min(nfft - 1, math.ceil(alpha_range[1] * nfft) + 1)
     d_pair_max = min(d_max, -d_min)
     if d_pair_max >= 1:
         paired_diagonals = list(range(1, d_pair_max + 1))
@@ -385,14 +385,14 @@ def _build_diagonal_plans(
             f_mid = 0.5 * (fk + fl)
             abs_f = torch.abs(f_mid)
             f_idx = torch.floor(
-                (f_mid - f_min) / (f_max - f_min) * (f_bins - 1)
+                (f_mid - f_min) / (f_max - f_min) * f_bins
             ).to(torch.long)
 
             # 过滤 f_range/网格越界点，并提前剪除必然落在主定义域菱形外的通道对。
             min_abs_alpha = min(s.min_abs_alpha for s in slices)
             valid = (
                 (f_mid >= f_min)
-                & (f_mid <= f_max)
+                & (f_mid < f_max)
                 & (f_idx >= 0)
                 & (f_idx < f_bins)
                 & ((abs_f + 0.5 * min_abs_alpha) < _PRINCIPAL_DOMAIN_BOUNDARY)
@@ -621,6 +621,11 @@ def compute_fam_grid(
     # 恢复为 (alpha, f) 二维网格。
     scf_magnitude_grid = scf_magnitude_grid.reshape(alpha_bins, f_bins)
 
-    f_axis = np.linspace(f_range[0], f_range[1], f_bins)
-    alpha_axis = np.linspace(alpha_range[0], alpha_range[1], alpha_bins)
+    # f_axis 与 alpha_axis 表示等宽半开区间划分下各 bin 的中心坐标。
+    f_axis = f_range[0] + (np.arange(f_bins, dtype=np.float64) + 0.5) * (
+        (f_range[1] - f_range[0]) / f_bins
+    )
+    alpha_axis = alpha_range[0] + (np.arange(alpha_bins, dtype=np.float64) + 0.5) * (
+        (alpha_range[1] - alpha_range[0]) / alpha_bins
+    )
     return scf_magnitude_grid, f_axis, alpha_axis

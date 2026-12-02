@@ -42,8 +42,10 @@ from src.preprocess.scf import (
     DEFAULT_NYQUIST_GUARD_BINS,
     DEFAULT_PAIR_CHUNK_SIZE,
     DEFAULT_SAMPLE_LENGTH,
+    DEFAULT_SCF_ALPHA_BINS,
     DEFAULT_SCF_ALPHA_MAX,
     DEFAULT_SCF_ALPHA_RANGE,
+    DEFAULT_SCF_F_BINS,
     compute_scf,
 )
 from src.preprocess.random_snr_awgn import add_random_snr_awgn_with_snr
@@ -53,8 +55,8 @@ from src.utils.logger import logger
 from src.utils.paths import build_raw_sample_png_path, default_raw_data_dir
 from src.utils.plot import ScfSamplePlotter
 
-F_BINS = 257
-ALPHA_BINS = 257
+F_BINS = DEFAULT_SCF_F_BINS
+ALPHA_BINS = DEFAULT_SCF_ALPHA_BINS
 FAM_NFFT = DEFAULT_FAM_NFFT
 FAM_HOP = DEFAULT_FAM_HOP
 

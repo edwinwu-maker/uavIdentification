@@ -182,7 +182,7 @@ class StftSamplePlotter(_SingleChannelImagePlotter):
 class ScfSamplePlotter(_SingleChannelImagePlotter):
     """复用单个画布批量保存归一化 SCF/FAM 特征图，减少重复建图与布局开销。
 
-    构造时固定 f_axis 与 alpha_axis（单位均为 cycles/sample）；
+    构造时固定均匀 bin 中心坐标 f_axis 与 alpha_axis（单位均为 cycles/sample）；
     输入样本形状为 (1, H, W)，不再做归一化。推荐配合 with 语句使用。
     """
 
@@ -193,9 +193,11 @@ class ScfSamplePlotter(_SingleChannelImagePlotter):
         *,
         dpi: int = 150,
     ) -> None:
+        x0, x1 = _uniform_axis_bounds(f_axis)
+        y0, y1 = _uniform_axis_bounds(alpha_axis)
         super().__init__(
             figsize=(12, 5),
-            extent=[float(f_axis[0]), float(f_axis[-1]), float(alpha_axis[0]), float(alpha_axis[-1])],
+            extent=[x0, x1, y0, y1],
             xlabel="f (cycles/sample)",
             ylabel="alpha (cycles/sample)",
             colorbar_label="normalized |SCF|",

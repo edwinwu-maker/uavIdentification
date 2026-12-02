@@ -19,12 +19,16 @@ from src.preprocess.fam import (
 from src.preprocess.scf import (
     DEFAULT_FAM_HOP,
     DEFAULT_FAM_NFFT,
+    DEFAULT_SCF_ALPHA_BINS,
     DEFAULT_SCF_ALPHA_MAX,
     DEFAULT_SCF_ALPHA_RANGE,
+    DEFAULT_SCF_F_BINS,
     DEFAULT_SAMPLE_LENGTH,
+    _build_principal_domain_mask,
     _iter_scf_segments,
     compute_scf,
 )
+from src.utils.plot import ScfSamplePlotter
 
 
 def _reference_full_fam_grid(
@@ -68,7 +72,7 @@ def _reference_full_fam_grid(
         & (l_all >= min_channel)
         & (l_all <= max_channel)
         & (f_mid >= f_range[0])
-        & (f_mid <= f_range[1])
+        & (f_mid < f_range[1])
     )
     k_all = k_all[valid]
     l_all = l_all[valid]
@@ -88,9 +92,18 @@ def _reference_full_fam_grid(
     alpha = alpha[mask]
     z = z[mask]
 
-    f_idx = torch.floor((f - f_range[0]) / (f_range[1] - f_range[0]) * (f_bins - 1)).long()
-    a_idx = torch.floor((alpha - alpha_range[0]) / (alpha_range[1] - alpha_range[0]) * (alpha_bins - 1)).long()
-    in_grid = (f_idx >= 0) & (f_idx < f_bins) & (a_idx >= 0) & (a_idx < alpha_bins)
+    f_idx = torch.floor((f - f_range[0]) / (f_range[1] - f_range[0]) * f_bins).long()
+    a_idx = torch.floor((alpha - alpha_range[0]) / (alpha_range[1] - alpha_range[0]) * alpha_bins).long()
+    in_grid = (
+        (f >= f_range[0])
+        & (f < f_range[1])
+        & (alpha >= alpha_range[0])
+        & (alpha < alpha_range[1])
+        & (f_idx >= 0)
+        & (f_idx < f_bins)
+        & (a_idx >= 0)
+        & (a_idx < alpha_bins)
+    )
 
     grid_size = alpha_bins * f_bins
     flat_idx = (a_idx[in_grid] * f_bins + f_idx[in_grid]).reshape(-1)
@@ -142,10 +155,12 @@ def test_diagonal_pruning_matches_full_pair_reference(alpha_range, exclude_zero_
         exclude_zero_alpha=exclude_zero_alpha,
     )
 
-    assert f_axis[0] == pytest.approx(FAM_F_RANGE[0])
-    assert f_axis[-1] == pytest.approx(FAM_F_RANGE[1])
-    assert alpha_axis[0] == pytest.approx(alpha_range[0])
-    assert alpha_axis[-1] == pytest.approx(alpha_range[1])
+    df = (FAM_F_RANGE[1] - FAM_F_RANGE[0]) / 33
+    da = (alpha_range[1] - alpha_range[0]) / 33
+    assert f_axis[0] == pytest.approx(FAM_F_RANGE[0] + 0.5 * df)
+    assert f_axis[-1] == pytest.approx(FAM_F_RANGE[1] - 0.5 * df)
+    assert alpha_axis[0] == pytest.approx(alpha_range[0] + 0.5 * da)
+    assert alpha_axis[-1] == pytest.approx(alpha_range[1] - 0.5 * da)
     torch.testing.assert_close(grid, ref, atol=1e-6, rtol=1e-5)
 
 
@@ -372,8 +387,8 @@ def test_exclude_zero_alpha_suppresses_stationary_center_spike():
         x,
         nfft=64,
         hop=16,
-        f_bins=33,
-        alpha_bins=33,
+        f_bins=32,
+        alpha_bins=32,
         window="hann",
         device="cpu",
         alpha_range=(-0.2, 0.2),
@@ -383,8 +398,8 @@ def test_exclude_zero_alpha_suppresses_stationary_center_spike():
         x,
         nfft=64,
         hop=16,
-        f_bins=33,
-        alpha_bins=33,
+        f_bins=32,
+        alpha_bins=32,
         window="hann",
         device="cpu",
         alpha_range=(-0.2, 0.2),
@@ -393,15 +408,15 @@ def test_exclude_zero_alpha_suppresses_stationary_center_spike():
 
     assert grid_no_zero.max() < 0.1 * grid_with_zero.max()
 
-    # 对平稳复高斯噪声，剔除 alpha == 0 后中心两侧行（row 15/16）应恢复对称且低于未剔除时的尖峰。
+    # 对平稳复高斯噪声，偶数 alpha_bins=32 时 row 15 ([-Δα, 0)) 与 row 16 ([0, +Δα)) 关于 α=0 对称。
     gen = torch.Generator().manual_seed(42)
     noise = (torch.randn(4096, generator=gen) + 1j * torch.randn(4096, generator=gen)).to(torch.complex64)
     noise_with_zero, _, _ = compute_fam_grid(
         noise,
         nfft=64,
         hop=16,
-        f_bins=33,
-        alpha_bins=33,
+        f_bins=32,
+        alpha_bins=32,
         window="hann",
         device="cpu",
         alpha_range=(-0.2, 0.2),
@@ -411,14 +426,14 @@ def test_exclude_zero_alpha_suppresses_stationary_center_spike():
         noise,
         nfft=64,
         hop=16,
-        f_bins=33,
-        alpha_bins=33,
+        f_bins=32,
+        alpha_bins=32,
         window="hann",
         device="cpu",
         alpha_range=(-0.2, 0.2),
         exclude_zero_alpha=True,
     )
-    # 帧数对齐后，alpha == 0 尖峰严格落在 row 16；剔除后 row 16 显著下降并与 row 15 恢复对称。
+    # 半开区间下 alpha == 0 尖峰严格落在 row 16；剔除后 row 16 显著下降并与 row 15 恢复对称。
     assert noise_no_zero[16].mean() < 0.7 * noise_with_zero[16].mean()
     assert torch.isclose(noise_no_zero[15].mean(), noise_no_zero[16].mean(), rtol=1e-4)
 
@@ -442,6 +457,8 @@ def test_compute_scf_defaults_and_zscore_populated_mask():
     assert DEFAULT_SAMPLE_LENGTH == 10_000_000
     assert DEFAULT_FAM_NFFT == 1024
     assert DEFAULT_FAM_HOP == 256
+    assert DEFAULT_SCF_F_BINS == 256
+    assert DEFAULT_SCF_ALPHA_BINS == 256
     assert DEFAULT_SCF_ALPHA_MAX == pytest.approx(0.2)
     assert DEFAULT_SCF_ALPHA_RANGE == (-0.2, 0.2)
 
@@ -463,10 +480,12 @@ def test_compute_scf_defaults_and_zscore_populated_mask():
     assert scf.shape == (1, 33, 33)
     assert scf.dtype == torch.float32
     assert torch.isfinite(scf).all()
-    assert alpha_axis[0] == pytest.approx(-0.2)
-    assert alpha_axis[-1] == pytest.approx(0.2)
-    assert f_axis[0] == pytest.approx(-0.5)
-    assert f_axis[-1] == pytest.approx(0.5)
+    df = 1.0 / 33
+    da = 0.4 / 33
+    assert alpha_axis[0] == pytest.approx(-0.2 + 0.5 * da)
+    assert alpha_axis[-1] == pytest.approx(0.2 - 0.5 * da)
+    assert f_axis[0] == pytest.approx(-0.5 + 0.5 * df)
+    assert f_axis[-1] == pytest.approx(0.5 - 0.5 * df)
 
     # 非零有效像素经 z-score 后均值应接近 0、标准差接近 1。
     nonzero = scf[0][scf[0] != 0.0]
@@ -505,8 +524,8 @@ def test_compute_scf_averages_across_segments(monkeypatch):
     grid_list[0][2, 2] = 9.0
     grid_list[1][2, 2] = 1.0
     grid_iter = iter(grid_list)
-    f_axis = np.linspace(-0.5, 0.5, 5)
-    alpha_axis = np.linspace(-0.2, 0.2, 5)
+    f_axis = -0.5 + (np.arange(5, dtype=np.float64) + 0.5) * (1.0 / 5)
+    alpha_axis = -0.2 + (np.arange(5, dtype=np.float64) + 0.5) * (0.4 / 5)
 
     def fake_compute_fam_grid(*args, **kwargs):
         return next(grid_iter), f_axis, alpha_axis
@@ -537,6 +556,8 @@ def test_scf_scripts_parse_new_defaults_and_validate_alpha_max():
     ):
         args = parse(required)
         assert args.segment_samples == args.sample_length == 10_000_000
+        assert args.f_bins == DEFAULT_SCF_F_BINS == 256
+        assert args.alpha_bins == DEFAULT_SCF_ALPHA_BINS == 256
         assert args.pair_chunk_size == 512
         assert args.fam_nfft == DEFAULT_FAM_NFFT
         assert args.fam_hop == DEFAULT_FAM_HOP
@@ -626,8 +647,10 @@ def test_precompute_scf_h5_writes_alpha_range_and_metadata(tmp_path: Path, segme
 
     with h5py.File(output_dir / "T0010_S1000_demo.h5", "r") as h5f:
         assert h5f["scf"].shape == (1, 1, 17, 17)
-        assert h5f["alpha_axis"][0] == pytest.approx(-0.2)
-        assert h5f["alpha_axis"][-1] == pytest.approx(0.2)
+        assert h5f["f_axis"][0] == pytest.approx(-0.5 + 0.5 * (1.0 / 17))
+        assert h5f["f_axis"][-1] == pytest.approx(0.5 - 0.5 * (1.0 / 17))
+        assert h5f["alpha_axis"][0] == pytest.approx(-0.2 + 0.5 * (0.4 / 17))
+        assert h5f["alpha_axis"][-1] == pytest.approx(0.2 - 0.5 * (0.4 / 17))
         assert np.allclose(h5f.attrs["alpha_range"], np.array([-0.2, 0.2], dtype=np.float32))
         assert int(h5f.attrs["sample_length"]) == 512
         assert int(h5f.attrs["segment_hop_samples"]) == (256 if segment_hop is None else segment_hop)
@@ -682,8 +705,8 @@ def test_nyquist_guard_bins_excludes_hann_adjacent_channels_and_suppresses_nyqui
         sig,
         nfft=128,
         hop=32,
-        f_bins=17,
-        alpha_bins=17,
+        f_bins=16,
+        alpha_bins=16,
         window="hann",
         device="cpu",
         alpha_range=(-0.002, 0.002),
@@ -693,13 +716,16 @@ def test_nyquist_guard_bins_excludes_hann_adjacent_channels_and_suppresses_nyqui
         sig,
         nfft=128,
         hop=32,
-        f_bins=17,
-        alpha_bins=17,
+        f_bins=16,
+        alpha_bins=16,
         window="hann",
         device="cpu",
         alpha_range=(-0.002, 0.002),
         nyquist_guard_bins=1,
     )
+    # 等宽半开 bin 下最外侧两列为 0 与 f_bins - 1 (15)，护栏启用后两列均保持有效填充且杂散显著压制。
+    assert float(raw_guarded[:, 0].max()) > 0.0
+    assert float(raw_guarded[:, 15].max()) > 0.0
     assert float(raw_guarded[:, 0].max()) < 1e-2 * float(raw_no_guard[:, 0].max())
     assert float(raw_guarded[:, 15].max()) < 1e-2 * float(raw_no_guard[:, 15].max())
 
@@ -707,8 +733,8 @@ def test_nyquist_guard_bins_excludes_hann_adjacent_channels_and_suppresses_nyqui
         sig,
         segment_samples=n_samples,
         segment_hop_samples=n_samples,
-        f_bins=17,
-        alpha_bins=17,
+        f_bins=16,
+        alpha_bins=16,
         device="cpu",
         pair_chunk_size=128,
         fam_nfft=128,
@@ -720,8 +746,8 @@ def test_nyquist_guard_bins_excludes_hann_adjacent_channels_and_suppresses_nyqui
         sig,
         segment_samples=n_samples,
         segment_hop_samples=n_samples,
-        f_bins=17,
-        alpha_bins=17,
+        f_bins=16,
+        alpha_bins=16,
         device="cpu",
         pair_chunk_size=128,
         fam_nfft=128,
@@ -729,8 +755,8 @@ def test_nyquist_guard_bins_excludes_hann_adjacent_channels_and_suppresses_nyqui
         alpha_range=(-0.002, 0.002),
         nyquist_guard_bins=1,
     )
-    # guard=0 时 Hann 主瓣 ±1 bin 泄漏使最外侧两列（0 与 15）冲到高位正异常；
-    # guard=1 排除 k ∈ {0, 1, nfft-1} 后，两列回落至深阻带负值。
+    # guard=0 时 Hann 主瓣 ±1 bin 泄漏使对称最外侧两列（0 与 15）冲到高位正异常；
+    # guard=1 排除 k ∈ {0, 1, nfft-1} 后，两列均回落至深阻带负值。
     assert float(scf_no_guard[0, :, 0].max()) > 2.0
     assert float(scf_no_guard[0, :, 15].max()) > 2.0
     assert float(scf_guarded[0, :, 0].max()) < 0.0
@@ -866,3 +892,82 @@ def test_alpha_bins_resolution_warning_dedup_and_preserves_shape(monkeypatch, ca
             alpha_range=(-0.1, 0.1),
         )
         assert len(caplog.records) == 1
+
+
+def test_equal_width_bins_have_no_rightmost_dead_column_and_symmetric_principal_mask():
+    gen = torch.Generator().manual_seed(202604)
+    x_short = (
+        torch.randn(4096, generator=gen) + 1j * torch.randn(4096, generator=gen)
+    ).to(torch.complex64)
+    grid, f_axis, alpha_axis = compute_fam_grid(
+        x_short,
+        nfft=1024,
+        hop=256,
+        f_bins=256,
+        alpha_bins=256,
+        n_blocks=8,
+        window="hann",
+        device="cpu",
+        dtype=torch.complex64,
+        pair_chunk_size=512,
+        f_range=(-0.5, 0.5),
+        alpha_range=(-0.2, 0.2),
+        exclude_zero_alpha=True,
+    )
+    # 256 列等宽半开分箱下每一列（含首列 0 与末列 255）都应有非零命中，不再出现最右死列。
+    assert bool((grid > 0).any(dim=0).all())
+    assert float(grid[:, 0].max()) > 0.0
+    assert float(grid[:, -1].max()) > 0.0
+
+    # bin 中心坐标构造的主定义域掩码应严格满足上下与左右对称，且首末列在 alpha≈0 附近均为有效区。
+    mask = _build_principal_domain_mask(f_axis, alpha_axis)
+    assert torch.equal(mask, torch.flip(mask, dims=[0]))
+    assert torch.equal(mask, torch.flip(mask, dims=[1]))
+    assert torch.equal(mask[:, 0], mask[:, -1])
+    assert bool(mask[127, 0]) and bool(mask[128, 0])
+    assert bool(mask[127, -1]) and bool(mask[128, -1])
+
+    # 窄 alpha_range=(-2.5e-5, 2.5e-5) 的主定义域掩码同样严格对称且首末列有效。
+    narrow_ref_alpha_axis = -2.5e-5 + (np.arange(256, dtype=np.float64) + 0.5) * (5.0e-5 / 256)
+    mask_narrow_ref = _build_principal_domain_mask(f_axis, narrow_ref_alpha_axis)
+    assert torch.equal(mask_narrow_ref, torch.flip(mask_narrow_ref, dims=[0]))
+    assert torch.equal(mask_narrow_ref, torch.flip(mask_narrow_ref, dims=[1]))
+    assert torch.equal(mask_narrow_ref[:, 0], mask_narrow_ref[:, -1])
+    assert bool(mask_narrow_ref[127, 0]) and bool(mask_narrow_ref[128, -1])
+
+    # 按 100 ms / alpha_max=2.5e-5 相同分辨率比（Δα = 1.95 * Δβ）构造窄 alpha 网格，
+    # 验证偶数 alpha_bins=256 在 exclude_zero_alpha=True 时中心两行（127 与 128）均满列命中无死行。
+    n_blocks = 512
+    hop = 256
+    nfft = 1024
+    delta_beta = 1.0 / (n_blocks * hop)
+    narrow_alpha_max = (256 / 2) * 1.95 * delta_beta
+    x_long = (
+        torch.randn(n_blocks * hop + nfft, generator=gen)
+        + 1j * torch.randn(n_blocks * hop + nfft, generator=gen)
+    ).to(torch.complex64)
+    narrow_grid, _, _ = compute_fam_grid(
+        x_long,
+        nfft=nfft,
+        hop=hop,
+        f_bins=256,
+        alpha_bins=256,
+        n_blocks=n_blocks,
+        window="hann",
+        device="cpu",
+        dtype=torch.complex64,
+        pair_chunk_size=512,
+        f_range=(-0.5, 0.5),
+        alpha_range=(-narrow_alpha_max, narrow_alpha_max),
+        exclude_zero_alpha=True,
+    )
+    assert bool((narrow_grid > 0).any(dim=0).all())
+    assert bool((narrow_grid[127] > 0).all())
+    assert bool((narrow_grid[128] > 0).all())
+
+
+def test_scf_sample_plotter_recovers_exact_outer_extent_from_bin_centers():
+    f_axis = -0.5 + (np.arange(256, dtype=np.float64) + 0.5) * (1.0 / 256)
+    alpha_axis = -0.2 + (np.arange(256, dtype=np.float64) + 0.5) * (0.4 / 256)
+    with ScfSamplePlotter(f_axis, alpha_axis) as plotter:
+        assert list(plotter._image.get_extent()) == pytest.approx([-0.5, 0.5, -0.2, 0.2])

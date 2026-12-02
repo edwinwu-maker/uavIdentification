@@ -51,7 +51,9 @@ from src.preprocess.scf import (
     DEFAULT_NYQUIST_GUARD_BINS,
     DEFAULT_PAIR_CHUNK_SIZE,
     DEFAULT_SAMPLE_LENGTH,
+    DEFAULT_SCF_ALPHA_BINS,
     DEFAULT_SCF_ALPHA_MAX,
+    DEFAULT_SCF_F_BINS,
     compute_scf,
 )
 from src.training.model_io import load_model
@@ -63,8 +65,8 @@ from src.utils.paths import default_raw_data_dir, model_dir, figures_dir, metric
 
 DEFAULT_SNRS = [-15, -10, -7.5, -5, -2.5, 0, 2.5, 5, 7.5, 10]
 DEFAULT_SEGMENT_HOP_SAMPLES = None
-DEFAULT_F_BINS = 257
-DEFAULT_ALPHA_BINS = 257
+DEFAULT_F_BINS = DEFAULT_SCF_F_BINS
+DEFAULT_ALPHA_BINS = DEFAULT_SCF_ALPHA_BINS
 DEFAULT_BATCH_SIZE = 1
 DEFAULT_SEED = 42
 DEFAULT_MODEL_NAME = "best_scf_16class_model.pth"
