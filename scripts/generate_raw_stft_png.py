@@ -4,11 +4,10 @@ Usage:
   python scripts/generate_raw_stft_png.py --data-dir ~/Desktop/dataset/droneRFa --snrs -10 0 10
   python scripts/generate_raw_stft_png.py --data-dir ~/Desktop/dataset/droneRFa --clean
   python scripts/generate_raw_stft_png.py --data-dir ... --snrs 0 --device cuda:0 --batch-size 1
-  python scripts/generate_raw_stft_png.py --data-dir ... --snrs -5 5 --max-files 1 --max-samples-per-file 1
 
 由原始 IQ 计算 STFT；--clean 与 --snrs 必选其一，每张 PNG 对应一个 RF 通道样本。
 T0000 背景文件分别处理 RF0/RF1，其他文件按 S 编码选择通道：
-S0000-S0111 使用 RF0，S1000-S1111 使用 RF1；样本上限按通道分别生效。
+S0000-S0111 使用 RF0，S1000-S1111 使用 RF1。
 相同种子和批次划分可复现加噪结果，改变 --batch-size 会改变噪声。
 """
 
@@ -60,12 +59,11 @@ def process_one_mat(
     sample_length: int,
     batch_size: int,
     device: str,
-    max_samples_per_file: int | None,
     noise_seed: int,
 ) -> int:
     """读取一个原始文件，为各样本和条件导图，返回所选通道的源样本数之和。
 
-    max_samples_per_file 分别限制每个 RF 通道，不足一个完整样本的尾部不处理。
+    不足一个完整样本的尾部不处理。
     返回值不乘以 SNR 条件数量；相同 noise_seed、文件和批次划分可复现噪声。
     读取、计算或绘图异常向外传播，源文件句柄始终通过上下文管理器关闭。
     """
@@ -90,10 +88,8 @@ def process_one_mat(
     # 句柄与复用画布覆盖整文件的所有通道和条件，异常退出也会关闭。
     with h5py.File(mat_path, "r") as src, StftSamplePlotter(freqs, times) as plotter:
         for rf_channel in rf_channels:
-            # 样本上限分别作用于每个所选通道。
             num_samples = count_iq_samples(
                 src, rf_channel=rf_channel, sample_length=sample_length,
-                max_samples=max_samples_per_file,
             )
             total_samples += num_samples
             batch_starts = range(0, num_samples, batch_size)
@@ -157,10 +153,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="STFT batch size")
     parser.add_argument("--device", type=str, default=default_device(),
                         help='Torch device, e.g. "cpu", "cuda:0", or "mps"')
-    parser.add_argument("--max-files", type=int, default=None,
-                        help="Process at most this many .mat files")
-    parser.add_argument("--max-samples-per-file", type=int, default=None,
-                        help="Process at most this many samples from each .mat file")
     parser.add_argument("--noise-seed", type=int, default=42,
                         help="Seed for deterministic AWGN")
     return parser.parse_args(argv)
@@ -180,8 +172,8 @@ def main() -> None:
     device = "cuda:0" if args.device == "cuda" else args.device
     snrs = tuple(args.snrs or ())
 
-    # 复用稳定的文件筛选顺序与类别规则，再应用文件数量上限。
-    mat_files = select_mat_files(data_dir, max_files=args.max_files)
+    # 复用稳定的文件筛选顺序与类别规则。
+    mat_files = select_mat_files(data_dir)
     if not mat_files:
         raise ValueError(f"No .mat files found in {data_dir}")
 
@@ -204,7 +196,6 @@ def main() -> None:
             sample_length=args.sample_length,
             batch_size=args.batch_size,
             device=device,
-            max_samples_per_file=args.max_samples_per_file,
             noise_seed=args.noise_seed,
         )
 

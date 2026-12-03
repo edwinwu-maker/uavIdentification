@@ -3,12 +3,11 @@
 Usage:
   ~/Desktop/venv/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa
   ~/Desktop/venv/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --device mps
-  ~/Desktop/venv/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --max-files 1 --max-samples-per-file 1
 
 由原始 clean IQ（不加窗）对每 10_000_000 个采样点做单次全长 FFT，
 绘图阶段按频率分箱做 min-max 保峰包络下采样，横轴显示基带物理频率（-50 ~ +50 MHz）。
 T0000 背景文件分别处理 RF0/RF1，其他文件按 S 编码选择通道：
-S0000-S0111 使用 RF0，S1000-S1111 使用 RF1；样本上限按通道分别生效。
+S0000-S0111 使用 RF0，S1000-S1111 使用 RF1。
 """
 
 from __future__ import annotations
@@ -116,11 +115,10 @@ def process_one_mat(
     sample_rate: float = FS,
     plot_bins: int = DEFAULT_PLOT_BINS,
     device: str = "cpu",
-    max_samples_per_file: int | None = None,
 ) -> int:
     """读取一个原始文件，为所选通道的各 clean IQ 样本导出 FFT PNG，返回处理样本总数。
 
-    max_samples_per_file 分别限制每个 RF 通道，不足一个完整样本的尾部不处理。
+    不足一个完整样本的尾部不处理。
     读取、计算或绘图异常向外传播，源文件句柄与复用画布始终通过上下文管理器关闭。
     """
     filename = os.path.basename(mat_path)
@@ -136,7 +134,6 @@ def process_one_mat(
                 src,
                 rf_channel=rf_channel,
                 sample_length=sample_length,
-                max_samples=max_samples_per_file,
             )
             total_samples += num_samples
             for sample_idx in tqdm(
@@ -210,18 +207,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=default_device(),
         help='Torch device, e.g. "cpu", "cuda:0", or "mps"',
     )
-    parser.add_argument(
-        "--max-files",
-        type=int,
-        default=None,
-        help="Process at most this many .mat files",
-    )
-    parser.add_argument(
-        "--max-samples-per-file",
-        type=int,
-        default=None,
-        help="Process at most this many samples from each selected RF channel",
-    )
     args = parser.parse_args(argv)
     if args.sample_length <= 0:
         parser.error("--sample-length must be positive")
@@ -241,7 +226,7 @@ def main() -> None:
         save_root = Path(data_dir).parent / "DroneRFa_fft_png"
     device = "cuda:0" if args.device == "cuda" else args.device
 
-    mat_files = select_mat_files(data_dir, max_files=args.max_files)
+    mat_files = select_mat_files(data_dir)
     if not mat_files:
         raise ValueError(f"No .mat files found in {data_dir}")
 
@@ -259,7 +244,6 @@ def main() -> None:
             sample_rate=FS,
             plot_bins=args.plot_bins,
             device=device,
-            max_samples_per_file=args.max_samples_per_file,
         )
 
     logger.info("All done. %d files, %d PNGs", len(mat_files), total_samples)

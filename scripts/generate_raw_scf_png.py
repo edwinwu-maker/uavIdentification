@@ -5,11 +5,10 @@ Usage:
   python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --clean
   python scripts/generate_raw_scf_png.py --data-dir ... --clean --alpha-max 0.2 --fam-nfft 1024 --fam-hop 256
   python scripts/generate_raw_scf_png.py --data-dir ... --snrs 0 --device cuda:0 --pair-chunk-size 4096
-  python scripts/generate_raw_scf_png.py --data-dir ... --snrs -5 5 --max-files 1 --max-samples-per-file 1
 
 由原始 IQ 计算 SCF/FAM；--clean 与 --snrs 必选其一，每张 PNG 对应一个 RF 通道样本。
 T0000 背景文件分别处理 RF0/RF1，其他文件按 S 编码选择通道：
-S0000-S0111 使用 RF0，S1000-S1111 使用 RF1；样本上限按通道分别生效。
+S0000-S0111 使用 RF0，S1000-S1111 使用 RF1。
 噪声种子由文件名、RF 通道和样本索引派生，保持这些信息及 noise_seed 可复现噪声。
 """
 
@@ -39,7 +38,6 @@ from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_FAM_HOP,
     DEFAULT_FAM_NFFT,
-    DEFAULT_NYQUIST_GUARD_BINS,
     DEFAULT_PAIR_CHUNK_SIZE,
     DEFAULT_SAMPLE_LENGTH,
     DEFAULT_SCF_ALPHA_BINS,
@@ -74,18 +72,16 @@ def process_one_mat(
     fam_hop: int,
     alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
     exclude_zero_alpha: bool = True,
-    nyquist_guard_bins: int = DEFAULT_NYQUIST_GUARD_BINS,
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     f_bins: int,
     alpha_bins: int,
     device: str,
     pair_chunk_size: int,
-    max_samples_per_file: int | None,
     noise_seed: int,
 ) -> int:
     """读取一个原始文件，为各样本和条件导图，返回所选通道的源样本数之和。
 
-    max_samples_per_file 分别限制每个 RF 通道，不足一个完整样本的尾部不处理。
+    不足一个完整样本的尾部不处理。
     返回值不乘以 SNR 条件数量；噪声身份包含文件名、RF 通道及样本索引。
     读取、计算或绘图异常向外传播，源文件句柄始终通过上下文管理器关闭。
     """
@@ -105,10 +101,8 @@ def process_one_mat(
         # 句柄覆盖整文件的所有通道和条件，异常退出也会关闭。
         with h5py.File(mat_path, "r") as src:
             for rf_channel in rf_channels:
-                # 样本上限分别作用于每个所选通道。
                 num_samples = count_iq_samples(
                     src, rf_channel=rf_channel, sample_length=sample_length,
-                    max_samples=max_samples_per_file,
                 )
                 total_samples += num_samples
                 for sample_idx in tqdm(
@@ -137,7 +131,6 @@ def process_one_mat(
                             f_bins=f_bins, alpha_bins=alpha_bins, device=device,
                             pair_chunk_size=pair_chunk_size, fam_nfft=fam_nfft, fam_hop=fam_hop,
                             alpha_range=alpha_range, exclude_zero_alpha=exclude_zero_alpha,
-                            nyquist_guard_bins=nyquist_guard_bins,
                             dynamic_range_db=dynamic_range_db,
                         )
                         # compute_scf 已返回主定义域 z-score 标准化后的 (1, H, W) 单通道 SCF，沿用其坐标轴。
@@ -191,8 +184,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Half-width of normalized cyclic frequency range [-alpha_max, alpha_max]")
     parser.add_argument("--keep-zero-alpha", action="store_true",
                         help="Keep exact alpha=0 stationary PSD points instead of excluding them")
-    parser.add_argument("--nyquist-guard-bins", type=int, default=DEFAULT_NYQUIST_GUARD_BINS,
-                        help="Number of circular FFT channels adjacent to Nyquist excluded on each side (default: %(default)s)")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--f-bins", type=int, default=F_BINS,
@@ -203,10 +194,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help='FAM compute device: "cpu", "cuda:0", or "mps"')
     parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE,
                         help="Number of (k, l) channel pairs per torch batch (default: %(default)s)")
-    parser.add_argument("--max-files", type=int, default=None,
-                        help="Process at most this many .mat files")
-    parser.add_argument("--max-samples-per-file", type=int, default=None,
-                        help="Process at most this many samples from each .mat file")
     parser.add_argument("--noise-seed", type=int, default=42,
                         help="Seed for deterministic AWGN")
     args = parser.parse_args(argv)
@@ -214,8 +201,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.segment_samples = args.sample_length
     if not (0.0 < args.alpha_max <= 1.0):
         parser.error("--alpha-max must be in (0, 1]")
-    if args.nyquist_guard_bins < 0:
-        parser.error("--nyquist-guard-bins must be non-negative")
     if args.dynamic_range_db <= 0:
         parser.error("--dynamic-range-db must be positive")
     return args
@@ -235,8 +220,8 @@ def main() -> None:
     device = "cuda:0" if args.device == "cuda" else args.device
     snrs = tuple(args.snrs or ())
 
-    # 复用稳定的文件筛选顺序与类别规则，再应用文件数量上限。
-    mat_files = select_mat_files(data_dir, max_files=args.max_files)
+    # 复用稳定的文件筛选顺序与类别规则。
+    mat_files = select_mat_files(data_dir)
     if not mat_files:
         raise ValueError(f"No .mat files found in {data_dir}")
 
@@ -263,13 +248,11 @@ def main() -> None:
             fam_hop=args.fam_hop,
             alpha_range=(-args.alpha_max, args.alpha_max),
             exclude_zero_alpha=not args.keep_zero_alpha,
-            nyquist_guard_bins=args.nyquist_guard_bins,
             dynamic_range_db=args.dynamic_range_db,
             f_bins=args.f_bins,
             alpha_bins=args.alpha_bins,
             device=device,
             pair_chunk_size=args.pair_chunk_size,
-            max_samples_per_file=args.max_samples_per_file,
             noise_seed=args.noise_seed,
         )
 

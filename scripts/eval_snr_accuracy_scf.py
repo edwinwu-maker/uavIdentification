@@ -48,7 +48,6 @@ from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_FAM_HOP,
     DEFAULT_FAM_NFFT,
-    DEFAULT_NYQUIST_GUARD_BINS,
     DEFAULT_PAIR_CHUNK_SIZE,
     DEFAULT_SAMPLE_LENGTH,
     DEFAULT_SCF_ALPHA_BINS,
@@ -106,8 +105,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Half-width of normalized cyclic frequency range [-alpha_max, alpha_max]")
     parser.add_argument("--keep-zero-alpha", action="store_true",
                         help="Keep exact alpha=0 stationary PSD points instead of excluding them")
-    parser.add_argument("--nyquist-guard-bins", type=int, default=DEFAULT_NYQUIST_GUARD_BINS,
-                        help="Number of circular FFT channels adjacent to Nyquist excluded on each side (default: %(default)s)")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--max-samples-per-file", type=int, default=None)
@@ -126,8 +123,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.segment_samples = args.sample_length
     if not (0.0 < args.alpha_max <= 1.0):
         parser.error("--alpha-max must be in (0, 1]")
-    if args.nyquist_guard_bins < 0:
-        parser.error("--nyquist-guard-bins must be non-negative")
     if args.dynamic_range_db <= 0:
         parser.error("--dynamic-range-db must be positive")
 
@@ -240,7 +235,6 @@ def main() -> None:
                             fam_hop=args.fam_hop,
                             alpha_range=(-args.alpha_max, args.alpha_max),
                             exclude_zero_alpha=not args.keep_zero_alpha,
-                            nyquist_guard_bins=args.nyquist_guard_bins,
                             dynamic_range_db=args.dynamic_range_db,
                         )
                         scf_batch.append(scf)

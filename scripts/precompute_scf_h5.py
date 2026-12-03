@@ -32,7 +32,6 @@ from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
     DEFAULT_FAM_HOP,
     DEFAULT_FAM_NFFT,
-    DEFAULT_NYQUIST_GUARD_BINS,
     DEFAULT_PAIR_CHUNK_SIZE,
     DEFAULT_SAMPLE_LENGTH,
     DEFAULT_SCF_ALPHA_BINS,
@@ -78,8 +77,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Half-width of normalized cyclic frequency range [-alpha_max, alpha_max]")
     parser.add_argument("--keep-zero-alpha", action="store_true",
                         help="Keep exact alpha=0 stationary PSD points instead of excluding them")
-    parser.add_argument("--nyquist-guard-bins", type=int, default=DEFAULT_NYQUIST_GUARD_BINS,
-                        help="Number of circular FFT channels adjacent to Nyquist excluded on each side (default: %(default)s)")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF amplitude compression")
     parser.add_argument("--f-bins", type=int, default=F_BINS,
@@ -117,8 +114,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # 转换前校验噪声范围与互斥选项，避免无效配置进入文件处理。
     if not (0.0 < args.alpha_max <= 1.0):
         parser.error("--alpha-max must be in (0, 1]")
-    if args.nyquist_guard_bins < 0:
-        parser.error("--nyquist-guard-bins must be non-negative")
     if args.dynamic_range_db <= 0:
         parser.error("--dynamic-range-db must be positive")
     if args.snr_min > args.snr_max:
@@ -147,7 +142,6 @@ def process_one_mat(
     fam_hop: int = DEFAULT_FAM_HOP,
     alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
     exclude_zero_alpha: bool = True,
-    nyquist_guard_bins: int = DEFAULT_NYQUIST_GUARD_BINS,
     dynamic_range_db: float = DEFAULT_DYNAMIC_RANGE_DB,
     noise_profile: str = "random",
     snr_min: float = -5.0,
@@ -213,7 +207,6 @@ def process_one_mat(
             h5f.attrs["fam_hop"] = int(fam_hop)
             h5f.attrs["alpha_range"] = np.asarray(alpha_range, dtype=np.float32)
             h5f.attrs["exclude_zero_alpha"] = bool(exclude_zero_alpha)
-            h5f.attrs["nyquist_guard_bins"] = int(nyquist_guard_bins)
             h5f.attrs["dynamic_range_db"] = float(dynamic_range_db)
             h5f.attrs["normalization"] = "db_principal_zscore"
 
@@ -284,7 +277,6 @@ def process_one_mat(
                             fam_hop=fam_hop,
                             alpha_range=alpha_range,
                             exclude_zero_alpha=exclude_zero_alpha,
-                            nyquist_guard_bins=nyquist_guard_bins,
                             dynamic_range_db=dynamic_range_db,
                         )
                         # 按 RF 通道分组，组内以源样本、增强版本的顺序保存。
@@ -344,7 +336,6 @@ def main() -> None:
             "fam_hop": args.fam_hop,
             "alpha_range": (-args.alpha_max, args.alpha_max),
             "exclude_zero_alpha": not args.keep_zero_alpha,
-            "nyquist_guard_bins": args.nyquist_guard_bins,
             "dynamic_range_db": args.dynamic_range_db,
             "device": args.device,
             "pair_chunk_size": args.pair_chunk_size,
