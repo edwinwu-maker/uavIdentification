@@ -4,6 +4,8 @@ Usage:
   ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/clean_stft_h5
   python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --work-dir outputs/stft_deepcluster
   python scripts/train_stft_deepcluster.py --data-dir ... --labels 4 6 8 --n-clusters 16
+  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 0 --n-clusters 12 --work-dir outputs/stft_deepcluster_ch0
+  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 1 --n-clusters 16 --work-dir outputs/stft_deepcluster_ch1
   ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py --data-dir ... --input-mode rgb --work-dir outputs/stft_deepcluster_rgb
   python scripts/train_stft_deepcluster.py --data-dir ... --reuse-review-dir outputs/stft_deepcluster_reference
 """
@@ -34,6 +36,7 @@ from src.utils.files import read_csv_records
 from src.utils.random import set_random_seed
 
 DEFAULT_LABELS = (4, 6, 8, 10, 11, 12, 13, 14, 15, 16)
+DEFAULT_RF_CHANNELS = (0, 1)
 
 
 def parse_args():
@@ -43,6 +46,9 @@ def parse_args():
     parser.add_argument("--input-mode", choices=("stft", "rgb"), default="stft",
                         help="Single-channel STFT matrix (default) or jet RGB pixels after pooling")
     parser.add_argument("--labels", nargs="+", type=int, default=list(DEFAULT_LABELS))
+    parser.add_argument("--rf-channels", nargs="+", type=int, choices=DEFAULT_RF_CHANNELS,
+                        default=list(DEFAULT_RF_CHANNELS),
+                        help="RF channels to include (0, 1, or both; default: 0 1)")
     parser.add_argument("--device", default=default_device())
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=0)
@@ -68,13 +74,22 @@ def main():
         raise ValueError("n-clusters must be >= 2")
     if not set(args.labels).issubset(set(range(2, 17))):
         raise ValueError("labels must be original UAV labels within 2..16")
+    rf_channels = sorted(set(args.rf_channels))
+    if not rf_channels or not set(rf_channels).issubset(set(DEFAULT_RF_CHANNELS)):
+        raise ValueError("rf-channels must be within 0..1")
     
     set_random_seed(args.seed)
     device = setup_device(args.device, logger)
-    samples = [sample for sample in scan_clean_stft_h5(args.data_dir) if sample.label in args.labels]
+    samples = [
+        sample for sample in scan_clean_stft_h5(args.data_dir)
+        if sample.label in args.labels and sample.rf_channel in rf_channels
+    ]
     if len(samples) < args.n_clusters:
         raise ValueError("Selected samples must cover n-clusters")
-    logger.info("Selected %d UAV samples from labels %s", len(samples), sorted(set(args.labels)))
+    logger.info(
+        "Selected %d UAV samples from labels %s and rf_channels %s",
+        len(samples), sorted(set(args.labels)), rf_channels,
+    )
     fingerprint, fingerprint_payload = compute_dataset_fingerprint(samples, logger)
     work_dir = Path(args.work_dir).expanduser()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -107,6 +122,7 @@ def main():
                                          reuse_review_dir=args.reuse_review_dir)
         
         parameters = vars(args) | {
+            "rf_channels": rf_channels,
             "reuse_review_dir": str(args.reuse_review_dir) if args.reuse_review_dir else None,
         }
         training_summary = {
