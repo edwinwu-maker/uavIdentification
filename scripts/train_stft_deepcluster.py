@@ -40,8 +40,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Train STFT DeepCluster and create blinded review materials")
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--work-dir", default="outputs/stft_deepcluster")
-    parser.add_argument("--input-mode", choices=("grayscale", "rgb"), default="grayscale",
-                        help="Single-channel STFT (default) or jet RGB pixels after pooling")
+    parser.add_argument("--input-mode", choices=("stft", "rgb"), default="stft",
+                        help="Single-channel STFT matrix (default) or jet RGB pixels after pooling")
     parser.add_argument("--labels", nargs="+", type=int, default=list(DEFAULT_LABELS))
     parser.add_argument("--device", default=default_device())
     parser.add_argument("--batch-size", type=int, default=32)

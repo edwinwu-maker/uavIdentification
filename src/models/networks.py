@@ -38,7 +38,7 @@ class DroneRFaResNet18(nn.Module):
 class StftCNN(nn.Module):
     """五层 Conv-BN-ReLU 与全局平均池化，用于快速验证深度聚类。"""
 
-    # latent_dim 为输出特征维度（默认 128），in_channels 为输入通道数（灰度 1、RGB 3）。
+    # latent_dim 为输出特征维度（默认 128），in_channels 为输入通道数（STFT 1、RGB 3）。
     def __init__(self, latent_dim: int = 128, in_channels: int = 1) -> None:
         super().__init__()
         if in_channels not in (1, 3):

@@ -97,9 +97,9 @@ class CleanStftClusteringDataset(Dataset):
     """Lazily load clean UAV STFT rows and return stable global indices."""
 
     def __init__(self, samples: list[StftClusterSample], *, output_size: int = 256,
-                 input_mode: str = "grayscale") -> None:
-        if input_mode not in ("grayscale", "rgb"):
-            raise ValueError("input_mode must be grayscale or rgb")
+                 input_mode: str = "stft") -> None:
+        if input_mode not in ("stft", "rgb"):
+            raise ValueError("input_mode must be stft or rgb")
         self.samples = samples
         self.output_size = output_size
         self.input_mode = input_mode

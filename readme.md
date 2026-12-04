@@ -192,7 +192,7 @@ H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM �
 
 训练固定执行 `--epochs` 指定的轮数，默认20轮。history 和日志保留轮间 `reassignment_nmi` 作为诊断指标，不参与停止决策。训练结束后重新编码、聚类，最终聚类种子为 `seed + epochs`；checkpoint 与训练报告的 `training_summary` 记录 `epochs_requested` 和 `epochs_completed`。
 
-输入形式由 `--input-mode grayscale|rgb` 选择，默认 `grayscale` 保持原单通道浮点矩阵输入。两种模式均从 H5 读取 STFT，截断至 `[-5, 5]`、除以 5 并平均池化至 256×256，保持原坐标方向；`rgb` 再以固定 256 色 `jet` 查找表映射为三通道像素矩阵，RGB 分量统一缩放至 `[-1, 1]`。输入不包含标题、坐标轴、色条或留白，也不需要保存中间 PNG。该映射使用的强度范围与审核图的 `[-3, 3]` 显示范围不同。
+输入形式由 `--input-mode stft|rgb` 选择，默认 `stft` 保持原单通道浮点矩阵输入。两种模式均从 H5 读取 STFT，截断至 `[-5, 5]`、除以 5 并平均池化至 256×256，保持原坐标方向；`rgb` 再以固定 256 色 `jet` 查找表映射为三通道像素矩阵，RGB 分量统一缩放至 `[-1, 1]`。输入不包含标题、坐标轴、色条或留白，也不需要保存中间 PNG。该映射使用的强度范围与审核图的 `[-3, 3]` 显示范围不同。
 
 ```bash
 ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py \
