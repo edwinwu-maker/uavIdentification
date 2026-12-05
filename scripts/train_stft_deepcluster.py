@@ -5,7 +5,8 @@ Usage:
   python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --work-dir outputs/stft_deepcluster
   python scripts/train_stft_deepcluster.py --data-dir ... --labels 4 6 8 --n-clusters 16
   python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 0 --epochs 30 --inner-epochs 3 --n-clusters 12 --work-dir outputs/stft_deepcluster_ch0
-  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 1 --epochs 30 --inner-epochs 3 --n-clusters 16 --work-dir outputs/stft_deepcluster_ch1
+  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 1 --epochs 30 --inner-epochs 3 --n-clusters 12 --augment-noise-std 0.05 --work-dir outputs/stft_deepcluster_ch1
+  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 1 --no-augment-time-roll --augment-noise-std 0.0 --work-dir outputs/stft_deepcluster_ch1_noaug
   ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py --data-dir ... --input-mode rgb --work-dir outputs/stft_deepcluster_rgb
   python scripts/train_stft_deepcluster.py --data-dir ... --reuse-review-dir outputs/stft_deepcluster_reference
 """
@@ -61,6 +62,10 @@ def parse_args():
                         help="Learning rate multiplier for the per-round cosine head (default: 5.0)")
     parser.add_argument("--cosine-scale", type=float, default=10.0,
                         help="Inverse temperature scale for cosine classifier logits (default: 10.0)")
+    parser.add_argument("--augment-time-roll", action=argparse.BooleanOptionalAction, default=True,
+                        help="Randomly circular-shift STFT along the time axis during training (default: enabled)")
+    parser.add_argument("--augment-noise-std", type=float, default=0.05,
+                        help="Gaussian jitter std in [-1, 1] input scale during training; 0 disables (default: 0.05)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--audit-per-class", type=int, default=30)
     parser.add_argument("--reuse-review-dir", type=Path, default=None,
@@ -80,6 +85,8 @@ def main():
         raise ValueError("head-lr-scale must be positive")
     if not np.isfinite(args.cosine_scale) or args.cosine_scale <= 0:
         raise ValueError("cosine-scale must be positive")
+    if not np.isfinite(args.augment_noise_std) or args.augment_noise_std < 0:
+        raise ValueError("augment-noise-std must be non-negative")
     if args.n_clusters < 2:
         raise ValueError("n-clusters must be >= 2")
     if not set(args.labels).issubset(set(range(2, 17))):
@@ -125,6 +132,8 @@ def main():
             inner_epochs=args.inner_epochs,
             head_lr_scale=args.head_lr_scale,
             cosine_scale=args.cosine_scale,
+            augment_time_roll=args.augment_time_roll,
+            augment_noise_std=args.augment_noise_std,
             seed=args.seed, logger=logger,
         )
 

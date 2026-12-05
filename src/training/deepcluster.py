@@ -145,6 +145,34 @@ def _compute_cluster_prototypes(
     return prototypes
 
 
+def _augment_stft_batch(
+    inputs: torch.Tensor,
+    *,
+    time_roll: bool,
+    noise_std: float,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """仅在训练期施加保真 STFT 增强：沿时间轴（dim=-1）随机循环平移 + 轻量高斯幅值扰动。"""
+    augmented = inputs
+    if time_roll and augmented.shape[-1] > 1:
+        # STFT 张量形状为 (B, C, F, T)，仅滚移时间维以保持频段与滤波器滚降位置不变。
+        time_bins = augmented.shape[-1]
+        base_idx = torch.arange(time_bins, device=augmented.device)
+        shifts = torch.randint(0, time_bins, (augmented.shape[0],), generator=generator).to(
+            device=augmented.device, non_blocking=True,
+        )
+        rolled_idx = (base_idx.unsqueeze(0) - shifts.unsqueeze(1)) % time_bins
+        gather_idx = rolled_idx[:, None, None, :].expand_as(augmented)
+        augmented = torch.gather(augmented, dim=-1, index=gather_idx)
+    if noise_std > 0.0:
+        # 在 CPU 上按确定性生成器采样噪声再迁移至训练设备，保证跨 CPU/CUDA/MPS 可复现。
+        noise = torch.randn(augmented.shape, generator=generator, dtype=augmented.dtype).to(
+            device=augmented.device, non_blocking=True,
+        )
+        augmented = (augmented + noise * noise_std).clamp(-1.0, 1.0)
+    return augmented
+
+
 def _train_deepcluster_epoch(
     model: StftCNN,
     inference_loader: DataLoader,
@@ -160,6 +188,8 @@ def _train_deepcluster_epoch(
     inner_epochs: int = 3,
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
+    augment_time_roll: bool = True,
+    augment_noise_std: float = 0.05,
 ) -> tuple[float, float]:
     """在同一套伪标签下用原型热启动的余弦分类头训练若干内层轮次，返回首/末轮平均损失。"""
     targets = torch.from_numpy(assignments)
@@ -180,6 +210,7 @@ def _train_deepcluster_epoch(
     for inner_epoch in range(1, inner_epochs + 1):
         # 簇间总权重相同；每个内层轮次使用独立派生种子，避免重复抽取完全相同的样本顺序。
         sampling_generator = torch.Generator().manual_seed(epoch_seed * 1000 + inner_epoch)
+        augment_generator = torch.Generator().manual_seed(epoch_seed * 10000 + inner_epoch)
         sampler = WeightedRandomSampler(
             sample_weights, len(inference_loader.dataset),
             replacement=True, generator=sampling_generator,
@@ -199,6 +230,12 @@ def _train_deepcluster_epoch(
         progress_desc = f"DeepCluster epoch {epoch} ({inner_epoch}/{inner_epochs})"
         for inputs, indices in tqdm(train_loader, desc=progress_desc, leave=False):
             inputs = inputs.to(device, non_blocking=True)
+            inputs = _augment_stft_batch(
+                inputs,
+                time_roll=augment_time_roll,
+                noise_std=augment_noise_std,
+                generator=augment_generator,
+            )
             # 全局索引先在 CPU 上查伪标签，再将当前批次标签移到训练设备。
             labels = targets[indices.to(device="cpu", dtype=torch.long)].to(device, non_blocking=True)
             encoder_optimizer.zero_grad(set_to_none=True)
@@ -229,6 +266,8 @@ def train_deepcluster(
     inner_epochs: int = 3,
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
+    augment_time_roll: bool = True,
+    augment_noise_std: float = 0.05,
     seed: int = 42,
     logger: Logger | None = None,
 ) -> DeepClusterResult:
@@ -241,6 +280,8 @@ def train_deepcluster(
         raise ValueError("DeepCluster head_lr_scale must be positive")
     if not np.isfinite(cosine_scale) or cosine_scale <= 0:
         raise ValueError("DeepCluster cosine_scale must be positive")
+    if not np.isfinite(augment_noise_std) or augment_noise_std < 0:
+        raise ValueError("DeepCluster augment_noise_std must be non-negative")
     if inference_loader.batch_size is None or inference_loader.drop_last:
         raise ValueError("DeepCluster inference loader requires batch_size and drop_last=False")
     if (
@@ -270,6 +311,7 @@ def train_deepcluster(
             model, inference_loader, assignments, cluster_counts, prototypes, encoder_optimizer,
             device=device, learning_rate=learning_rate, epoch=epoch, epoch_seed=epoch_seed,
             inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
+            augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
         )
 
         epoch_metrics = {
