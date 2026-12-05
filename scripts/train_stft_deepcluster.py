@@ -4,8 +4,8 @@ Usage:
   ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/clean_stft_h5
   python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --work-dir outputs/stft_deepcluster
   python scripts/train_stft_deepcluster.py --data-dir ... --labels 4 6 8 --n-clusters 16
-  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 0 --n-clusters 12 --work-dir outputs/stft_deepcluster_ch0
-  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 1 --n-clusters 16 --work-dir outputs/stft_deepcluster_ch1
+  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 0 --epochs 30 --inner-epochs 3 --n-clusters 12 --work-dir outputs/stft_deepcluster_ch0
+  python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 1 --epochs 30 --inner-epochs 3 --n-clusters 16 --work-dir outputs/stft_deepcluster_ch1
   ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py --data-dir ... --input-mode rgb --work-dir outputs/stft_deepcluster_rgb
   python scripts/train_stft_deepcluster.py --data-dir ... --reuse-review-dir outputs/stft_deepcluster_reference
 """
@@ -53,8 +53,14 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--inner-epochs", type=int, default=3,
+                        help="Number of training epochs per clustering round (default: 3)")
     parser.add_argument("--n-clusters", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument("--head-lr-scale", type=float, default=5.0,
+                        help="Learning rate multiplier for the per-round cosine head (default: 5.0)")
+    parser.add_argument("--cosine-scale", type=float, default=10.0,
+                        help="Inverse temperature scale for cosine classifier logits (default: 10.0)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--audit-per-class", type=int, default=30)
     parser.add_argument("--reuse-review-dir", type=Path, default=None,
@@ -65,11 +71,15 @@ def parse_args():
 def main():
     args = parse_args()
     log_current_command(logger)
-    for name in ("batch_size", "epochs", "n_clusters", "audit_per_class"):
+    for name in ("batch_size", "epochs", "inner_epochs", "n_clusters", "audit_per_class"):
         if getattr(args, name) <= 0:
             raise ValueError(f"{name.replace('_', '-')} must be positive")
     if args.num_workers < 0 or not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
         raise ValueError("num-workers must be non-negative and learning-rate must be positive")
+    if not np.isfinite(args.head_lr_scale) or args.head_lr_scale <= 0:
+        raise ValueError("head-lr-scale must be positive")
+    if not np.isfinite(args.cosine_scale) or args.cosine_scale <= 0:
+        raise ValueError("cosine-scale must be positive")
     if args.n_clusters < 2:
         raise ValueError("n-clusters must be >= 2")
     if not set(args.labels).issubset(set(range(2, 17))):
@@ -111,7 +121,11 @@ def main():
         result = train_deepcluster(
             model, inference_loader, device=device, epochs=args.epochs,
             n_clusters=args.n_clusters,
-            learning_rate=args.learning_rate, seed=args.seed, logger=logger,
+            learning_rate=args.learning_rate,
+            inner_epochs=args.inner_epochs,
+            head_lr_scale=args.head_lr_scale,
+            cosine_scale=args.cosine_scale,
+            seed=args.seed, logger=logger,
         )
 
         logger.info("Writing new clustering results; all cluster decisions will reset to unconfirmed quarantine")
