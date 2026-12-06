@@ -26,6 +26,7 @@ Usage:
   python scripts/precompute_stft_h5.py --data-dir ... --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
   python scripts/precompute_stft_h5.py --data-dir ... --snr-min -5 --snr-max 15 --noise-seed 42
   python scripts/precompute_stft_h5.py --data-dir ... --clean
+  python scripts/precompute_stft_h5.py --data-dir ... --cleaning-manifest .../deepcluster_cleaning_manifest.csv
 """
 
 from __future__ import annotations
@@ -43,10 +44,14 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from src.data.cleaning_manifest import (
+    CleaningManifest,
+    load_cleaning_manifest,
+    read_selected_iq_samples,
+)
 from src.data.drone_rfa_io import (
     count_iq_samples,
     parse_label,
-    read_iq_samples,
     rf_channels_from_filename,
 )
 from src.preprocess.h5_precompute import run_precompute_batch
@@ -75,7 +80,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=str, default=None,
                         help="Directory for output .h5 files (default: <data-dir-parent>/DroneRFa_stft_awgn_random_16class_h5, "
                              "DroneRFa_stft_awgn_mixed3x_16class_h5 for mixed-3x, or "
-                             "DroneRFa_stft_16class_h5 with --clean)")
+                             "DroneRFa_stft_16class_h5 with --clean; appends _cleaned before _h5 with --cleaning-manifest)")
     parser.add_argument("--sample-length", type=int, default=SAMPLE_LENGTH,
                         help="Number of IQ samples per output stft")
     parser.add_argument("--batch-size", type=int, default=1,
@@ -85,6 +90,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              '(default: auto-detect cuda/mps, fallback to cpu)')
     parser.add_argument("--include-labels", type=int, nargs="+", default=None,
                         help="Only process these original class labels, e.g. --include-labels 0 2 3 4")
+    parser.add_argument("--cleaning-manifest", type=str, default=None,
+                        help="Optional deepcluster_cleaning_manifest.csv to precompute only decision==keep IQ samples")
     parser.add_argument("--clean", action="store_true",
                         help="Skip AWGN noise; use clean IQ data for STFT precompute")
     parser.add_argument("--noise-profile", choices=SUPPORTED_NOISE_PROFILES, default="random",
@@ -132,6 +139,7 @@ def process_one_mat(
     snr_high_min: float = 0.0,
     snr_high_max: float = 15.0,
     noise_seed: int = 42,
+    cleaning_manifest: CleaningManifest | None = None,
 ) -> tuple[str, int]:
     """转换单个 MAT 文件，返回源文件名与写入的单通道 STFT 样本总数。"""
 
@@ -161,9 +169,26 @@ def process_one_mat(
             for rf_channel in rf_channels
         }
 
+        if cleaning_manifest is None:
+            channel_selected_indices = {
+                rf_channel: list(range(count))
+                for rf_channel, count in channel_sample_counts.items()
+            }
+        else:
+            channel_selected_indices = cleaning_manifest.selected_indices_for_file(
+                mat_file,
+                channel_sample_counts,
+            )
+
         # mixed-3x 为每条源样本输出 clean、低 SNR、高 SNR 三个版本。
         variants_per_sample = 3 if noise_profile == "mixed-3x" else 1
-        num_samples = sum(channel_sample_counts.values()) * variants_per_sample
+        num_samples = (
+            sum(len(indices) for indices in channel_selected_indices.values())
+            * variants_per_sample
+        )
+        if cleaning_manifest is not None and num_samples == 0:
+            logger.info("Skipping %s: no keep samples in cleaning manifest", mat_file)
+            return mat_file, 0
         if noise_profile == "mixed-3x":
             variant_specs = (
                 ("clean", True, None, None),
@@ -198,26 +223,31 @@ def process_one_mat(
             h5f.attrs["source_time_bins"] = sample_length // HOP_LENGTH + 1
             h5f.attrs["output_freq_bins"] = OUTPUT_FREQ_BINS
             h5f.attrs["output_time_bins"] = OUTPUT_TIME_BINS
+            if cleaning_manifest is not None:
+                h5f.attrs["cleaning_manifest"] = cleaning_manifest.path.name
+                h5f.attrs["cleaning_manifest_sha256"] = cleaning_manifest.sha256
 
             channel_offset = 0
-            for rf_channel, num_source_samples in channel_sample_counts.items():
-                batch_starts = range(0, num_source_samples, batch_size)
-                for sample_idx in tqdm(
-                    batch_starts,
-                    total=len(batch_starts),
+            for rf_channel, selected_indices in channel_selected_indices.items():
+                batch_positions = range(0, len(selected_indices), batch_size)
+                for batch_pos in tqdm(
+                    batch_positions,
+                    total=len(batch_positions),
                     desc=f"  {mat_file} RF{rf_channel}",
                 ):
-                    batch_end = min(sample_idx + batch_size, num_source_samples)
-                    chunk_iq = read_iq_samples(
+                    batch_source_indices = selected_indices[batch_pos : batch_pos + batch_size]
+                    chunk_iq = read_selected_iq_samples(
                         src,
                         rf_channel=rf_channel,
                         sample_length=sample_length,
-                        start_sample_idx=sample_idx,
-                        end_sample_idx=batch_end,
+                        sample_indices=batch_source_indices,
                     )
-                    # 以 (B, 1, L) 在指定设备批量处理，保留既有批次划分。
+                    # 以 (B, 1, L) 在指定设备批量处理，仅读取被保留的 IQ 片段。
                     chunk_iq = torch.as_tensor(chunk_iq, dtype=torch.complex64, device=device)
-                    source_indices = np.arange(sample_idx, batch_end, dtype=np.int64)
+                    source_indices = np.asarray(batch_source_indices, dtype=np.int64)
+                    local_positions = np.arange(
+                        batch_pos, batch_pos + len(batch_source_indices), dtype=np.int64
+                    )
                     for variant_idx, (variant_name, is_clean, range_min, range_max) in enumerate(
                         variant_specs
                     ):
@@ -226,11 +256,11 @@ def process_one_mat(
                             (len(source_indices),), float("nan"), dtype=torch.float32, device=device
                         )
                         if not is_clean:
-                            # 随机身份包含 batch 起点，不能通过重分批次改变加噪顺序。
+                            # 使用批首源样本索引保持 batch_size=1 及未过滤场景下的加噪身份一致。
                             variant_iq, sampled_snrs = add_random_snr_awgn_with_snr(
                                 chunk_iq,
                                 file_id=f"{mat_file}:RF{rf_channel}",
-                                start_idx=sample_idx,
+                                start_idx=int(batch_source_indices[0]),
                                 snr_min=float(range_min),
                                 snr_max=float(range_max),
                                 noise_seed=noise_seed,
@@ -247,9 +277,9 @@ def process_one_mat(
                             output_freq_bins=OUTPUT_FREQ_BINS,
                             output_time_bins=OUTPUT_TIME_BINS,
                         ).cpu().numpy()
-                        # 稀疏索引保证行序为 RF 通道、源样本、增强版本，元数据同步写入。
+                        # 稠密写入输出行，source_sample_idx 保留原始通道内 IQ 索引。
                         output_indices = (
-                            channel_offset + source_indices * variants_per_sample + variant_idx
+                            channel_offset + local_positions * variants_per_sample + variant_idx
                         )
                         h5f["stft"][output_indices] = batch_stft
                         h5f["labels"][output_indices] = label
@@ -258,7 +288,7 @@ def process_one_mat(
                         h5f["source_sample_idx"][output_indices] = source_indices
                         h5f["rf_channel"][output_indices] = rf_channel
                         h5f["augmentation_variant"][output_indices] = variant_name
-                channel_offset += num_source_samples * variants_per_sample
+                channel_offset += len(selected_indices) * variants_per_sample
 
     logger.info("Done: %s -> %d stfts", mat_file, num_samples)
     return mat_file, num_samples
@@ -269,16 +299,21 @@ def main() -> None:
     args = parse_args()
     log_current_command(logger)
 
-    # 未指定输出目录时，按噪声模式选择数据目录同级的独立产物目录。
+    cleaning_manifest = (
+        load_cleaning_manifest(args.cleaning_manifest) if args.cleaning_manifest else None
+    )
+
+    # 未指定输出目录时，按噪声模式与是否清洗选择数据目录同级的独立产物目录。
     data_dir = os.path.expanduser(args.data_dir)
+    output_suffix = "_cleaned_h5" if cleaning_manifest is not None else "_h5"
     if args.output_dir:
         output_dir = os.path.expanduser(args.output_dir)
     elif args.clean:
-        output_dir = str(Path(data_dir).parent / "DroneRFa_stft_16class_h5")
+        output_dir = str(Path(data_dir).parent / f"DroneRFa_stft_16class{output_suffix}")
     elif args.noise_profile == "mixed-3x":
-        output_dir = str(Path(data_dir).parent / "DroneRFa_stft_awgn_mixed3x_16class_h5")
+        output_dir = str(Path(data_dir).parent / f"DroneRFa_stft_awgn_mixed3x_16class{output_suffix}")
     else:
-        output_dir = str(Path(data_dir).parent / "DroneRFa_stft_awgn_random_16class_h5")
+        output_dir = str(Path(data_dir).parent / f"DroneRFa_stft_awgn_random_16class{output_suffix}")
 
     # 沿用既有 CUDA 简写解析，其他设备字符串原样传给计算回调。
     device = "cuda:0" if args.device == "cuda" else args.device
@@ -304,6 +339,7 @@ def main() -> None:
             "noise_seed": args.noise_seed,
         },
         include_labels=args.include_labels,
+        cleaning_manifest=cleaning_manifest,
         log_label="stfts",
     )
 

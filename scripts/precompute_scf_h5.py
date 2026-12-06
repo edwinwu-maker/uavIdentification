@@ -10,6 +10,7 @@ Usage:
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --noise-profile mixed-3x --snr-low-min -15 --snr-low-max 0 --snr-high-min 0 --snr-high-max 15
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --snr-min -5 --snr-max 15 --noise-seed 42
   python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --clean --keep-zero-alpha
+  python scripts/precompute_scf_h5.py --data-dir ~/Desktop/dataset/droneRFa --cleaning-manifest .../deepcluster_cleaning_manifest.csv
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from src.data.cleaning_manifest import CleaningManifest, load_cleaning_manifest
 from src.data.drone_rfa_io import count_iq_samples, parse_label, read_iq_samples, rf_channels_from_filename
 from src.preprocess.scf import (
     DEFAULT_DYNAMIC_RANGE_DB,
@@ -62,7 +64,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=str, default=None,
                         help="Directory for output .h5 files (default: <data-dir-parent>/DroneRFa_scf_awgn_random_16class_h5, "
                              "DroneRFa_scf_awgn_mixed3x_16class_h5 for mixed-3x, or "
-                             "DroneRFa_scf_16class_h5 with --clean)")
+                             "DroneRFa_scf_16class_h5 with --clean; appends _cleaned before _h5 with --cleaning-manifest)")
     parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH,
                         help="Number of IQ points per SCF sample (default: %(default)s, 100 ms at 100 MHz)")
     parser.add_argument("--segment-samples", type=int, default=None,
@@ -89,6 +91,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Number of (k, l) channel pairs per torch batch (default: %(default)s)")
     parser.add_argument("--include-labels", type=int, nargs="+", default=None,
                         help="Only process these original class labels, e.g. --include-labels 0 2 3 4")
+    parser.add_argument("--cleaning-manifest", type=str, default=None,
+                        help="Optional deepcluster_cleaning_manifest.csv to precompute only decision==keep IQ samples")
     parser.add_argument("--clean", action="store_true",
                         help="Skip AWGN noise; use clean IQ data for SCF precompute")
     parser.add_argument("--noise-profile", choices=SUPPORTED_NOISE_PROFILES, default="random",
@@ -151,6 +155,7 @@ def process_one_mat(
     snr_high_min: float = 0.0,
     snr_high_max: float = 15.0,
     noise_seed: int = 42,
+    cleaning_manifest: CleaningManifest | None = None,
 ) -> tuple[str, int]:
     """转换单个 MAT 文件，返回源文件名与写入的单通道 SCF 样本总数。"""
 
@@ -182,9 +187,26 @@ def process_one_mat(
             for rf_channel in rf_channels
         }
 
+        if cleaning_manifest is None:
+            channel_selected_indices = {
+                rf_channel: list(range(count))
+                for rf_channel, count in channel_sample_counts.items()
+            }
+        else:
+            channel_selected_indices = cleaning_manifest.selected_indices_for_file(
+                mat_name,
+                channel_sample_counts,
+            )
+
         # mixed-3x 为每条源样本输出 clean、低 SNR、高 SNR 三个版本。
         variants_per_sample = 3 if noise_profile == "mixed-3x" else 1
-        num_samples = sum(channel_sample_counts.values()) * variants_per_sample
+        num_samples = (
+            sum(len(indices) for indices in channel_selected_indices.values())
+            * variants_per_sample
+        )
+        if cleaning_manifest is not None and num_samples == 0:
+            logger.info("Skipping %s: no keep samples in cleaning manifest", mat_name)
+            return mat_name, 0
         # 输入和输出均由上下文管理器关闭，读取或特征计算失败时也释放句柄。
         with h5py.File(out_path, "w") as h5f:
             h5f.create_dataset(
@@ -209,6 +231,9 @@ def process_one_mat(
             h5f.attrs["exclude_zero_alpha"] = bool(exclude_zero_alpha)
             h5f.attrs["dynamic_range_db"] = float(dynamic_range_db)
             h5f.attrs["normalization"] = "db_principal_zscore"
+            if cleaning_manifest is not None:
+                h5f.attrs["cleaning_manifest"] = cleaning_manifest.path.name
+                h5f.attrs["cleaning_manifest_sha256"] = cleaning_manifest.sha256
 
             f_axis = (
                 -0.5 + (np.arange(f_bins, dtype=np.float64) + 0.5) * (1.0 / f_bins)
@@ -219,11 +244,13 @@ def process_one_mat(
                 * ((alpha_range[1] - alpha_range[0]) / alpha_bins)
             ).astype(np.float32)
             channel_offset = 0
-            for rf_channel, num_source_samples in channel_sample_counts.items():
-                for sample_idx in tqdm(
-                    range(num_source_samples),
-                    total=num_source_samples,
-                    desc=f"  {mat_name} RF{rf_channel}",
+            for rf_channel, selected_indices in channel_selected_indices.items():
+                for local_idx, sample_idx in enumerate(
+                    tqdm(
+                        selected_indices,
+                        total=len(selected_indices),
+                        desc=f"  {mat_name} RF{rf_channel}",
+                    )
                 ):
                     iq = read_iq_samples(
                         src,
@@ -279,9 +306,9 @@ def process_one_mat(
                             exclude_zero_alpha=exclude_zero_alpha,
                             dynamic_range_db=dynamic_range_db,
                         )
-                        # 按 RF 通道分组，组内以源样本、增强版本的顺序保存。
+                        # 按 RF 通道分组，组内稠密写入保留样本并记录原始 source_sample_idx。
                         output_idx = (
-                            channel_offset + sample_idx * variants_per_sample + variant_idx
+                            channel_offset + local_idx * variants_per_sample + variant_idx
                         )
                         h5f["scf"][output_idx] = (
                             scf
@@ -295,7 +322,7 @@ def process_one_mat(
                         h5f["source_sample_idx"][output_idx] = sample_idx
                         h5f["rf_channel"][output_idx] = rf_channel
                         h5f["augmentation_variant"][output_idx] = variant_name
-                channel_offset += num_source_samples * variants_per_sample
+                channel_offset += len(selected_indices) * variants_per_sample
 
             h5f.create_dataset("f_axis", data=f_axis)
             h5f.create_dataset("alpha_axis", data=alpha_axis)
@@ -309,16 +336,21 @@ def main() -> None:
     args = parse_args()
     log_current_command(logger)
 
-    # 未指定输出目录时，按噪声模式选择数据目录同级的独立产物目录。
+    cleaning_manifest = (
+        load_cleaning_manifest(args.cleaning_manifest) if args.cleaning_manifest else None
+    )
+
+    # 未指定输出目录时，按噪声模式与是否清洗选择数据目录同级的独立产物目录。
     data_dir = os.path.expanduser(args.data_dir)
+    output_suffix = "_cleaned_h5" if cleaning_manifest is not None else "_h5"
     if args.output_dir:
         output_dir = os.path.expanduser(args.output_dir)
     elif args.clean:
-        output_dir = str(Path(data_dir).parent / "DroneRFa_scf_16class_h5")
+        output_dir = str(Path(data_dir).parent / f"DroneRFa_scf_16class{output_suffix}")
     elif args.noise_profile == "mixed-3x":
-        output_dir = str(Path(data_dir).parent / "DroneRFa_scf_awgn_mixed3x_16class_h5")
+        output_dir = str(Path(data_dir).parent / f"DroneRFa_scf_awgn_mixed3x_16class{output_suffix}")
     else:
-        output_dir = str(Path(data_dir).parent / "DroneRFa_scf_awgn_random_16class_h5")
+        output_dir = str(Path(data_dir).parent / f"DroneRFa_scf_awgn_random_16class{output_suffix}")
 
     # 共享批处理器负责文件筛选，单文件回调沿用既有设备与特征计算参数。
     os.makedirs(output_dir, exist_ok=True)
@@ -349,6 +381,7 @@ def main() -> None:
             "noise_seed": args.noise_seed,
         },
         include_labels=args.include_labels,
+        cleaning_manifest=cleaning_manifest,
         log_label="SCF samples",
     )
 

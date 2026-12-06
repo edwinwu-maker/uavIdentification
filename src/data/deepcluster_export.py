@@ -1,4 +1,4 @@
-"""按人工确认处置导出 DeepCluster 样本；独立审核只计算指标。"""
+"""按人工确认处置生成 DeepCluster 清洗清单与统计；独立审核只计算指标。"""
 
 from __future__ import annotations
 
@@ -17,6 +17,20 @@ from src.utils.files import compute_file_sha256
 
 MANUAL_LABELS = frozenset(REVIEW_MANUAL_LABELS)
 IDENTITY_FIELDS = (*SOURCE_IDENTITY_FIELDS, "cluster_id")
+MANIFEST_CORE_FIELDS = (
+    "work_dir",
+    "sample_index",
+    "source_file",
+    "source_row_idx",
+    "original_label",
+    "rf_channel",
+    "source_sample_idx",
+    "cluster_id",
+    "manual_label",
+    "sample_reviewed",
+    "decision",
+    "decision_reason",
+)
 
 
 def parse_review_boolean(value: str | bool | int, field: str) -> bool:
@@ -170,34 +184,43 @@ def compute_audit_rates(rows: Sequence[Mapping[str, object]]) -> dict[str, float
     }
 
 
-def compute_deepcluster_audit_report(
+def _validate_audit_rows(
     decision_rows: Iterable[Mapping[str, object]],
     audit_rows: Sequence[Mapping[str, object]],
     *,
-    bootstrap_samples: int = 1000,
-    seed: int = 42,
-) -> dict[str, object]:
-    """核验独立审计记录并计算报告，审计标签不改变已有处置。
-
-    输入：含样本身份、decision 和可选 sample_reviewed 的处置记录 decision_rows，
-    含同一身份及可选 manual_label 的审计序列 audit_rows、重采样次数 bootstrap_samples 和 seed。
-    输出：含审核计数、比例指标、按源文件 bootstrap 的 95% 置信区间及误删/隔离视频索引的字典。
-    空标签仅计入审计总数；重复审计或与开发审核重叠时抛错。
-    有标签记录少于两个源文件或重采样次数为零时，置信区间为 None。
-    """
-    if bootstrap_samples < 0:
-        raise ValueError("bootstrap_samples must be non-negative")
+    work_dir_name: str | None = None,
+) -> tuple[list[dict[str, object]], list[tuple[str, int]]]:
+    """核验单个运行目录的审计记录与处置记录身份，返回带标签样本及物理行键。"""
     assignments = {int(row["sample_index"]): row for row in decision_rows}
-    reviewed = []
-    seen = set()
+    reviewed: list[dict[str, object]] = []
+    seen: set[int] = set()
+    physical_rows: list[tuple[str, int]] = []
     for row in audit_rows:
         index = match_review_to_assignment(row, assignments)
         if index in seen or assignments[index].get("sample_reviewed", False):
             raise ValueError(f"Duplicate audit or development/audit overlap: {index}")
         seen.add(index)
+        matched = assignments[index]
+        physical_rows.append((str(matched["source_file"]), int(matched["source_row_idx"])))
         label = str(row.get("manual_label", "")).strip().lower()
         if label:
-            reviewed.append({**assignments[index], "audit_label": label})
+            entry = {**matched, "audit_label": label}
+            if work_dir_name is not None:
+                entry["work_dir"] = work_dir_name
+            reviewed.append(entry)
+    return reviewed, physical_rows
+
+
+def _summarize_audit_rows(
+    reviewed: Sequence[Mapping[str, object]],
+    audit_count: int,
+    *,
+    bootstrap_samples: int = 1000,
+    seed: int = 42,
+) -> dict[str, object]:
+    """汇总已核验的审计标签记录并计算按源文件 bootstrap 的 95% 置信区间。"""
+    if bootstrap_samples < 0:
+        raise ValueError("bootstrap_samples must be non-negative")
     rates = compute_audit_rates(reviewed)
     groups = defaultdict(list)
     for row in reviewed:
@@ -215,139 +238,161 @@ def compute_deepcluster_audit_report(
         for key, samples in values.items():
             intervals[key] = np.quantile(samples, (0.025, 0.975)).tolist()
     return {
-        "review_type": "held_out_sample_audit", "audit_count": len(audit_rows),
-        "labeled_count": len(reviewed), "source_file_count": len(groups),
+        "review_type": "held_out_sample_audit",
+        "audit_count": audit_count,
+        "labeled_count": len(reviewed),
+        "source_file_count": len(groups),
         "label_counts": dict(Counter(row["audit_label"] for row in reviewed)),
-        "label_decisions": {label: dict(Counter(row["decision"] for row in reviewed if row["audit_label"] == label))
-                            for label in sorted(MANUAL_LABELS)},
-        **rates, "file_bootstrap_ci95": intervals, "bootstrap_samples": bootstrap_samples,
+        "label_decisions": {
+            label: dict(Counter(row["decision"] for row in reviewed if row["audit_label"] == label))
+            for label in sorted(MANUAL_LABELS)
+        },
+        **rates,
+        "file_bootstrap_ci95": intervals,
+        "bootstrap_samples": bootstrap_samples,
         "bootstrap_seed": seed,
-        "false_dropped_video_indices": [row["sample_index"] for row in reviewed if row["audit_label"] == "video" and row["decision"] == "drop"],
-        "quarantined_video_indices": [row["sample_index"] for row in reviewed if row["audit_label"] == "video" and row["decision"] == "quarantine"],
+        "false_dropped_video_indices": [
+            row["sample_index"] for row in reviewed if row["audit_label"] == "video" and row["decision"] == "drop"
+        ],
+        "quarantined_video_indices": [
+            row["sample_index"] for row in reviewed if row["audit_label"] == "video" and row["decision"] == "quarantine"
+        ],
     }
 
 
-def validate_export_sources_and_add_background(
-    source_root: Path,
-    source_paths: Sequence[Path],
-    by_file: defaultdict[str, list[dict[str, object]]],
+def compute_deepcluster_audit_report(
     decision_rows: Iterable[Mapping[str, object]],
-    training_report: Mapping[str, object] | None,
-) -> None:
-    """核对训练指纹与源行身份，并按文件顺序原地补齐背景的直通处置。
-
-    输入：源目录 source_root、待导出 H5 路径序列 source_paths、按文件名分组的处置记录
-    by_file（defaultdict(list)）、UAV 处置记录 decision_rows 和可选的训练报告 training_report。
-    输出：None；向 by_file 中追加 T0000 的 keep 记录，不写出目标 H5。
-    提供训练报告时核验指纹、文件内容与样本身份；源行覆盖或身份不符时抛出 ValueError。
-    """
-    selected_files = set(by_file)
-    if training_report is not None:
-        payload = training_report["fingerprint_payload"]
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        if hashlib.sha256(encoded).hexdigest() != training_report["dataset_fingerprint"]:
-            raise ValueError("Training dataset fingerprint is inconsistent")
-        expected_files = {row["source_file"]: row["sha256"] for row in payload["files"]}
-        if len(expected_files) != len(payload["files"]) or set(expected_files) != selected_files:
-            raise ValueError("Assignments do not match training source files")
-        identity_fields = IDENTITY_FIELDS[:-1]
-        expected_samples = [tuple(str(row[field]) for field in identity_fields) for row in payload["samples"]]
-        actual_samples = [tuple(str(row[field]) for field in identity_fields)
-                          for row in sorted(decision_rows, key=lambda row: int(row["sample_index"]))]
-        if expected_samples != actual_samples:
-            raise ValueError("Assignments do not match training sample identities")
-        for filename, expected_hash in expected_files.items():
-            if compute_file_sha256(source_root / filename) != expected_hash:
-                raise ValueError(f"Source H5 content changed since training: {filename}")
-
-    # 所有源文件校验通过后才写目标，避免身份错误留下部分导出。
-    for path in source_paths:
-        with h5py.File(path, "r") as source:
-            count = source["stft"].shape[0]
-            label = parse_label(path.name)
-            for field in ("labels", "rf_channel", "source_sample_idx"):
-                if source[field].shape != (count,):
-                    raise ValueError(f"Invalid source dataset {field}: {path}")
-            if set(int(value) for value in source["labels"][:]) - {label}:
-                raise ValueError(f"Source label mismatch: {path}")
-            rows = by_file[path.name]
-            if label == 0:
-                if rows:
-                    raise ValueError("T0000 must not appear in assignments")
-                for index in range(count):
-                    rows.append({"sample_index": "", "source_file": path.name, "source_row_idx": index,
-                                 "original_label": 0, "rf_channel": int(source["rf_channel"][index]),
-                                 "source_sample_idx": int(source["source_sample_idx"][index]), "cluster_id": "",
-                                 "decision": "keep", "decision_reason": "t0000_passthrough"})
-                continue
-            indices = [int(row["source_row_idx"]) for row in rows]
-            if len(indices) != count or set(indices) != set(range(count)):
-                raise ValueError(f"Assignments must cover every UAV source row once: {path.name}")
-            for row in rows:
-                index = int(row["source_row_idx"])
-                for field, source_field in (("original_label", "labels"), ("rf_channel", "rf_channel"),
-                                            ("source_sample_idx", "source_sample_idx")):
-                    if int(row[field]) != int(source[source_field][index]):
-                        raise ValueError(f"Source identity mismatch: {path.name}, row={index}, field={field}")
-
-
-def copy_h5_dataset_rows(
-    source: h5py.Dataset,
-    destination_file: h5py.File,
-    name: str,
-    source_rows: list[int],
+    audit_rows: Sequence[Mapping[str, object]],
     *,
-    batch_size: int = 16,
-) -> None:
-    """按第零维的行索引分批复制 H5 dataset。
+    bootstrap_samples: int = 1000,
+    seed: int = 42,
+) -> dict[str, object]:
+    """核验独立审计记录并计算报告，审计标签不改变已有处置。
 
-    输入：源 dataset source、可写目标文件 destination_file、新 dataset 名称 name、
-    递增且不重复的行索引列表 source_rows，以及正整数批次大小 batch_size。
-    输出：None；创建目标 dataset，保留 dtype 和 dataset 属性。
-    非空选择保留压缩配置并按行数调整 chunks；空选择创建零行 dataset，不指定压缩或 chunks。
+    输入：含样本身份、decision 和可选 sample_reviewed 的处置记录 decision_rows，
+    含同一身份及可选 manual_label 的审计序列 audit_rows、重采样次数 bootstrap_samples 和 seed。
+    输出：含审核计数、比例指标、按源文件 bootstrap 的 95% 置信区间及误删/隔离视频索引的字典。
+    空标签仅计入审计总数；重复审计或与开发审核重叠时抛错。
+    有标签记录少于两个源文件或重采样次数为零时，置信区间为 None。
     """
-    shape = (len(source_rows), *source.shape[1:])
-    kwargs = {}
-    if source.chunks is not None and source_rows:
-        kwargs["chunks"] = (min(source.chunks[0], len(source_rows)), *source.chunks[1:])
-    if source.compression is not None and source_rows:
-        kwargs["compression"] = source.compression
-        kwargs["compression_opts"] = source.compression_opts
-    destination = destination_file.create_dataset(name, shape=shape, dtype=source.dtype, **kwargs)
-    for key, value in source.attrs.items():
-        destination.attrs[key] = value
-    for start in range(0, len(source_rows), batch_size):
-        rows = source_rows[start : start + batch_size]
-        destination[start : start + len(rows)] = source[rows]
+    if bootstrap_samples < 0:
+        raise ValueError("bootstrap_samples must be non-negative")
+    reviewed, _ = _validate_audit_rows(decision_rows, audit_rows)
+    return _summarize_audit_rows(reviewed, len(audit_rows), bootstrap_samples=bootstrap_samples, seed=seed)
 
 
-def write_deepcluster_h5_partition(
-    source_path: str | Path,
-    output_path: str | Path,
-    source_rows: list[int],
+def compute_combined_deepcluster_audit_report(
+    work_dir_runs: Sequence[Mapping[str, object]],
     *,
-    action: str,
-    model_hash: str,
-) -> None:
-    """按选中源行写出一个 DeepCluster H5 分区。
+    bootstrap_samples: int = 1000,
+    seed: int = 42,
+) -> tuple[dict[str, object], dict[str, dict[str, object]]]:
+    """核验多个 DeepCluster 运行目录的独立审计记录，返回全局合并报告与分目录报告。
 
-    输入：源/目标文件路径 source_path/output_path、递增且不重复的行索引 source_rows，
-    以及分区处置 action（keep/quarantine）和模型哈希 model_hash。
-    输出：None；独占创建目标 H5，复制文件属性并记录清洗方法、处置和模型哈希。
-    顶层首维等于 STFT 样本数的数据集按行复制，其他对象原样复制；目标已存在时抛错。
+    输入：非空运行序列 work_dir_runs，每项须包含 name、decision_rows、audit_rows；
+    以及重采样次数 bootstrap_samples 和随机种子 seed。
+    输出：(combined_report, per_work_dir_reports)。单目录时 combined_report 与
+    compute_deepcluster_audit_report 结构一致；多目录时合并全部已标注样本计算全局指标与
+    按源文件 bootstrap 95% 置信区间，并附加带 work_dir 定位的误删/隔离视频样本列表。
     """
-    with h5py.File(source_path, "r") as source, h5py.File(output_path, "x") as output:
-        count = source["stft"].shape[0]
-        for key, value in source.attrs.items():
-            output.attrs[key] = value
-        output.attrs["deepcluster_cleaning_method"] = "reviewed_deepcluster"
-        output.attrs["deepcluster_cleaning_decision"] = action
-        output.attrs["deepcluster_checkpoint_sha256"] = model_hash
-        for name, dataset in source.items():
-            if isinstance(dataset, h5py.Dataset) and dataset.shape[:1] == (count,):
-                copy_h5_dataset_rows(dataset, output, name, source_rows)
-            else:
-                source.copy(name, output)
+    if not work_dir_runs:
+        raise ValueError("work_dir_runs must not be empty")
+    if bootstrap_samples < 0:
+        raise ValueError("bootstrap_samples must be non-negative")
+
+    per_work_dir_reports: dict[str, dict[str, object]] = {}
+    all_reviewed: list[dict[str, object]] = []
+    seen_physical_rows: set[tuple[str, int]] = set()
+    total_audit_count = 0
+
+    for run in work_dir_runs:
+        name = str(run["name"])
+        if not name or name in per_work_dir_reports:
+            raise ValueError(f"Invalid or duplicate work_dir name: {name!r}")
+        audit_rows = list(run["audit_rows"])
+        reviewed, physical_rows = _validate_audit_rows(
+            run["decision_rows"],
+            audit_rows,
+            work_dir_name=name,
+        )
+        # 跨运行目录不允许对同一源文件的同一物理行重复审计，避免全局指标重复计数。
+        for key in physical_rows:
+            if key in seen_physical_rows:
+                raise ValueError(f"Duplicate audited source row across work_dirs: {key}")
+            seen_physical_rows.add(key)
+        per_work_dir_reports[name] = _summarize_audit_rows(
+            reviewed,
+            len(audit_rows),
+            bootstrap_samples=bootstrap_samples,
+            seed=seed,
+        )
+        all_reviewed.extend(reviewed)
+        total_audit_count += len(audit_rows)
+
+    if len(work_dir_runs) == 1:
+        single_name = next(iter(per_work_dir_reports))
+        return dict(per_work_dir_reports[single_name]), per_work_dir_reports
+
+    combined_report = _summarize_audit_rows(
+        all_reviewed,
+        total_audit_count,
+        bootstrap_samples=bootstrap_samples,
+        seed=seed,
+    )
+    combined_report["false_dropped_video_samples"] = [
+        {
+            "work_dir": str(row["work_dir"]),
+            "sample_index": int(row["sample_index"]),
+            "source_file": str(row["source_file"]),
+            "source_sample_idx": int(row["source_sample_idx"]),
+        }
+        for row in all_reviewed
+        if row["audit_label"] == "video" and row["decision"] == "drop"
+    ]
+    combined_report["quarantined_video_samples"] = [
+        {
+            "work_dir": str(row["work_dir"]),
+            "sample_index": int(row["sample_index"]),
+            "source_file": str(row["source_file"]),
+            "source_sample_idx": int(row["source_sample_idx"]),
+        }
+        for row in all_reviewed
+        if row["audit_label"] == "video" and row["decision"] == "quarantine"
+    ]
+    return combined_report, per_work_dir_reports
+
+
+def _validate_run_training_report(
+    source_root: Path,
+    run_name: str,
+    run_files: set[str],
+    decision_rows: Sequence[Mapping[str, object]],
+    training_report: Mapping[str, object],
+    sha256_cache: dict[str, str],
+) -> None:
+    """核验单个运行目录的训练指纹、源文件集合、样本身份序列与源 H5 SHA-256。"""
+    payload = training_report["fingerprint_payload"]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if hashlib.sha256(encoded).hexdigest() != training_report["dataset_fingerprint"]:
+        raise ValueError(f"Training dataset fingerprint is inconsistent: {run_name}")
+    expected_files = {row["source_file"]: row["sha256"] for row in payload["files"]}
+    if len(expected_files) != len(payload["files"]) or set(expected_files) != run_files:
+        raise ValueError(f"Assignments do not match training source files: {run_name}")
+    identity_fields = IDENTITY_FIELDS[:-1]
+    expected_samples = [tuple(str(row[field]) for field in identity_fields) for row in payload["samples"]]
+    actual_samples = [
+        tuple(str(row[field]) for field in identity_fields)
+        for row in sorted(decision_rows, key=lambda row: int(row["sample_index"]))
+    ]
+    if expected_samples != actual_samples:
+        raise ValueError(f"Assignments do not match training sample identities: {run_name}")
+    for filename, expected_hash in expected_files.items():
+        actual_hash = sha256_cache.get(filename)
+        if actual_hash is None:
+            actual_hash = compute_file_sha256(source_root / filename)
+            sha256_cache[filename] = actual_hash
+        if actual_hash != expected_hash:
+            raise ValueError(f"Source H5 content changed since training: {filename}")
 
 
 def summarize_deepcluster_manifest(
@@ -394,63 +439,201 @@ def summarize_deepcluster_manifest(
             "per_class": per_class, **breakdowns}
 
 
-def export_reviewed_deepcluster_h5(
+def build_reviewed_deepcluster_manifest(
     *,
     data_dir: str | Path,
-    output_dir: str | Path,
-    decision_rows: Sequence[Mapping[str, object]],
-    model_hash: str = "",
-    training_report: Mapping[str, object] | None = None,
+    work_dir_runs: Sequence[Mapping[str, object]],
+    passthrough_labels: Iterable[int] | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
-    """按审核处置导出 DeepCluster H5 分区，返回清单与统计。
+    """校验多运行目录审核结果与源 H5 元数据，生成轻量清洗清单与统计（不复制 STFT 数据）。
 
-    输入：原始 H5 目录 data_dir、新输出目录 output_dir、含样本身份及最终处置的记录序列
-    decision_rows、模型哈希 model_hash，以及可选训练报告 training_report。
-    输出：(清单记录列表, 统计字典)；清单记录含 output_file 和 output_row_idx，不在此写出 CSV/JSON。
-    全量核对源行后创建 keep/quarantine H5，drop 仅记入清单，T0000 直通保留。
-    输出目录须与源目录互不包含且尚不存在；未选中的 UAV 文件不参与导出。
+    输入：原始 STFT H5 目录 data_dir、非空运行序列 work_dir_runs（每项含 name、decision_rows
+    与可选 training_report），以及可选直通保留的原始 UAV 类别标签 passthrough_labels。
+    输出：(manifest, statistics)；manifest 不含 output_file/output_row_idx，按源文件路径及
+    source_row_idx 确定性排序，T0000 与 passthrough_labels 自动作为 keep 直通写入。
     """
+    if not work_dir_runs:
+        raise ValueError("work_dir_runs must not be empty")
+
     source_root = Path(data_dir).expanduser().resolve()
-    destination_root = Path(output_dir).expanduser().resolve()
-    if destination_root == source_root or source_root in destination_root.parents or destination_root in source_root.parents:
-        raise ValueError("output-dir and data-dir must be separate directories")
-    if destination_root.exists():
-        raise FileExistsError(f"Refusing to overwrite existing output directory: {destination_root}")
-    all_source_paths = [path for path in sorted(source_root.glob("*.h5"))
-                        if path.stem.split("_")[0] not in EXCLUDED_CLASS_CODES]
+    all_source_paths = [
+        path for path in sorted(source_root.glob("*.h5"))
+        if path.stem.split("_")[0] not in EXCLUDED_CLASS_CODES
+    ]
     if not all_source_paths:
         raise ValueError(f"No source H5 found in {source_root}")
-    by_file = defaultdict(list)
-    for original in decision_rows:
-        row = dict(original)
-        if row["decision"] not in DECISIONS:
-            raise ValueError(f"Invalid decision: {row['decision']}")
-        by_file[row["source_file"]].append(row)
+
+    sorted_passthrough_labels: list[int] = []
+    if passthrough_labels is not None:
+        normalized: set[int] = set()
+        for raw_label in passthrough_labels:
+            if isinstance(raw_label, bool):
+                raise ValueError(f"Invalid passthrough label: {raw_label}")
+            label = int(raw_label)
+            if label == 0 or label not in RESEARCH_LABELS:
+                raise ValueError(f"Invalid passthrough label: {label}")
+            normalized.add(label)
+        sorted_passthrough_labels = sorted(normalized)
+    passthrough_label_set = set(sorted_passthrough_labels)
+
+    by_file: defaultdict[str, list[dict[str, object]]] = defaultdict(list)
+    seen_run_names: set[str] = set()
+    seen_source_rows: set[tuple[str, int]] = set()
+    seen_channel_samples: set[tuple[str, int, int]] = set()
+    reviewed_labels: set[int] = set()
+    prepared_runs: list[tuple[str, set[str], list[Mapping[str, object]], Mapping[str, object] | None]] = []
+
+    for run in work_dir_runs:
+        run_name = str(run["name"])
+        if not run_name or run_name in seen_run_names:
+            raise ValueError(f"Invalid or duplicate work_dir name: {run_name!r}")
+        seen_run_names.add(run_name)
+
+        decision_rows = list(run["decision_rows"])
+        if not decision_rows:
+            raise ValueError(f"Empty decision_rows in work_dir run: {run_name}")
+        run_files: set[str] = set()
+
+        for original in decision_rows:
+            row = dict(original)
+            if row["decision"] not in DECISIONS:
+                raise ValueError(f"Invalid decision: {row['decision']}")
+            source_file = str(row["source_file"])
+            source_row_idx = int(row["source_row_idx"])
+            original_label = int(row["original_label"])
+            rf_channel = int(row["rf_channel"])
+            source_sample_idx = int(row["source_sample_idx"])
+
+            row_key = (source_file, source_row_idx)
+            if row_key in seen_source_rows:
+                raise ValueError(f"Duplicate source row across work_dirs: {row_key}")
+            seen_source_rows.add(row_key)
+
+            sample_key = (source_file, rf_channel, source_sample_idx)
+            if sample_key in seen_channel_samples:
+                raise ValueError(f"Duplicate channel sample across work_dirs: {sample_key}")
+            seen_channel_samples.add(sample_key)
+
+            row["work_dir"] = run_name
+            by_file[source_file].append(row)
+            run_files.add(source_file)
+            reviewed_labels.add(original_label)
+
+        prepared_runs.append((run_name, run_files, decision_rows, run.get("training_report")))
+
+    overlap_labels = sorted(passthrough_label_set & reviewed_labels)
+    if overlap_labels:
+        raise ValueError(f"Passthrough labels overlap with reviewed classes: {overlap_labels}")
+
     selected_files = set(by_file)
-    unknown = selected_files - {path.name for path in all_source_paths}
+    all_source_names = {path.name for path in all_source_paths}
+    unknown = selected_files - all_source_names
     if unknown:
         raise ValueError(f"Assignments reference missing source files: {sorted(unknown)}")
-    source_paths = [path for path in all_source_paths if path.name in selected_files or path.stem.split("_")[0] == "T0000"]
-    excluded_files = [path.name for path in all_source_paths if path not in source_paths]
-    validate_export_sources_and_add_background(source_root, source_paths, by_file, decision_rows, training_report)
 
-    destination_root.mkdir(parents=True)
-    for action in ("keep", "quarantine"):
-        (destination_root / action).mkdir()
-    manifest = []
+    # 共享源文件哈希缓存，避免双通道共用的大型 H5 文件重复计算 SHA-256。
+    sha256_cache: dict[str, str] = {}
+    for run_name, run_files, decision_rows, training_report in prepared_runs:
+        if training_report is not None:
+            _validate_run_training_report(
+                source_root, run_name, run_files, decision_rows, training_report, sha256_cache
+            )
+
+    matched_passthrough_labels = {
+        parse_label(path.name)
+        for path in all_source_paths
+        if parse_label(path.name) in passthrough_label_set
+    }
+    missing_passthrough = sorted(passthrough_label_set - matched_passthrough_labels)
+    if missing_passthrough:
+        raise ValueError(f"Requested passthrough labels have no source H5 files: {missing_passthrough}")
+
+    source_paths = [
+        path
+        for path in all_source_paths
+        if path.name in selected_files
+        or parse_label(path.name) == 0
+        or parse_label(path.name) in passthrough_label_set
+    ]
+    excluded_files = [path.name for path in all_source_paths if path not in source_paths]
+
+    # 仅读取源 H5 元数据与形状做身份校验，不读取 stft[:] 像素数据。
     for path in source_paths:
-        rows = sorted(by_file[path.name], key=lambda row: int(row["source_row_idx"]))
-        locations = {}
-        for action in ("keep", "quarantine"):
-            selected = [row for row in rows if row["decision"] == action]
-            indices = [int(row["source_row_idx"]) for row in selected]
-            output_path = destination_root / action / path.name
-            write_deepcluster_h5_partition(path, output_path, indices, action=action, model_hash=model_hash)
-            for output_index, row in enumerate(selected):
-                locations[int(row["source_row_idx"])] = (f"{action}/{path.name}", output_index)
-        for row in rows:
-            output_file, output_index = locations.get(int(row["source_row_idx"]), ("", ""))
-            manifest.append({**row, "output_file": output_file, "output_row_idx": output_index})
-    fields = list(dict.fromkeys(field for row in manifest for field in row))
-    manifest = [{field: row.get(field, "") for field in fields} for row in manifest]
-    return manifest, summarize_deepcluster_manifest(manifest, source_paths, excluded_files)
+        with h5py.File(path, "r") as source:
+            count = source["stft"].shape[0]
+            label = parse_label(path.name)
+            for field in ("labels", "rf_channel", "source_sample_idx"):
+                if source[field].shape != (count,):
+                    raise ValueError(f"Invalid source dataset {field}: {path}")
+            labels_arr = source["labels"][:]
+            rf_channels = source["rf_channel"][:]
+            sample_indices = source["source_sample_idx"][:]
+            if set(int(value) for value in labels_arr) - {label}:
+                raise ValueError(f"Source label mismatch: {path}")
+            rows = by_file[path.name]
+            if label == 0:
+                if rows:
+                    raise ValueError("T0000 must not appear in assignments")
+                for index in range(count):
+                    rows.append({
+                        "work_dir": "",
+                        "sample_index": "",
+                        "source_file": path.name,
+                        "source_row_idx": index,
+                        "original_label": 0,
+                        "rf_channel": int(rf_channels[index]),
+                        "source_sample_idx": int(sample_indices[index]),
+                        "cluster_id": "",
+                        "manual_label": "",
+                        "sample_reviewed": False,
+                        "decision": "keep",
+                        "decision_reason": "t0000_passthrough",
+                    })
+                continue
+            if label in passthrough_label_set:
+                if rows:
+                    raise ValueError(f"Passthrough class {label} must not appear in assignments: {path.name}")
+                for index in range(count):
+                    rows.append({
+                        "work_dir": "",
+                        "sample_index": "",
+                        "source_file": path.name,
+                        "source_row_idx": index,
+                        "original_label": label,
+                        "rf_channel": int(rf_channels[index]),
+                        "source_sample_idx": int(sample_indices[index]),
+                        "cluster_id": "",
+                        "manual_label": "",
+                        "sample_reviewed": False,
+                        "decision": "keep",
+                        "decision_reason": "passthrough_class",
+                    })
+                continue
+            indices = [int(row["source_row_idx"]) for row in rows]
+            if len(indices) != count or set(indices) != set(range(count)):
+                raise ValueError(f"Assignments must cover every UAV source row once: {path.name}")
+            for row in rows:
+                index = int(row["source_row_idx"])
+                if int(row["original_label"]) != int(labels_arr[index]):
+                    raise ValueError(f"Source identity mismatch: {path.name}, row={index}, field=original_label")
+                if int(row["rf_channel"]) != int(rf_channels[index]):
+                    raise ValueError(f"Source identity mismatch: {path.name}, row={index}, field=rf_channel")
+                if int(row["source_sample_idx"]) != int(sample_indices[index]):
+                    raise ValueError(f"Source identity mismatch: {path.name}, row={index}, field=source_sample_idx")
+
+    raw_manifest = [
+        row
+        for path in source_paths
+        for row in sorted(by_file[path.name], key=lambda item: int(item["source_row_idx"]))
+    ]
+    extra_fields = [
+        field
+        for field in dict.fromkeys(field for row in raw_manifest for field in row)
+        if field not in MANIFEST_CORE_FIELDS
+    ]
+    fields = [*MANIFEST_CORE_FIELDS, *extra_fields]
+    manifest = [{field: row.get(field, "") for field in fields} for row in raw_manifest]
+    return manifest, {
+        **summarize_deepcluster_manifest(manifest, source_paths, excluded_files),
+        "passthrough_labels": sorted_passthrough_labels,
+    }
