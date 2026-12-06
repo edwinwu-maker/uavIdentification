@@ -112,19 +112,6 @@ def compute_file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def h5_attr_to_text(value: object) -> str:
-    """将 H5 属性值转换为文本。
-
-    输入：
-        value: 从 H5 读取的属性值。
-    输出：
-        bytes 按 UTF-8 解码，其他类型使用 str() 转换；异常直接向调用方传播。
-    """
-    if isinstance(value, bytes):
-        return value.decode("utf-8")
-    return str(value)
-
-
 class H5FileHandleCache:
     """缓存并统一关闭 HDF5 文件句柄。"""
 

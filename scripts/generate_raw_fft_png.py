@@ -160,11 +160,10 @@ def process_one_mat(
                     filename=filename,
                     sample_idx=sample_idx,
                     rf_channel=rf_channel,
-                    snr_db=None,
                 )
                 title = (
                     f"{signal_code} / RF{rf_channel} FFT — Sample {sample_idx} "
-                    f"— Clean (label={label}, N={sample_length})"
+                    f"(label={label}, N={sample_length})"
                 )
                 plotter.save(freqs_mhz, mag_db, save_path, title=title)
                 logger.debug("Saved sample %d to %s", sample_idx, save_path)

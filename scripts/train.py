@@ -1,8 +1,8 @@
 """Train ResNet on pre-computed DroneRFa features.
 
 Usage:
-  python scripts/train.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5 --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
-  python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
+  python scripts/train.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
+  python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5 --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
   python scripts/train.py --feature scf --data-dir ... --files-per-class 12 --split-manifest outputs/splits/random12_seed42.csv
 
 """

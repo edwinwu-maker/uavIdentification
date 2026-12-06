@@ -32,7 +32,7 @@ def _build_config() -> dict[str, FeatureConfig]:
         "stft": FeatureConfig(
             name="stft",
             dataset_class=StftDataset,
-            default_data_dir=str(Path(base_dir).parent / "DroneRFa_stft_awgn_random_16class_h5"),
+            default_data_dir=str(Path(base_dir).parent / "DroneRFa_stft_16class_h5"),
             model_name="best_stft_16class_model.pth",
             cm_array_name="stft_16class_confusion_matrix.npy",
             cm_image_name="stft_16class_confusion_matrix.png",
@@ -40,7 +40,7 @@ def _build_config() -> dict[str, FeatureConfig]:
         "scf": FeatureConfig(
             name="scf",
             dataset_class=ScfDataset,
-            default_data_dir=str(Path(base_dir).parent / "DroneRFa_scf_awgn_random_16class_h5"),
+            default_data_dir=str(Path(base_dir).parent / "DroneRFa_scf_16class_h5"),
             model_name="best_scf_16class_model.pth",
             cm_array_name="scf_16class_confusion_matrix.npy",
             cm_image_name="scf_16class_confusion_matrix.png",

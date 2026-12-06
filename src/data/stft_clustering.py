@@ -12,15 +12,11 @@ from torch.utils.data import Dataset
 
 from src.data.drone_rfa_io import EXCLUDED_CLASS_CODES, RESEARCH_LABELS
 from src.preprocess.stft import clip_scale_and_pool_stft
-from src.utils.files import h5_attr_to_text
 
 REQUIRED_SAMPLE_DATASETS = (
     "stft",
     "labels",
-    "is_clean",
-    "snr_db",
     "source_sample_idx",
-    "augmentation_variant",
     "rf_channel",
 )
 
@@ -60,15 +56,10 @@ def scan_clean_stft_h5(data_dir: str) -> list[StftClusterSample]:
             for name in REQUIRED_SAMPLE_DATASETS[1:]:
                 if h5f[name].shape[:1] != (count,):
                     raise ValueError(f"Dataset '{name}' has invalid length in {path}")
-            if h5_attr_to_text(h5f.attrs.get("noise_profile", "")) != "clean":
-                raise ValueError(f"Only noise_profile=clean is supported: {path}")
 
             labels = h5f["labels"][:]
-            is_clean = h5f["is_clean"][:]
             rf_channels = h5f["rf_channel"][:]
             source_indices = h5f["source_sample_idx"][:]
-            if not bool(is_clean.all()):
-                raise ValueError(f"All included STFT rows must be clean: {path}")
             invalid_labels = sorted({int(value) for value in labels if not 0 <= int(value) <= 16})
             if invalid_labels:
                 raise ValueError(f"Invalid DroneRFa labels {invalid_labels} in {path}")

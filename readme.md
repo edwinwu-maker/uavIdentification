@@ -4,7 +4,7 @@
 
 无人机信号研究对象为 `T0010-T10000` 共 15 类，保留 `T0000` 背景类，训练和评估共 16 类。`T0001` 的时频图经人工鉴定为基于 WiFi 的射频信号，易与 WiFi 混淆，不作为研究对象；`T10001-T11000` 飞控器也不纳入研究。
 
-原始标签为 T 编码的二进制整数值，即 `0、2-16`，H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-15`，混淆矩阵显示原始标签。原始文件选择、H5 加载、可视化、DeepCluster 清洗和 SNR 评估均排除 `T0001`，无需额外指定 `--exclude-labels 1`。
+原始标签为 T 编码的二进制整数值，即 `0、2-16`，H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-15`，混淆矩阵显示原始标签。原始文件选择、H5 加载、可视化和 DeepCluster 清洗均排除 `T0001`，无需额外指定 `--exclude-labels 1`。
 
 `T0000` 的 `RF0` 和 `RF1` 分别生成独立单通道样本；其他文件按 `S` 编码选择通道：`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 通过逐样本 `/rf_channel` 数据集记录实际通道。
 
@@ -44,12 +44,10 @@ python <script-or-command>
 ├── scripts/
 │   ├── train.py                      # 统一训练入口，支持 --feature stft|scf
 │   ├── evaluate.py                   # 统一评估入口，支持 --feature stft|scf
-│   ├── eval_snr_accuracy_stft.py     # 评估 STFT 模型在不同 SNR 下的准确率
-│   ├── eval_snr_accuracy_scf.py      # 评估 SCF/FAM 模型在不同 SNR 下的准确率
 │   ├── precompute_stft_h5.py         # 将原始 .mat IQ 数据预计算为 STFT .h5
 │   ├── precompute_scf_h5.py          # 将原始 .mat IQ 数据预计算为 SCF/FAM .h5
-│   ├── generate_raw_stft_png.py      # 从原始 .mat IQ 按指定 SNR 生成单通道 STFT PNG
-│   ├── generate_raw_scf_png.py       # 从原始 .mat IQ 按指定 SNR 生成单通道 SCF/FAM PNG
+│   ├── generate_raw_stft_png.py      # 从原始 .mat IQ 生成单通道 STFT PNG
+│   ├── generate_raw_scf_png.py       # 从原始 .mat IQ 生成单通道 SCF/FAM PNG
 │   ├── generate_stft_png.py          # 从 STFT .h5 生成单通道频谱图 PNG
 │   ├── generate_scf_png.py           # 从 SCF/FAM .h5 生成单通道 SCF/FAM PNG
 │   ├── train_stft_deepcluster.py     # DeepCluster 训练、伪标签反馈与人工审核
@@ -59,19 +57,18 @@ python <script-or-command>
 │   │   ├── drone_rfa_io.py           # DroneRFa 原始 .mat 数据读取工具
 │   │   ├── h5_dataset.py             # STFT/SCF .h5 数据集通用加载基类与 STFT/SCF 数据集类
 │   │   ├── splits.py                 # 数据集划分工具
-│   │   ├── stft_clustering.py        # clean STFT 聚类索引与模型输入预处理
+│   │   ├── stft_clustering.py        # STFT 聚类索引与模型输入预处理
 │   │   ├── deepcluster_export.py     # DeepCluster 人工审核、盲审评估与导出
 │   │   ├── deepcluster_review.py     # 样本指纹与复核材料
 │   │   ├── deepcluster_constants.py  # 审核、导出与可视化共享常量
 │   │   └── deepcluster_visualization.py # DeepCluster t-SNE 与处置图
 │   ├── evaluation/
-│   │   └── snr_accuracy.py           # 不同 SNR 条件下的准确率评估工具
+│   │   └── cleaning_audit.py         # 清洗盲审抽样与效果评估工具
 │   ├── models/
 │   │   ├── __init__.py               # 统一导出两个模型类
 │   │   └── networks.py               # 分类 ResNet-18 与聚类轻量 CNN
 │   ├── preprocess/
 │   │   ├── h5_precompute.py          # STFT/SCF .h5 预计算通用流程
-│   │   ├── random_snr_awgn.py        # 随机 SNR 加性高斯白噪声增强
 │   │   ├── stft.py                   # STFT 频谱图特征生成
 │   │   ├── scf.py                    # 单通道 SCF/FAM 网格生成
 │   │   └── fam.py                    # PyTorch FAM/SCF 计算与默认坐标范围，支持 CPU/CUDA/MPS
@@ -113,13 +110,13 @@ python <script-or-command>
 ```bash
 python scripts/precompute_stft_h5.py \
   --data-dir ~/Desktop/dataset/droneRFa \
-  --output-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5 \
+  --output-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 \
   --device mps
 ```
 
 ### 预计算 SCF/FAM 特征
 
-预计算、原始 IQ 绘图和固定 SNR 评估默认每条读取 10,000,000 点，在 100 MHz 下对应 100 ms。省略 `--segment-samples` 时，整条样本做一次 FAM；每批处理 512 对频率通道。
+预计算和原始 IQ 绘图默认每条读取 10,000,000 点，在 100 MHz 下对应 100 ms。省略 `--segment-samples` 时，整条样本做一次 FAM；每批处理 512 对频率通道。
 
 ```bash
 python scripts/precompute_scf_h5.py \
@@ -128,51 +125,36 @@ python scripts/precompute_scf_h5.py \
   --device mps
 ```
 
-同一批 100 ms 样本上，10 ms 分段平均基线使用 `--segment-samples 1000000`，约 84 ms 对照使用 `--segment-samples 8388608`（取前 2²³ 点）。复现旧版绘图或评估的 10 ms 输入时使用 `--sample-length 1000000`。
+同一批 100 ms 样本上，10 ms 分段平均基线使用 `--segment-samples 1000000`，约 84 ms 对照使用 `--segment-samples 8388608`（取前 2²³ 点）。复现旧版绘图的 10 ms 输入时使用 `--sample-length 1000000`。
 
-对照实验为每组指定独立的 H5 目录、模型文件和评估输出。训练共用同一文件级划分，固定 SNR 评估使用与对应预计算一致的段长。例如，100 ms 组使用：
+对照实验为每组指定独立的 H5 目录、模型文件和评估输出，训练共用同一文件级划分。例如，100 ms 组使用：
 
 ```bash
 python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/scf_100ms_h5 \
   --split-manifest outputs/splits/full_16class_seed42.csv --model-path outputs/models/scf_100ms.pth
-python scripts/eval_snr_accuracy_scf.py --model-path outputs/models/scf_100ms.pth \
-  --split-manifest outputs/splits/full_16class_seed42.csv --snrs -15 -10 \
-  --output-csv outputs/metrics/scf_100ms.csv --output-png outputs/figures/scf_100ms.png \
-  --output-cm-prefix scf_100ms_cm
+python scripts/evaluate.py --feature scf --data-dir ~/Desktop/dataset/scf_100ms_h5 \
+  --split-manifest outputs/splits/full_16class_seed42.csv --model-path outputs/models/scf_100ms.pth
 ```
 
 ### 生成特征图片
 
 ```bash
-# 原始 IQ 直接生成多个指定 SNR 的单通道 STFT 图片
-python scripts/generate_raw_stft_png.py \
-  --data-dir ~/Desktop/dataset/droneRFa \
-  --snrs -10 0 10 \
-  --device mps
-
-# 原始 IQ 直接生成多个指定 SNR 的单通道 SCF/FAM 图片
-python scripts/generate_raw_scf_png.py \
-  --data-dir ~/Desktop/dataset/droneRFa \
-  --snrs -10 0 10 \
-  --device mps
-
-# 不添加 AWGN，直接由原始 IQ 生成图片（STFT/SCF 均支持 --clean）
-python scripts/generate_raw_stft_png.py --data-dir ~/Desktop/dataset/droneRFa --clean --device mps
-python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --clean --device mps
+# 直接由原始 IQ 生成单通道 STFT/SCF 图片
+python scripts/generate_raw_stft_png.py --data-dir ~/Desktop/dataset/droneRFa --device mps
+python scripts/generate_raw_scf_png.py --data-dir ~/Desktop/dataset/droneRFa --device mps
 
 # 从预计算 H5 生成图片
-python scripts/generate_stft_png.py --h5-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5
-python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5
+python scripts/generate_stft_png.py --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
+python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
 ```
 
-原始 IQ 直出的 STFT 图片默认保存到数据目录旁的 `DroneRFa_stft_snr_png/`，并按
-`SNR/类别/原始文件名` 三级目录保存；
+原始 IQ 直出的 STFT 图片默认保存到数据目录旁的 `DroneRFa_stft_png/`，并按
+`类别/原始文件名` 二级目录保存；
 `T0000` 同时输出 RF0/RF1，`S0000-S0111` 选择 RF0，`S1000-S1111` 选择 RF1。图片文件名包含通道编号。图片与模型输入一致，显示逐样本 z-score
 归一化功率，适合比较信号结构，但色条不表示可跨图片比较的绝对功率。
 
-原始 IQ 直出的 SCF/FAM 图片采用相同的通道选择和三级目录结构，默认保存到数据目录旁的
-`DroneRFa_scf_snr_png/`。图片经过与 SCF 模型输入一致的 dB 压缩与主定义域 z-score 归一化。
-`--snrs` 与 `--clean` 必须二选一；clean 图片保存在 `clean/类别/原始文件名` 目录中。
+原始 IQ 直出的 SCF/FAM 图片采用相同的通道选择和二级目录结构，默认保存到数据目录旁的
+`DroneRFa_scf_png/`。图片经过与 SCF 模型输入一致的 dB 压缩与主定义域 z-score 归一化。
 
 H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM 图片默认保存到 H5
 目录旁的 `scf_png/`。
@@ -181,7 +163,7 @@ H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM �
 
 ### DeepCluster 独立图传清洗
 
-从随机初始化的 CNN 开始，交替执行全量编码、L2 归一化、KMeans 伪标签和分类训练。默认处理低质量的 10 类 `4,6,8,10,11,12,13,14,15,16`，不使用机型标签训练。`clean` 只表示未额外添加 AWGN，并非有效图传标注。
+从随机初始化的 CNN 开始，交替执行全量编码、L2 归一化、KMeans 伪标签和分类训练。默认处理低质量的 10 类 `4,6,8,10,11,12,13,14,15,16`，不使用机型标签训练。
 
 ```bash
 ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py \
@@ -237,9 +219,9 @@ checkpoint 和报告的 `model_type` 为 `stft_light_cnn`，`algorithm` 为 `dee
 STFT 与 SCF 统一使用单通道输入的 `DroneRFaResNet18`，保持对比实验的网络结构一致。该模型类从 `src.models` 导入，实现在 `src/models/networks.py`。
 
 ```bash
-python scripts/train.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5 \
+python scripts/train.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 \
   --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
-python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 \
+python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5 \
   --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
 ```
 
@@ -250,13 +232,13 @@ python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_
 ```bash
 python scripts/evaluate.py \
   --feature stft \
-  --data-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5 \
+  --data-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 \
   --split-manifest outputs/splits/full_16class_seed42.csv \
   --model-path outputs/models/best_stft_16class_model.pth
 
 python scripts/evaluate.py \
   --feature scf \
-  --data-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 \
+  --data-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5 \
   --split-manifest outputs/splits/full_16class_seed42.csv \
   --model-path outputs/models/best_scf_16class_model.pth
 ```
@@ -281,6 +263,4 @@ python scripts/evaluate.py --feature scf --data-dir "$SCF_H5" \
   --split-manifest "$MANIFEST" --exclude-labels 13 14 --device cuda:0
 ```
 
-未显式指定模型路径或混淆矩阵路径时，屏蔽实验自动在文件名中附加排除标签。固定 SNR 评估同样传入
-`--exclude-labels 13 14`，并应显式指定对应的 CSV、PNG、混淆矩阵前缀和诊断 CSV；
-其余 STFT/SCF 参数必须与预计算配置保持一致。
+未显式指定模型路径或混淆矩阵路径时，屏蔽实验自动在文件名中附加排除标签。

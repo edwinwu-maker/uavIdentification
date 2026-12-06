@@ -1,8 +1,8 @@
 """Evaluate ResNet on pre-computed DroneRFa features.
 
 Usage:
-  python scripts/evaluate.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_awgn_random_16class_h5 --model-path outputs/models/best_stft_16class_model.pth --split-manifest outputs/splits/full_16class_seed42.csv
-  python scripts/evaluate.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_awgn_random_16class_h5 --model-path outputs/models/best_scf_16class_model.pth --split-manifest outputs/splits/full_16class_seed42.csv
+  python scripts/evaluate.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 --model-path outputs/models/best_stft_16class_model.pth --split-manifest outputs/splits/full_16class_seed42.csv
+  python scripts/evaluate.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5 --model-path outputs/models/best_scf_16class_model.pth --split-manifest outputs/splits/full_16class_seed42.csv
 
 """
 
