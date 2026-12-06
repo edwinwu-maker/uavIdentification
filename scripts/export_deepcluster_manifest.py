@@ -1,4 +1,4 @@
-"""按人工确认结果轻量导出 DeepCluster 清洗清单、审计报告与决策 t-SNE 图（不复制 H5 数据）。
+"""按人工确认结果轻量导出 DeepCluster 清洗清单、统计报告与决策 t-SNE 图（不复制 H5 数据）。
 
 Usage:
   python scripts/export_deepcluster_manifest.py --data-dir ... --work-dir outputs/stft_deepcluster --output-dir ...
@@ -6,7 +6,7 @@ Usage:
   ~/Desktop/venv/bin/python scripts/export_deepcluster_manifest.py --data-dir ... --work-dir outputs/stft_deepcluster_ch0 outputs/stft_deepcluster_ch1 --passthrough-labels 2 3 5 7 9 --output-dir ...
 
 填写 cluster_review.csv 的 decision/confirmed/mixed，或 sample_review.csv 的
-manual_label/confirmed（video→keep、other→drop、uncertain→quarantine）；audit.csv 的 manual_label 仅用于独立评价，不改变任何决定。
+manual_label/confirmed（video→keep、other→drop、uncertain→quarantine）。
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from src.data.deepcluster_export import (
     build_reviewed_deepcluster_manifest,
-    compute_combined_deepcluster_audit_report,
     resolve_deepcluster_decisions,
 )
 from src.data.deepcluster_visualization import read_deepcluster_tsne, write_deepcluster_decision_plot
@@ -33,7 +32,6 @@ REQUIRED_ARTIFACTS = (
     ("assignments", "deepcluster_assignments.csv"),
     ("cluster_review", "cluster_review.csv"),
     ("sample_review", "sample_review.csv"),
-    ("audit", "audit.csv"),
     ("training_report", "training_report.json"),
     ("model", "deepcluster.pt"),
 )
@@ -41,7 +39,7 @@ REQUIRED_ARTIFACTS = (
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Export lightweight DeepCluster cleaning manifest, audit report, and decision t-SNE plots",
+        description="Export lightweight DeepCluster cleaning manifest, retention statistics, and decision t-SNE plots",
     )
     parser.add_argument("--data-dir", required=True, help="Original clean STFT H5 directory")
     parser.add_argument(
@@ -95,7 +93,6 @@ def _load_work_dir_run(work_dir: Path) -> dict[str, object]:
         read_csv_records(paths["cluster_review"]),
         read_csv_records(paths["sample_review"]),
     )
-    audit_rows = read_csv_records(paths["audit"])
     # 先核对 t-SNE 坐标身份，确保所有校验通过后再创建输出目录。
     coordinates = read_deepcluster_tsne(work_dir, decisions)
     if coordinates is not None:
@@ -107,7 +104,6 @@ def _load_work_dir_run(work_dir: Path) -> dict[str, object]:
         "name": work_dir.name,
         "path": work_dir,
         "decision_rows": decisions,
-        "audit_rows": audit_rows,
         "training_report": training_report,
         "coordinates": coordinates,
         "input_sha256": hashes,
@@ -120,14 +116,13 @@ def main(argv: list[str] | None = None) -> None:
     source_root, output_dir, work_dirs = _validate_directories(args.data_dir, args.output_dir, args.work_dir)
 
     runs = [_load_work_dir_run(work_dir) for work_dir in work_dirs]
-    combined_audit, per_work_dir_audits = compute_combined_deepcluster_audit_report(runs)
     manifest, statistics = build_reviewed_deepcluster_manifest(
         data_dir=source_root,
         work_dir_runs=runs,
         passthrough_labels=args.passthrough_labels,
     )
 
-    # 全部身份、指纹、审计与源 H5 元数据校验通过后再创建输出目录并写文件。
+    # 全部身份、指纹与源 H5 元数据校验通过后再创建输出目录并写文件。
     output_dir.mkdir(parents=True)
     write_manifest(output_dir / "deepcluster_cleaning_manifest.csv", manifest)
 
@@ -176,7 +171,6 @@ def main(argv: list[str] | None = None) -> None:
             "path": str(run["path"]),
             "input_sha256": run["input_sha256"],
             "dataset_fingerprint": run["training_report"]["dataset_fingerprint"],
-            "audit": per_work_dir_audits[str(run["name"])],
             "tsne": per_work_dir_tsne[str(run["name"])],
         }
         for run in runs
@@ -191,7 +185,6 @@ def main(argv: list[str] | None = None) -> None:
             "dataset_fingerprint": top_dataset_fingerprint,
             "work_dirs": work_dirs_report,
             "output_dir": str(output_dir),
-            "audit": combined_audit,
             "tsne": top_tsne,
             **statistics,
         },

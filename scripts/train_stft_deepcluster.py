@@ -41,7 +41,7 @@ DEFAULT_RF_CHANNELS = (0, 1)
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train STFT DeepCluster and create blinded review materials")
+    parser = argparse.ArgumentParser(description="Train STFT DeepCluster and create development review materials")
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--work-dir", default="outputs/stft_deepcluster")
     parser.add_argument("--input-mode", choices=("stft", "rgb"), default="stft",
@@ -67,16 +67,15 @@ def parse_args():
     parser.add_argument("--augment-noise-std", type=float, default=0.05,
                         help="Gaussian jitter std in [-1, 1] input scale during training; 0 disables (default: 0.05)")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--audit-per-class", type=int, default=30)
     parser.add_argument("--reuse-review-dir", type=Path, default=None,
-                        help="Reuse fixed audit identities and sample reviews from an identical dataset")
+                        help="Reuse sample reviews from an identical dataset")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
     log_current_command(logger)
-    for name in ("batch_size", "epochs", "inner_epochs", "n_clusters", "audit_per_class"):
+    for name in ("batch_size", "epochs", "inner_epochs", "n_clusters"):
         if getattr(args, name) <= 0:
             raise ValueError(f"{name.replace('_', '-')} must be positive")
     if args.num_workers < 0 or not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
@@ -139,9 +138,9 @@ def main():
 
         logger.info("Writing new clustering results; all cluster decisions will reset to unconfirmed quarantine")
 
-        # 生成复核与盲审材料，复用已有样本审核并重置整簇处置确认。
+        # 生成簇与样本复核材料，复用已有样本审核并重置整簇处置确认。
         review = write_deepcluster_review(work_dir, samples, result, fingerprint=fingerprint,
-                                         seed=args.seed, audit_per_class=args.audit_per_class,
+                                         seed=args.seed,
                                          reuse_review_dir=args.reuse_review_dir)
         
         parameters = vars(args) | {
