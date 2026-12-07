@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 IDENTITY_FIELDS = SOURCE_IDENTITY_FIELDS
 PREPROCESSING = {"input_size": 256, "clip_range": [-5.0, 5.0], "scale_divisor": 5.0}
+SHEET_ROLES = ("center", "boundary", "random")
+SHEET_COLS = 4
 
 def stft_sample_to_identity(sample: StftClusterSample) -> dict[str, str | int]:
     """提取用于审核复用和数据指纹的来源身份。"""
@@ -82,6 +84,62 @@ def save_stft_review_image(stft: np.ndarray, display_id: str, output_path: Path)
         ax.set_xlabel("Frequency bin")
         ax.set_ylabel("Time bin")
         fig.colorbar(image, ax=ax, label="Normalized power (z-score)")
+        fig.savefig(output_path, dpi=120)
+    finally:
+        plt.close(fig)
+
+
+def save_cluster_review_sheet(
+    cluster_id: int,
+    cluster_size: int,
+    cluster_distances: np.ndarray,
+    role_samples: Mapping[str, Sequence[tuple[np.ndarray, str, float]]],
+    output_path: Path,
+) -> None:
+    """将单个簇的 center/boundary/random 代表样本拼为 3x4 盲审总览图。
+
+    总览图只显示簇编号、簇大小、质心距离分位数和样本 display_id，
+    不显示原始类别或文件名，始终释放 Figure。
+    """
+    plt = import_pyplot(show=False)
+    nrows = len(SHEET_ROLES)
+    fig, axes = plt.subplots(nrows, SHEET_COLS, figsize=(16, 9), constrained_layout=True)
+    try:
+        last_image = None
+        for row_idx, role in enumerate(SHEET_ROLES):
+            items = role_samples.get(role, ())[:SHEET_COLS]
+            for col_idx in range(SHEET_COLS):
+                ax = axes[row_idx, col_idx]
+                if col_idx >= len(items):
+                    ax.axis("off")
+                    continue
+                stft, display_id, distance = items[col_idx]
+                last_image = ax.imshow(
+                    stft.T,
+                    origin="lower",
+                    aspect="auto",
+                    cmap="jet",
+                    vmin=-3.0,
+                    vmax=3.0,
+                )
+                ax.set_title(f"{display_id} | {role} | d={distance:.3f}", fontsize=9)
+                if col_idx == 0:
+                    ax.set_ylabel(f"{role}\nTime bin", fontsize=9)
+                else:
+                    ax.set_yticklabels([])
+                if row_idx == nrows - 1:
+                    ax.set_xlabel("Frequency bin", fontsize=9)
+                else:
+                    ax.set_xticklabels([])
+        if last_image is not None:
+            fig.colorbar(last_image, ax=axes, shrink=0.85, pad=0.01, label="Normalized power (z-score)")
+        p50, p90 = np.percentile(cluster_distances, [50, 90])
+        dmax = float(np.max(cluster_distances))
+        fig.suptitle(
+            f"cluster_id={cluster_id} | size={cluster_size} | "
+            f"dist p50={p50:.3f}, p90={p90:.3f}, max={dmax:.3f}",
+            fontsize=12,
+        )
         fig.savefig(output_path, dpi=120)
     finally:
         plt.close(fig)
@@ -187,17 +245,29 @@ def write_deepcluster_review(
 
     assignments = []
     labels = np.asarray(result.assignments)
+    distances = np.asarray(result.distances, dtype=np.float64)
     for index, sample in enumerate(samples):
         assignments.append({"sample_index": index, **stft_sample_to_identity(sample), "source_path": sample.path,
                             "cluster_id": int(labels[index]),
-                            "centroid_distance": float(result.distances[index])})
+                            "centroid_distance": float(distances[index])})
     selections = select_review_samples(
-        samples, labels, result.distances, identities, old_samples, seed=seed)
+        samples, labels, distances, identities, old_samples, seed=seed)
 
     review_fields = ("display_id", "review_id", "image_path", "review_role", *assignments[0], "manual_label")
     development_rows = []
+    counts = Counter(int(label) for label in labels)
     image_dir = work_dir / "deepcluster_review_images"
     image_dir.mkdir(parents=True, exist_ok=True)
+    sheet_dir = work_dir / "cluster_review_sheets"
+    sheet_dir.mkdir(parents=True, exist_ok=True)
+    # 清理旧拼图，避免同目录重跑后残留旧簇号或旧簇大小的过时拼图。
+    for stale_sheet in sheet_dir.glob("cluster_*.png"):
+        stale_sheet.unlink()
+
+    sheet_entries: dict[int, dict[str, list[tuple[StftClusterSample, str, float]]]] = {
+        cluster_id: defaultdict(list) for cluster_id in sorted(counts)
+    }
+    sheet_paths: dict[int, str] = {}
     with ExitStack() as stack:
         handles = {}
         # 短编号仅用于本轮审核，跨轮复用仍按来源身份匹配。
@@ -212,20 +282,47 @@ def write_deepcluster_review(
                 handles[sample.path] = stack.enter_context(h5py.File(sample.path, "r"))
             save_stft_review_image(handles[sample.path]["stft"][sample.row_idx, 0],
                                    display_id, work_dir / image_path)
+            if role in SHEET_ROLES:
+                sheet_entries[int(assignment["cluster_id"])][role].append(
+                    (sample, display_id, float(assignment["centroid_distance"]))
+                )
             previous = old_samples.get(key, {})
             row = {"display_id": display_id, "review_id": review_id,
                    "image_path": image_path.as_posix(), "review_role": role,
                    **assignment, "manual_label": previous.get("manual_label", ""),
                    "confirmed": previous.get("confirmed", "false")}
             development_rows.append(row)
-    counts = Counter(int(label) for label in labels)
+
+        # 按簇逐个读取 STFT 生成 3x4 拼图，保持单簇级峰值内存占用。
+        for cluster_id in sorted(counts):
+            cluster_size = counts[cluster_id]
+            sheet_rel = Path("cluster_review_sheets") / f"cluster_{cluster_id:02d}_n{cluster_size}.png"
+            role_samples = {
+                role: [
+                    (handles[sample.path]["stft"][sample.row_idx, 0], display_id, distance)
+                    for sample, display_id, distance in sheet_entries[cluster_id].get(role, ())
+                ]
+                for role in SHEET_ROLES
+            }
+            cluster_distances = distances[labels == cluster_id]
+            save_cluster_review_sheet(
+                cluster_id,
+                cluster_size,
+                cluster_distances,
+                role_samples,
+                work_dir / sheet_rel,
+            )
+            sheet_paths[cluster_id] = sheet_rel.as_posix()
+
     clusters = [{"cluster_id": cluster_id, "cluster_size": counts[cluster_id],
+                 "sheet_path": sheet_paths[cluster_id],
                  "decision": "quarantine", "confirmed": "false", "mixed": "false", "review_note": ""}
                 for cluster_id in sorted(counts)]
     write_csv(work_dir / "deepcluster_assignments.csv", assignments, assignments[0])
     write_csv(work_dir / "cluster_review.csv", clusters, clusters[0])
     write_csv(work_dir / "sample_review.csv", development_rows, (*review_fields, "confirmed"))
     return {"development_count": len(development_rows),
+            "cluster_sheet_count": len(sheet_paths),
             "manual_labels": list(MANUAL_LABELS),
             "sample_review_reused": bool(previous_samples),
             "boundary_selection": "largest_assigned_centroid_distance"}

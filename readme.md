@@ -178,7 +178,7 @@ checkpoint 和报告的 `model_type` 为 `stft_light_cnn`，`algorithm` 为 `dee
 
 轻量 CNN 约101万参数、0.269 GMAC（256×256 输入，仅统计卷积和全连接）。对照实验固定数据、输入模式、批次大小、seed、K、轮数和学习率，使用独立工作目录，并通过 `--reuse-review-dir` 复用相同盲审样本及逐样本审核。
 
-审核工作目录中的 `cluster_review.csv`：填写 `decision=keep/drop/quarantine`；`sample_review.csv` 只填写 `manual_label` 和 `confirmed`。逐样本标签为 `video`（可确认的有效图传）、`other`（明确应剔除的其它信号）、`uncertain`（无法确认），分别自动映射为 `keep/drop/quarantine`。两种审核均需明确填写 `confirmed=true` 才生效。已确认逐样本标签不得为空；空标签表示尚未标注，不等同于 `uncertain`。逐样本决定优先；混合簇设 `mixed=true` 后整簇默认隔离，只允许逐样本覆盖。未确认的逐样本标签不覆盖整簇决定；没有有效整簇或逐样本决定时默认隔离。仅保留可确认的可用图传；纯背景、仅控制跳频、明确非目标通信可剔除；弱信号或混合信号仍可确认有效图传时标为 `video`，无法确认时标为 `uncertain` 并隔离。簇代表图仅辅助审核，距离近或抽样一致不证明整个簇有效。
+审核工作目录中的 `cluster_review.csv`（可优先查看 `cluster_review_sheets/` 下每簇一张的 `3×4` `center/boundary/random` 盲审拼图，可疑样本再按 `display_id` 查阅 `deepcluster_review_images/` 单张原图）：填写 `decision=keep/drop/quarantine`；`sample_review.csv` 只填写 `manual_label` 和 `confirmed`。逐样本标签为 `video`（可确认的有效图传）、`other`（明确应剔除的其它信号）、`uncertain`（无法确认），分别自动映射为 `keep/drop/quarantine`。两种审核均需明确填写 `confirmed=true` 才生效。已确认的簇或逐样本标签均不得为空；空标签表示尚未标注，不等同于 `uncertain`。`cluster_review.csv` 须覆盖所有非空簇且拒绝冲突填写（`mixed=true` 或 `confirmed=false` 时不得填 `keep/drop`，`confirmed=true` 时 `decision` 不得为空）。逐样本决定优先；混合簇设 `mixed=true`（`decision` 保持 `quarantine` 或留空）后整簇默认隔离，只允许逐样本覆盖。未确认的逐样本标签不覆盖整簇决定；未确认的簇默认隔离。仅保留可确认的可用图传；纯背景、仅控制跳频、明确非目标通信可剔除；弱信号或混合信号仍可确认有效图传时标为 `video`，无法确认时标为 `uncertain` 并隔离。簇代表图仅辅助审核，距离近或抽样一致不证明整个簇有效。
 
 `audit.csv` 是与开发审核分离的固定盲审样本，`manual_label` 使用 `video/other/uncertain`；应在处置决定冻结后填写，仅用于评估，不参与清洗决定。原始高分辨率审核图用于检查池化可能掩盖的细窄信号。重跑保留同身份、同输入指纹的样本审核；簇编号不具有跨运行语义，簇级处置需要重新确认。
 

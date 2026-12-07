@@ -91,7 +91,8 @@ def resolve_deepcluster_decisions(
     输入：聚类分配记录 assignment_rows、整簇审核记录 cluster_review_rows、
     逐样本审核记录 sample_review_rows；均为可迭代的字段映射，支持 CSV 字符串值。
     输出：按 sample_index 排列的记录列表，保留分配字段并补充人工标签、审核状态、处置及原因。
-    未确认的簇默认隔离；混合簇禁止整簇处置，已确认单样本标签映射的处置优先。
+    cluster_review.csv 须完整覆盖所有非空簇且不允许冲突填写（如 mixed 簇配 keep/drop、
+    未确认簇配 keep/drop、已确认簇 decision 为空）；已确认单样本标签映射的处置优先。
     """
     assignments = {}
     identities = set()
@@ -131,11 +132,26 @@ def resolve_deepcluster_decisions(
         confirmed = parse_review_boolean(row.get("confirmed", ""), "confirmed")
         mixed = parse_review_boolean(row.get("mixed", ""), "mixed")
         if mixed:
+            if action in ("keep", "drop"):
+                raise ValueError(
+                    f"Mixed cluster {cluster} cannot have decision={action!r}; "
+                    "set decision=quarantine or mixed=false"
+                )
             cluster_actions[cluster] = ("quarantine", "mixed_cluster")
-        elif confirmed and action:
+        elif confirmed:
+            if not action:
+                raise ValueError(f"Confirmed cluster {cluster} requires non-empty decision")
             cluster_actions[cluster] = (action, "confirmed_cluster")
         else:
+            if action in ("keep", "drop"):
+                raise ValueError(
+                    f"Unconfirmed cluster {cluster} cannot have decision={action!r}; "
+                    "set confirmed=true or decision=quarantine"
+                )
             cluster_actions[cluster] = ("quarantine", "unconfirmed_cluster")
+    missing_clusters = sorted(set(cluster_counts) - set(cluster_actions))
+    if missing_clusters:
+        raise ValueError(f"Missing clusters in cluster_review: {missing_clusters}")
 
     sample_reviews = {}
     for row in sample_review_rows:
@@ -153,7 +169,7 @@ def resolve_deepcluster_decisions(
     rows = []
     for index in range(len(assignments)):
         row = assignments[index]
-        action, reason = cluster_actions.get(row["cluster_id"], ("quarantine", "unreviewed_cluster"))
+        action, reason = cluster_actions[row["cluster_id"]]
         review, override = sample_reviews.get(index, ({}, ""))
         if override:
             action, reason = override, "confirmed_sample_override"
