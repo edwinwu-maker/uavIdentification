@@ -3,6 +3,7 @@
 Usage:
   ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/clean_stft_h5
   python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --work-dir outputs/stft_deepcluster
+  python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --batch-size 64 --amp --work-dir outputs/stft_deepcluster_amp
   python scripts/train_stft_deepcluster.py --data-dir ... --labels 4 6 8 --n-clusters 16
   python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 0 --epochs 30 --inner-epochs 3 --n-clusters 12 --work-dir outputs/stft_deepcluster_ch0
   python scripts/train_stft_deepcluster.py --data-dir ... --rf-channels 1 --epochs 30 --inner-epochs 3 --n-clusters 12 --augment-noise-std 0.05 --work-dir outputs/stft_deepcluster_ch1
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +68,8 @@ def parse_args():
                         help="Randomly circular-shift STFT along the time axis during training (default: enabled)")
     parser.add_argument("--augment-noise-std", type=float, default=0.05,
                         help="Gaussian jitter std in [-1, 1] input scale during training; 0 disables (default: 0.05)")
+    parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=False,
+                        help="Enable CUDA automatic mixed precision (bf16/fp16) during training and encoding (default: disabled)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--reuse-review-dir", type=Path, default=None,
                         help="Reuse sample reviews from an identical dataset")
@@ -112,6 +116,14 @@ def main():
     dataset = CleanStftClusteringDataset(samples, input_mode=args.input_mode)
 
     try:
+        preload_start = time.perf_counter()
+        cached_stft = dataset.preload(device=device)
+        preload_elapsed = time.perf_counter() - preload_start
+        cache_mib = cached_stft.nbytes / (1024 * 1024)
+        logger.info(
+            "Preloaded %d pooled STFT tensors into RAM (%.1f MiB) in %.2fs",
+            len(dataset), cache_mib, preload_elapsed,
+        )
         loader_kwargs = {"batch_size": args.batch_size, "num_workers": args.num_workers,
                          "pin_memory": device.type == "cuda"}
         inference_loader = DataLoader(dataset, shuffle=False, **loader_kwargs)
@@ -121,7 +133,7 @@ def main():
         feature_transform = "l2"
         model = StftCNN(in_channels=3 if args.input_mode == "rgb" else 1)
 
-        logger.info("DeepCluster backbone: %s", model_type)
+        logger.info("DeepCluster backbone: %s (amp=%s)", model_type, args.amp)
 
         # 交替聚类与伪标签训练，返回最终模型、特征、聚类结果及训练历史。
         result = train_deepcluster(
@@ -133,6 +145,7 @@ def main():
             cosine_scale=args.cosine_scale,
             augment_time_roll=args.augment_time_roll,
             augment_noise_std=args.augment_noise_std,
+            use_amp=args.amp,
             seed=args.seed, logger=logger,
         )
 

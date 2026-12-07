@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from logging import Logger
 
@@ -30,24 +31,134 @@ class DeepClusterResult:
     history: list[dict]       # 各轮训练损失与聚类统计
 
 
+def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | None:
+    """在 CUDA 上按硬件能力选择 AMP 精度；未启用或非 CUDA 设备返回 None。"""
+    if not use_amp or device.type != "cuda":
+        return None
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+
+def _make_adamw(
+    params,
+    *,
+    lr: float,
+    weight_decay: float,
+    device: torch.device,
+) -> torch.optim.AdamW:
+    """CUDA 下优先使用 fused AdamW 降低小网络逐参数内核启动开销。"""
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, fused=True)
+        except (RuntimeError, TypeError):
+            pass
+    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+
+
+def _make_device_generator(device: torch.device, seed: int) -> torch.Generator:
+    """尽量在目标设备上创建随机数生成器，减少每批增强时的跨设备拷贝。"""
+    if device.type == "cuda":
+        return torch.Generator(device=device).manual_seed(seed)
+    if device.type == "mps":
+        try:
+            return torch.Generator(device=device).manual_seed(seed)
+        except RuntimeError:
+            pass
+    return torch.Generator().manual_seed(seed)
+
+
+def _apply_rgb_lut_batch(inputs: torch.Tensor, rgb_lut: torch.Tensor) -> torch.Tensor:
+    """在训练设备上对批量单通道 STFT (B, 1, H, W) 执行 jet 256 色映射。"""
+    color_indices = ((inputs.squeeze(1) + 1.0) * 128.0).long().clamp_(0, 255)
+    return rgb_lut[color_indices].permute(0, 3, 1, 2).contiguous()
+
+
+def _get_cached_dataset_tensors(
+    dataset: object,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """若数据集已完成 RAM 预加载，返回缓存张量及可选的设备端 RGB 查找表。"""
+    cached_stft = getattr(dataset, "cached_stft", None)
+    if cached_stft is None:
+        return None, None
+    rgb_lut = getattr(dataset, "rgb_lut", None)
+    if rgb_lut is not None:
+        rgb_lut = rgb_lut.to(device=device, dtype=torch.float32)
+    return cached_stft, rgb_lut
+
+
 @torch.inference_mode()
 def _extract_embeddings(
     model: StftCNN,
     loader: DataLoader,
     *,
     device: torch.device,
+    amp_dtype: torch.dtype | None = None,
+    use_channels_last: bool = False,
+    cached_stft: torch.Tensor | None = None,
+    rgb_lut: torch.Tensor | None = None,
 ) -> np.ndarray:
     """提取 CNN 特征，按完整数据集的全局索引写回；调用后保持 eval 模式。"""
     model.eval()
 
+    sample_count = len(loader.dataset)
     # 预分配矩阵 (样本数, 特征维度)
     embeddings = torch.empty(
-        (len(loader.dataset), model.latent_dim), device=device, dtype=torch.float32,
+        (sample_count, model.latent_dim), device=device, dtype=torch.float32,
     )
+    autocast_ctx = (
+        torch.amp.autocast("cuda", dtype=amp_dtype)
+        if amp_dtype is not None
+        else nullcontext()
+    )
+
+    if cached_stft is not None:
+        # 推理阶段无梯度，放大 batch size 以提升 GPU 利用率，不影响数值语义。
+        infer_batch_size = max(int(loader.batch_size or 32) * 4, 256)
+        staging_buffers: list[torch.Tensor] | None = None
+        copy_events: list[torch.cuda.Event] | None = None
+        event_recorded = [False, False]
+        if device.type == "cuda" and sample_count > 0:
+            # 双槽位 pinned staging + Event 同步，避免下一批 CPU 写入覆盖仍在 DMA 传输中的旧批次。
+            staging_buffers = [
+                torch.empty(
+                    (min(infer_batch_size, sample_count), *cached_stft.shape[1:]),
+                    dtype=cached_stft.dtype,
+                    pin_memory=True,
+                )
+                for _ in range(2)
+            ]
+            copy_events = [torch.cuda.Event() for _ in range(2)]
+        starts = range(0, sample_count, infer_batch_size)
+        for step, start in enumerate(tqdm(starts, desc="Encoding STFT", leave=False)):
+            end = min(start + infer_batch_size, sample_count)
+            batch_cpu = cached_stft[start:end]
+            if staging_buffers is not None and copy_events is not None:
+                slot = step & 1
+                if event_recorded[slot]:
+                    copy_events[slot].synchronize()
+                buf = staging_buffers[slot][: end - start]
+                buf.copy_(batch_cpu)
+                inputs = buf.to(device, non_blocking=True)
+                copy_events[slot].record()
+                event_recorded[slot] = True
+            else:
+                inputs = batch_cpu.to(device, non_blocking=True)
+            if rgb_lut is not None:
+                inputs = _apply_rgb_lut_batch(inputs, rgb_lut)
+            if use_channels_last:
+                inputs = inputs.to(memory_format=torch.channels_last)
+            with autocast_ctx:
+                latent = model(inputs)
+            embeddings[start:end] = latent.to(dtype=torch.float32)
+        return embeddings.cpu().numpy()
 
     # input(B, C, 256, 256), indices(B)
     for inputs, indices in tqdm(loader, desc="Encoding STFT", leave=False):
-        latent = model(inputs.to(device, non_blocking=True))
+        inputs = inputs.to(device, non_blocking=True)
+        if use_channels_last:
+            inputs = inputs.to(memory_format=torch.channels_last)
+        with autocast_ctx:
+            latent = model(inputs)
         indices = indices.to(device=device, dtype=torch.long, non_blocking=True)
         embeddings.index_copy_(0, indices, latent.to(dtype=torch.float32))
 
@@ -121,8 +232,9 @@ class _CosineClassifier(nn.Module):
         self.weight = nn.Parameter(torch.empty(n_clusters, in_features, dtype=torch.float32))
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        normalized_inputs = F.normalize(inputs, dim=-1, eps=self.eps)
-        normalized_weight = F.normalize(self.weight, dim=-1, eps=self.eps)
+        # 始终在 float32 下完成余弦归一化与缩放 logits，保证 AMP 下数值稳定。
+        normalized_inputs = F.normalize(inputs.float(), dim=-1, eps=self.eps)
+        normalized_weight = F.normalize(self.weight.float(), dim=-1, eps=self.eps)
         return self.scale * F.linear(normalized_inputs, normalized_weight)
 
 
@@ -151,25 +263,35 @@ def _augment_stft_batch(
     time_roll: bool,
     noise_std: float,
     generator: torch.Generator,
+    base_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """仅在训练期施加保真 STFT 增强：沿时间轴（dim=-1）随机循环平移 + 轻量高斯幅值扰动。"""
     augmented = inputs
+    gen_device = generator.device
     if time_roll and augmented.shape[-1] > 1:
         # STFT 张量形状为 (B, C, F, T)，仅滚移时间维以保持频段与滤波器滚降位置不变。
         time_bins = augmented.shape[-1]
-        base_idx = torch.arange(time_bins, device=augmented.device)
-        shifts = torch.randint(0, time_bins, (augmented.shape[0],), generator=generator).to(
-            device=augmented.device, non_blocking=True,
+        if base_idx is None or base_idx.device != augmented.device or base_idx.numel() != time_bins:
+            base_idx = torch.arange(time_bins, device=augmented.device)
+        shifts = torch.randint(
+            0, time_bins, (augmented.shape[0],), device=gen_device, generator=generator,
         )
+        if shifts.device != augmented.device:
+            shifts = shifts.to(device=augmented.device, non_blocking=True)
         rolled_idx = (base_idx.unsqueeze(0) - shifts.unsqueeze(1)) % time_bins
         gather_idx = rolled_idx[:, None, None, :].expand_as(augmented)
         augmented = torch.gather(augmented, dim=-1, index=gather_idx)
     if noise_std > 0.0:
-        # 在 CPU 上按确定性生成器采样噪声再迁移至训练设备，保证跨 CPU/CUDA/MPS 可复现。
-        noise = torch.randn(augmented.shape, generator=generator, dtype=augmented.dtype).to(
-            device=augmented.device, non_blocking=True,
+        # 直接在生成器所在设备采样噪声，CUDA 下免去每步 CPU->GPU 噪声拷贝。
+        noise = torch.randn(
+            augmented.shape, device=gen_device, dtype=augmented.dtype, generator=generator,
         )
-        augmented = (augmented + noise * noise_std).clamp(-1.0, 1.0)
+        if noise.device != augmented.device:
+            noise = noise.to(device=augmented.device, non_blocking=True)
+        if augmented is inputs:
+            augmented = (augmented + noise * noise_std).clamp_(-1.0, 1.0)
+        else:
+            augmented = augmented.add_(noise, alpha=noise_std).clamp_(-1.0, 1.0)
     return augmented
 
 
@@ -190,10 +312,15 @@ def _train_deepcluster_epoch(
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
     augment_noise_std: float = 0.05,
+    amp_dtype: torch.dtype | None = None,
+    use_channels_last: bool = False,
+    cached_stft: torch.Tensor | None = None,
+    rgb_lut: torch.Tensor | None = None,
 ) -> tuple[float, float]:
     """在同一套伪标签下用原型热启动的余弦分类头训练若干内层轮次，返回首/末轮平均损失。"""
-    targets = torch.from_numpy(assignments)
     sample_weights = torch.from_numpy(1.0 / cluster_counts[assignments])
+    targets_cpu = torch.from_numpy(assignments)
+    targets_device = targets_cpu.to(device=device, dtype=torch.long) if cached_stft is not None else None
 
     head = _CosineClassifier(model.latent_dim, len(cluster_counts), scale=cosine_scale)
     # 轮间簇编号无固定语义，每轮按本轮聚类原型热启动余弦分类头，避免随机梯度破坏编码器。
@@ -201,57 +328,157 @@ def _train_deepcluster_epoch(
         head.weight.copy_(torch.from_numpy(prototypes))
     head.to(device)
     # 分类头权重在前向中会做行归一化，不对其施加 weight decay。
-    head_optimizer = torch.optim.AdamW(
-        head.parameters(), lr=learning_rate * head_lr_scale, weight_decay=0.0,
+    head_optimizer = _make_adamw(
+        head.parameters(),
+        lr=learning_rate * head_lr_scale,
+        weight_decay=0.0,
+        device=device,
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
+    autocast_ctx = (
+        torch.amp.autocast("cuda", dtype=amp_dtype)
+        if amp_dtype is not None
+        else nullcontext()
     )
     model.train()
+
+    batch_size = int(inference_loader.batch_size or 32)
+    sample_count = len(inference_loader.dataset)
+    base_idx: torch.Tensor | None = None
+    if cached_stft is not None and augment_time_roll and cached_stft.shape[-1] > 1:
+        base_idx = torch.arange(cached_stft.shape[-1], device=device)
+
+    # CUDA 预加载路径使用双槽位 pinned staging buffer，避免 index_select 产生未锁页临时张量。
+    staging_buffers: list[torch.Tensor] | None = None
+    copy_events: list[torch.cuda.Event] | None = None
+    event_recorded = [False, False]
+    if cached_stft is not None and device.type == "cuda" and sample_count > 0:
+        staging_buffers = [
+            torch.empty(
+                (min(batch_size, sample_count), *cached_stft.shape[1:]),
+                dtype=cached_stft.dtype,
+                pin_memory=True,
+            )
+            for _ in range(2)
+        ]
+        copy_events = [torch.cuda.Event() for _ in range(2)]
 
     inner_losses: list[float] = []
     for inner_epoch in range(1, inner_epochs + 1):
         # 簇间总权重相同；每个内层轮次使用独立派生种子，避免重复抽取完全相同的样本顺序。
         sampling_generator = torch.Generator().manual_seed(epoch_seed * 1000 + inner_epoch)
-        augment_generator = torch.Generator().manual_seed(epoch_seed * 10000 + inner_epoch)
-        sampler = WeightedRandomSampler(
-            sample_weights, len(inference_loader.dataset),
-            replacement=True, generator=sampling_generator,
-        )
-        train_loader = DataLoader(
-            inference_loader.dataset,
-            batch_size=inference_loader.batch_size,
-            sampler=sampler,
-            num_workers=inference_loader.num_workers,
-            pin_memory=inference_loader.pin_memory,
-            collate_fn=inference_loader.collate_fn,
-            worker_init_fn=inference_loader.worker_init_fn,
-        )
+        augment_generator = _make_device_generator(device, epoch_seed * 10000 + inner_epoch)
 
         loss_sum = torch.zeros((), device=device, dtype=torch.float32)
         trained_count = 0
         progress_desc = f"DeepCluster epoch {epoch} ({inner_epoch}/{inner_epochs})"
-        for inputs, indices in tqdm(train_loader, desc=progress_desc, leave=False):
-            inputs = inputs.to(device, non_blocking=True)
-            inputs = _augment_stft_batch(
-                inputs,
-                time_roll=augment_time_roll,
-                noise_std=augment_noise_std,
-                generator=augment_generator,
+
+        if cached_stft is not None:
+            assert targets_device is not None
+            sampled_indices = torch.multinomial(
+                sample_weights, sample_count, replacement=True, generator=sampling_generator,
             )
-            # 全局索引先在 CPU 上查伪标签，再将当前批次标签移到训练设备。
-            labels = targets[indices.to(device="cpu", dtype=torch.long)].to(device, non_blocking=True)
-            encoder_optimizer.zero_grad(set_to_none=True)
-            head_optimizer.zero_grad(set_to_none=True)
-            loss = F.cross_entropy(head(model(inputs)), labels)
-            if not torch.isfinite(loss):
-                raise ValueError("DeepCluster training produced non-finite loss")
+            starts = range(0, sample_count, batch_size)
+            for step, start in enumerate(tqdm(starts, desc=progress_desc, leave=False)):
+                end = min(start + batch_size, sample_count)
+                cur_bs = end - start
+                batch_idx = sampled_indices[start:end]
+                if staging_buffers is not None and copy_events is not None:
+                    slot = step & 1
+                    if event_recorded[slot]:
+                        copy_events[slot].synchronize()
+                    buf = staging_buffers[slot][:cur_bs]
+                    torch.index_select(cached_stft, 0, batch_idx, out=buf)
+                    inputs = buf.to(device, non_blocking=True)
+                    copy_events[slot].record()
+                    event_recorded[slot] = True
+                else:
+                    inputs = torch.index_select(cached_stft, 0, batch_idx).to(
+                        device, non_blocking=True,
+                    )
+                if rgb_lut is not None:
+                    inputs = _apply_rgb_lut_batch(inputs, rgb_lut)
+                inputs = _augment_stft_batch(
+                    inputs,
+                    time_roll=augment_time_roll,
+                    noise_std=augment_noise_std,
+                    generator=augment_generator,
+                    base_idx=base_idx,
+                )
+                if use_channels_last:
+                    inputs = inputs.to(memory_format=torch.channels_last)
+                labels = targets_device[batch_idx.to(device=device, dtype=torch.long, non_blocking=True)]
 
-            loss.backward()
-            encoder_optimizer.step()
-            head_optimizer.step()
+                encoder_optimizer.zero_grad(set_to_none=True)
+                head_optimizer.zero_grad(set_to_none=True)
+                with autocast_ctx:
+                    loss = F.cross_entropy(head(model(inputs)), labels)
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.step(encoder_optimizer)
+                    scaler.step(head_optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    encoder_optimizer.step()
+                    head_optimizer.step()
 
-            # 在设备端累计，只在一轮结束时同步平均损失。
-            loss_sum.add_(loss.detach() * inputs.shape[0])
-            trained_count += inputs.shape[0]
-        inner_losses.append((loss_sum / trained_count).item())
+                # 仅在设备端累计，整轮结束后一次性同步并校验有限性，避免逐批强制同步。
+                loss_sum.add_(loss.detach().float() * cur_bs)
+                trained_count += cur_bs
+        else:
+            sampler = WeightedRandomSampler(
+                sample_weights, sample_count,
+                replacement=True, generator=sampling_generator,
+            )
+            train_loader = DataLoader(
+                inference_loader.dataset,
+                batch_size=inference_loader.batch_size,
+                sampler=sampler,
+                num_workers=inference_loader.num_workers,
+                pin_memory=inference_loader.pin_memory,
+                collate_fn=inference_loader.collate_fn,
+                worker_init_fn=inference_loader.worker_init_fn,
+            )
+            for inputs, indices in tqdm(train_loader, desc=progress_desc, leave=False):
+                inputs = inputs.to(device, non_blocking=True)
+                if base_idx is None and augment_time_roll and inputs.shape[-1] > 1:
+                    base_idx = torch.arange(inputs.shape[-1], device=device)
+                inputs = _augment_stft_batch(
+                    inputs,
+                    time_roll=augment_time_roll,
+                    noise_std=augment_noise_std,
+                    generator=augment_generator,
+                    base_idx=base_idx,
+                )
+                if use_channels_last:
+                    inputs = inputs.to(memory_format=torch.channels_last)
+                # 全局索引先在 CPU 上查伪标签，再将当前批次标签移到训练设备。
+                labels = targets_cpu[indices.to(device="cpu", dtype=torch.long)].to(
+                    device, non_blocking=True,
+                )
+                encoder_optimizer.zero_grad(set_to_none=True)
+                head_optimizer.zero_grad(set_to_none=True)
+                with autocast_ctx:
+                    loss = F.cross_entropy(head(model(inputs)), labels)
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.step(encoder_optimizer)
+                    scaler.step(head_optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    encoder_optimizer.step()
+                    head_optimizer.step()
+
+                # 在设备端累计，只在一轮结束时同步平均损失并校验有限性。
+                loss_sum.add_(loss.detach().float() * inputs.shape[0])
+                trained_count += inputs.shape[0]
+
+        mean_loss = (loss_sum / trained_count).item()
+        if not np.isfinite(mean_loss):
+            raise ValueError("DeepCluster training produced non-finite loss")
+        inner_losses.append(mean_loss)
     return inner_losses[0], inner_losses[-1]
 
 
@@ -268,6 +495,7 @@ def train_deepcluster(
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
     augment_noise_std: float = 0.05,
+    use_amp: bool = False,
     seed: int = 42,
     logger: Logger | None = None,
 ) -> DeepClusterResult:
@@ -290,8 +518,22 @@ def train_deepcluster(
     ):
         raise ValueError("DeepCluster inference loader requires a complete SequentialSampler")
 
-    model.to(device)
-    encoder_optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    amp_dtype = _resolve_amp_dtype(device, use_amp)
+    # 实测 cuDNN 在单通道轻量 CNN 上仅 bfloat16 受益于 channels_last；fp32/fp16 开启会触发内核退化。
+    use_channels_last = device.type == "cuda" and amp_dtype == torch.bfloat16
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+    if use_channels_last:
+        model.to(device=device, memory_format=torch.channels_last)
+    else:
+        model.to(device)
+
+    cached_stft, rgb_lut = _get_cached_dataset_tensors(inference_loader.dataset, device)
+    encoder_optimizer = _make_adamw(
+        model.parameters(), lr=learning_rate, weight_decay=1e-4, device=device,
+    )
     history: list[dict] = []
     previous_assignments: np.ndarray | None = None
     sample_count = len(inference_loader.dataset)
@@ -299,7 +541,15 @@ def train_deepcluster(
     for epoch in range(1, epochs + 1):
         cluster_seed = seed + epoch - 1
 
-        embeddings = _extract_embeddings(model, inference_loader, device=device)
+        embeddings = _extract_embeddings(
+            model,
+            inference_loader,
+            device=device,
+            amp_dtype=amp_dtype,
+            use_channels_last=use_channels_last,
+            cached_stft=cached_stft,
+            rgb_lut=rgb_lut,
+        )
         kmeans, features, assignments, _ = _fit_l2_kmeans(
             embeddings, n_clusters=n_clusters, seed=cluster_seed,
         )
@@ -312,6 +562,8 @@ def train_deepcluster(
             device=device, learning_rate=learning_rate, epoch=epoch, epoch_seed=epoch_seed,
             inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
             augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
+            amp_dtype=amp_dtype, use_channels_last=use_channels_last,
+            cached_stft=cached_stft, rgb_lut=rgb_lut,
         )
 
         epoch_metrics = {
@@ -339,11 +591,22 @@ def train_deepcluster(
             )
 
     # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
-    embeddings = _extract_embeddings(model, inference_loader, device=device)
+    embeddings = _extract_embeddings(
+        model,
+        inference_loader,
+        device=device,
+        amp_dtype=amp_dtype,
+        use_channels_last=use_channels_last,
+        cached_stft=cached_stft,
+        rgb_lut=rgb_lut,
+    )
     kmeans, features, assignments, distances = _fit_l2_kmeans(
         embeddings, n_clusters=n_clusters, seed=seed + epochs,
     )
 
+    if use_channels_last:
+        # 导出前恢复标准连续内存排布，确保 checkpoint 在任意设备上行为一致。
+        model.to(memory_format=torch.contiguous_format)
     model.zero_grad(set_to_none=True)
     return DeepClusterResult(
         model=model,

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 import h5py
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset
+from tqdm import tqdm
 
 from src.data.drone_rfa_io import EXCLUDED_CLASS_CODES, RESEARCH_LABELS
 from src.preprocess.stft import clip_scale_and_pool_stft
@@ -94,23 +97,113 @@ class CleanStftClusteringDataset(Dataset):
         self.samples = samples
         self.output_size = output_size
         self.input_mode = input_mode
+        self.rgb_lut: torch.Tensor | None = None
         if input_mode == "rgb":
             from matplotlib import colormaps
 
             # 固定 256 色 jet 查找表，只保留 RGB，并统一缩放至 [-1, 1]。
             colors = colormaps["jet"](np.linspace(0.0, 1.0, 256))[:, :3]
             self.rgb_lut = torch.from_numpy(colors.astype(np.float32)).mul(2.0).sub(1.0)
+        self.cached_stft: torch.Tensor | None = None
         self.files: dict[str, h5py.File] = {}
+
+    def preload(
+        self,
+        *,
+        device: torch.device | str | None = None,
+        batch_size: int = 64,
+    ) -> torch.Tensor:
+        """按 H5 文件顺序一次性预加载并池化全部 STFT 到内存，避免多轮训练重复随机读盘。"""
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if self.cached_stft is not None:
+            return self.cached_stft
+
+        cached = torch.empty(
+            (len(self.samples), 1, self.output_size, self.output_size),
+            dtype=torch.float32,
+        )
+        if not self.samples:
+            self.cached_stft = cached
+            return cached
+
+        pool_device = torch.device(device) if device is not None else torch.device("cpu")
+        # 按源 H5 路径分组，确保每个文件只打开一次并按行号顺序读取。
+        by_path: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for sample_idx, sample in enumerate(self.samples):
+            by_path[sample.path].append((sample_idx, sample.row_idx))
+
+        with tqdm(total=len(self.samples), desc="Preloading STFT", leave=False) as progress:
+            for path, entries in by_path.items():
+                entries.sort(key=lambda item: item[1])
+                with h5py.File(path, "r") as h5f:
+                    stft_ds = h5f["stft"]
+                    src_h, src_w = stft_ds.shape[-2], stft_ds.shape[-1]
+                    # MPS 的 adaptive_avg_pool2d 仅支持整除尺寸，非整除时回退 CPU 池化。
+                    use_device = pool_device
+                    if use_device.type == "mps" and (
+                        src_h % self.output_size != 0 or src_w % self.output_size != 0
+                    ):
+                        use_device = torch.device("cpu")
+
+                    for start in range(0, len(entries), batch_size):
+                        chunk = entries[start : start + batch_size]
+                        sample_indices = [item[0] for item in chunk]
+                        row_indices = [item[1] for item in chunk]
+
+                        raw_np = self._read_h5_rows(stft_ds, row_indices)
+                        with torch.inference_mode():
+                            batch = torch.from_numpy(np.asarray(raw_np))
+                            if use_device.type != "cpu":
+                                batch = batch.to(device=use_device)
+                            if not torch.isfinite(batch).all():
+                                raise ValueError("STFT contains non-finite values")
+                            batch = batch.to(dtype=torch.float32).clamp_(-5.0, 5.0).div_(5.0)
+                            pooled = F.adaptive_avg_pool2d(
+                                batch, (self.output_size, self.output_size),
+                            )
+                            if pooled.device.type != "cpu":
+                                pooled = pooled.cpu()
+
+                        if self._is_contiguous_range(sample_indices):
+                            cached[sample_indices[0] : sample_indices[-1] + 1] = pooled
+                        else:
+                            cached[sample_indices] = pooled
+                        progress.update(len(chunk))
+
+        self.close()
+        self.cached_stft = cached
+        return cached
+
+    @staticmethod
+    def _is_contiguous_range(indices: list[int]) -> bool:
+        return bool(indices) and all(b == a + 1 for a, b in zip(indices, indices[1:]))
+
+    @classmethod
+    def _read_h5_rows(cls, dataset: h5py.Dataset, row_indices: list[int]) -> np.ndarray:
+        """优先用连续切片读取 HDF5 行，不连续时再使用有序索引。"""
+        if cls._is_contiguous_range(row_indices):
+            return dataset[row_indices[0] : row_indices[-1] + 1]
+        unique_rows = sorted(set(row_indices))
+        if len(unique_rows) == len(row_indices):
+            return dataset[row_indices]
+        unique_data = dataset[unique_rows]
+        row_to_pos = {row: pos for pos, row in enumerate(unique_rows)}
+        return unique_data[[row_to_pos[row] for row in row_indices]]
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
-        sample = self.samples[index]
-        h5f = self._get_file(sample.path)
-        value = torch.from_numpy(h5f["stft"][sample.row_idx])
-        value = clip_scale_and_pool_stft(value, self.output_size)
+        if self.cached_stft is not None:
+            value = self.cached_stft[index]
+        else:
+            sample = self.samples[index]
+            h5f = self._get_file(sample.path)
+            value = torch.from_numpy(h5f["stft"][sample.row_idx])
+            value = clip_scale_and_pool_stft(value, self.output_size)
         if self.input_mode == "rgb":
+            assert self.rgb_lut is not None
             # 两种模式先做相同池化；仅增加颜色映射，不引入绘图边框或改变坐标方向。
             color_indices = ((value.squeeze(0) + 1.0) * 128.0).long().clamp(0, 255)
             value = self.rgb_lut[color_indices].permute(2, 0, 1).contiguous()
