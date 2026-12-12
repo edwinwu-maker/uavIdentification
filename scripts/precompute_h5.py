@@ -88,8 +88,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Keep exact alpha=0 stationary PSD points (scf only)")
     parser.add_argument("--dynamic-range-db", type=float, default=DEFAULT_DYNAMIC_RANGE_DB,
                         help="Relative peak dB dynamic range for SCF compression (scf only)")
-    parser.add_argument("--f-bins", type=int, default=DEFAULT_SCF_F_BINS, help="SCF frequency bins")
-    parser.add_argument("--alpha-bins", type=int, default=DEFAULT_SCF_ALPHA_BINS, help="SCF cyclic-frequency bins")
+    parser.add_argument("--f-bins", type=int, default=DEFAULT_SCF_F_BINS, help="SCF frequency bins (scf only)")
+    parser.add_argument("--alpha-bins", type=int, default=DEFAULT_SCF_ALPHA_BINS,
+                        help="SCF cyclic-frequency bins (scf only)")
     parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE,
                         help="Number of (k, l) channel pairs per torch batch (scf only)")
     args = parser.parse_args(argv)
