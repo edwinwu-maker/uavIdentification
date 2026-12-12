@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from src.data.drone_rfa_io import EXCLUDED_CLASS_CODES, RESEARCH_LABELS
+from src.data.drone_rfa_io import NON_RESEARCH_CLASS_CODES, RESEARCH_LABELS
 from src.data.h5_dataset import validate_h5_feature_file
 from src.preprocess.stft import clip_scale_and_pool_stft
 
@@ -31,14 +31,14 @@ class StftClusterSample:
 
 
 def scan_clean_stft_h5(data_dir: str) -> list[StftClusterSample]:
-    """索引 T0010-T10000 的 clean STFT，排除背景和 T0001。"""
+    """索引 T0010-T10000 的 clean STFT，排除背景、T0001 及飞控器。"""
     root = Path(data_dir).expanduser()
     if not root.is_dir():
         raise FileNotFoundError(f"STFT H5 directory does not exist: {root}")
 
     samples: list[StftClusterSample] = []
     for path in sorted(root.glob("*.h5")):
-        if path.stem.split("_")[0] in EXCLUDED_CLASS_CODES:
+        if path.stem.split("_")[0] in NON_RESEARCH_CLASS_CODES:
             continue
         with h5py.File(path, "r") as h5f:
             missing = [name for name in REQUIRED_SAMPLE_DATASETS if name not in h5f]

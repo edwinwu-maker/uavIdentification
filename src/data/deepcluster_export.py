@@ -15,7 +15,7 @@ from src.data.cleaning_manifest import (
     parse_review_boolean,
 )
 from src.data.deepcluster_review import hash_json_payload, source_identity_to_key, validate_sample_review_row
-from src.data.drone_rfa_io import EXCLUDED_CLASS_CODES, RESEARCH_LABELS, parse_label
+from src.data.drone_rfa_io import NON_RESEARCH_CLASS_CODES, RESEARCH_LABELS, parse_label
 from src.utils.files import compute_file_sha256
 
 IDENTITY_FIELDS = (*SOURCE_IDENTITY_FIELDS, "cluster_id")
@@ -232,7 +232,7 @@ def build_reviewed_deepcluster_manifest(
     source_root = Path(data_dir).expanduser().resolve()
     all_source_paths = [
         path for path in sorted(source_root.glob("*.h5"))
-        if path.stem.split("_")[0] not in EXCLUDED_CLASS_CODES
+        if path.stem.split("_")[0] not in NON_RESEARCH_CLASS_CODES
     ]
     if not all_source_paths:
         raise ValueError(f"No source H5 found in {source_root}")

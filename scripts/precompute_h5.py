@@ -112,7 +112,7 @@ def _filter_mat_files(
     include_labels: list[int] | None,
     cleaning_manifest: CleaningManifest | None,
 ) -> list[str]:
-    mat_files = select_mat_files(data_dir, include_labels=include_labels)
+    mat_files = select_mat_files(data_dir, include_labels=include_labels, include_all_classes=True)
     logger.info("Found %d .mat files in %s", len(mat_files), data_dir)
     if cleaning_manifest is None:
         return mat_files
@@ -151,7 +151,7 @@ def process_one_mat(
     """转换单个 MAT 文件为 STFT 或 SCF/FAM H5，返回 (源文件名, 写入样本数)。"""
     mat_name = os.path.basename(mat_path)
     out_path = os.path.join(output_dir, get_filename_with_suffix(mat_path, ".h5"))
-    label = parse_label(mat_name)
+    label = parse_label(mat_name, include_all_classes=True)
     rf_channels = rf_channels_from_filename(mat_name)
     sample_length = args.sample_length
     feature = args.feature

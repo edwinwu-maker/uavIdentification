@@ -19,7 +19,6 @@ sys.path.insert(0, str(REPO_ROOT))
 import h5py
 import tqdm
 
-from src.data.drone_rfa_io import EXCLUDED_CLASS_CODES
 from src.data.h5_dataset import validate_h5_feature_file
 from src.preprocess.stft import DEFAULT_HOP_LENGTH, DEFAULT_N_FFT, DEFAULT_SAMPLE_LENGTH, DEFAULT_SAMPLE_RATE
 from src.utils.feature_config import get_feature_config
@@ -101,10 +100,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     os.makedirs(save_root, exist_ok=True)
 
-    h5_files = [
-        path for path in list_files_by_suffix(h5_dir, ".h5")
-        if Path(path).stem.split("_")[0] not in EXCLUDED_CLASS_CODES
-    ]
+    h5_files = list_files_by_suffix(h5_dir, ".h5")
     logger.info("Found %d .h5 files in %s | Output: %s", len(h5_files), h5_dir, save_root)
     for h5_path in tqdm.tqdm(h5_files, desc="Processing .h5 files"):
         process_one_h5(h5_path, save_root, feature=args.feature)

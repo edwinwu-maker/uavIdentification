@@ -7,7 +7,11 @@ import numpy as np
 
 DRONE_CLASS_CODES = tuple(f"T{label:04b}" for label in range(17))
 CONTROLLER_CLASS_CODES = tuple(f"T{label:b}" for label in range(17, 25))
-DATASET_CLASS_CODES = frozenset((*DRONE_CLASS_CODES, *CONTROLLER_CLASS_CODES))
+ALL_LABEL_MAPPING = {
+    class_code: label
+    for label, class_code in enumerate((*DRONE_CLASS_CODES, *CONTROLLER_CLASS_CODES))
+}
+DATASET_CLASS_CODES = frozenset(ALL_LABEL_MAPPING)
 # T0001 经人工鉴定为基于 WiFi 的射频信号，易与 WiFi 混淆，不纳入研究。
 EXCLUDED_CLASS_CODES = frozenset(("T0001",))
 NUM_ORIGINAL_CLASSES = len(DRONE_CLASS_CODES)
@@ -16,13 +20,15 @@ LABEL_MAPPING = {
     class_code: label for label, class_code in enumerate(DRONE_CLASS_CODES)
     if class_code not in EXCLUDED_CLASS_CODES
 }
+NON_RESEARCH_CLASS_CODES = frozenset(DATASET_CLASS_CODES - frozenset(LABEL_MAPPING))
 RESEARCH_LABELS = tuple(LABEL_MAPPING.values())
 
 
-def parse_label(mat_file: str) -> int:
-    """从 DroneRFa 文件名解析原始整数类别标签（如 T0010 -> 2）。"""
+def parse_label(mat_file: str, *, include_all_classes: bool = False) -> int:
+    """从 DroneRFa 文件名解析原始整数类别标签（如 T0010 -> 2）；include_all_classes=True 时支持全部 25 类。"""
     drone_code = os.path.basename(mat_file).split("_")[0]
-    return LABEL_MAPPING[drone_code]
+    mapping = ALL_LABEL_MAPPING if include_all_classes else LABEL_MAPPING
+    return mapping[drone_code]
 
 
 def signal_code_from_filename(mat_file: str | os.PathLike[str]) -> str | None:
@@ -53,15 +59,17 @@ def select_mat_files(
     max_files: int | None = None,
     files_per_class: int | None = None,
     include_labels: list[int] | tuple[int, ...] | set[int] | None = None,
+    include_all_classes: bool = False,
 ) -> list[str]:
-    """稳定选择研究类别原始 .mat 文件名；files_per_class 优先于 max_files。"""
+    """稳定选择原始 .mat 文件名；默认仅含 16 个研究类别，include_all_classes=True 时含全部 25 类。"""
     if not os.path.isdir(data_dir):
         raise FileNotFoundError(f"Raw data directory does not exist: {data_dir}")
 
+    label_mapping = ALL_LABEL_MAPPING if include_all_classes else LABEL_MAPPING
     allowed_labels = None
     if include_labels is not None:
         allowed_labels = {int(label) for label in include_labels}
-        invalid = sorted(allowed_labels.difference(LABEL_MAPPING.values()))
+        invalid = sorted(allowed_labels.difference(label_mapping.values()))
         if invalid:
             raise ValueError(f"include_labels contains unknown labels: {invalid}")
 
@@ -70,8 +78,8 @@ def select_mat_files(
         if not filename.endswith(".mat"):
             continue
         class_code = filename.split("_", 1)[0]
-        if class_code in LABEL_MAPPING:
-            if allowed_labels is None or LABEL_MAPPING[class_code] in allowed_labels:
+        if class_code in label_mapping:
+            if allowed_labels is None or label_mapping[class_code] in allowed_labels:
                 mat_files.append(filename)
         elif class_code not in DATASET_CLASS_CODES:
             raise ValueError(f"Unknown class code in .mat file: {class_code}")
@@ -85,8 +93,8 @@ def select_mat_files(
     for filename in mat_files:
         grouped[filename.split("_", 1)[0]].append(filename)
     selected: list[str] = []
-    for class_code in LABEL_MAPPING:
-        if allowed_labels is not None and LABEL_MAPPING[class_code] not in allowed_labels:
+    for class_code in label_mapping:
+        if allowed_labels is not None and label_mapping[class_code] not in allowed_labels:
             continue
         selected.extend(grouped[class_code][:files_per_class])
     return selected

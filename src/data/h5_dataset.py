@@ -4,7 +4,7 @@ import h5py
 import torch
 from torch.utils.data import Dataset
 
-from src.data.drone_rfa_io import EXCLUDED_CLASS_CODES, RESEARCH_LABELS
+from src.data.drone_rfa_io import NON_RESEARCH_CLASS_CODES, RESEARCH_LABELS
 from src.utils.files import H5FileHandleCache, list_files_by_suffix
 
 
@@ -51,7 +51,7 @@ class H5FeatureDataset(Dataset):
         self._file_cache = H5FileHandleCache()
 
         for path in list_files_by_suffix(h5_dir, ".h5"):
-            if os.path.splitext(os.path.basename(path))[0].split("_")[0] in EXCLUDED_CLASS_CODES:
+            if os.path.splitext(os.path.basename(path))[0].split("_")[0] in NON_RESEARCH_CLASS_CODES:
                 continue
             with h5py.File(path, "r") as f:
                 count, _ = validate_h5_feature_file(f, feature_key, dataset_name=dataset_name)
