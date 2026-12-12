@@ -2,9 +2,9 @@
 
 本项目基于 DroneRFa 无人机射频信号数据集，提供 STFT 频谱图和 SCF/FAM 特征的预计算、可视化、训练与测试脚本。
 
-无人机信号研究对象为 `T0010-T10000` 共 15 类，保留 `T0000` 背景类，训练和评估共 16 类。`T0001` 的时频图经人工鉴定为基于 WiFi 的射频信号，易与 WiFi 混淆，不作为研究对象；`T10001-T11000` 飞控器也不纳入研究。
+无人机信号研究对象为 `T0001-T10000` 共 16 类，保留 `T0000` 背景类，训练和评估共 17 类（`T0001` 与其他低质量类统一经 DeepCluster 清洗流程判定去留）；`T10001-T11000` 飞控器不纳入研究。
 
-原始标签为 T 编码的二进制整数值（全部 25 类对应 `0-24`，研究类别为 `0、2-16`），H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-15`，混淆矩阵显示原始标签。`precompute_h5.py` 和 `generate_h5_png.py` 默认处理输入目录中的所有 DroneRFa 类别（含 `T0001` 与飞控器）；训练/评估的 H5 加载及 DeepCluster 清洗自动排除 `T0001` 和飞控器，无需额外指定 `--exclude-labels 1`。
+原始标签为 T 编码的二进制整数值（全部 25 类对应 `0-24`，研究类别为 `0-16`），H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-16`，混淆矩阵显示原始标签。`precompute_h5.py` 和 `generate_h5_png.py` 默认处理输入目录中的所有 DroneRFa 类别（含飞控器）；训练/评估的 H5 加载及 DeepCluster 清洗自动排除飞控器，无需额外指定排除飞控器标签。
 
 `T0000` 的 `RF0` 和 `RF1` 分别生成独立单通道样本；其他文件按 `S` 编码选择通道：`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 通过逐样本 `/rf_channel` 数据集记录实际通道。
 
@@ -190,7 +190,7 @@ checkpoint 和报告的 `model_type` 为 `stft_light_cnn`，`algorithm` 为 `dee
   --output-dir <新的清洗输出目录>
 ```
 
-支持在 `--work-dir` 中同时传入多个目录（如分通道 `RF0/RF1` 实验）合并导出，并可通过 `--passthrough-labels` 指定需要直接透传保留的原始类别（例如 `2 3 5 7 9`）。导出为轻量清单模式，不复制 H5 数据，仅在目标目录生成 `deepcluster_cleaning_manifest.csv`、`deepcluster_cleaning_report.json` 及决策 t-SNE 图；源文件不修改，目标不覆盖。`T0000` 自动透传保留，`T0001` 排除；未纳入本轮类别且未在 `--passthrough-labels` 中的文件不写入保留清单，另列报告。训练及导出通过源 H5 全文件 SHA256 核验内容，数据量大时需要额外顺序读取。下游预计算 STFT/SCF 特征时，在 `precompute_h5.py` 中传入 `--cleaning-manifest <output-dir>/deepcluster_cleaning_manifest.csv` 即可仅对 `decision=keep` 的原始 IQ 样本计算 H5。审核采用人工语义，表征训练无监督。该实验允许全量无标签聚类，属于现有数据整理，不能据此宣称未见文件泛化能力。
+支持在 `--work-dir` 中同时传入多个目录（如分通道 `RF0/RF1` 实验）合并导出，并可通过 `--passthrough-labels` 指定需要直接透传保留的原始类别（例如 `2 3 5 7 9`）。导出为轻量清单模式，不复制 H5 数据，仅在目标目录生成 `deepcluster_cleaning_manifest.csv`、`deepcluster_cleaning_report.json` 及决策 t-SNE 图；源文件不修改，目标不覆盖。`T0000` 自动透传保留，飞控器类别排除；未纳入本轮类别且未在 `--passthrough-labels` 中的文件不写入保留清单，另列报告。训练及导出通过源 H5 全文件 SHA256 核验内容，数据量大时需要额外顺序读取。下游预计算 STFT/SCF 特征时，在 `precompute_h5.py` 中传入 `--cleaning-manifest <output-dir>/deepcluster_cleaning_manifest.csv` 即可仅对 `decision=keep` 的原始 IQ 样本计算 H5。审核采用人工语义，表征训练无监督。该实验允许全量无标签聚类，属于现有数据整理，不能据此宣称未见文件泛化能力。
 
 训练结束后自动生成 `deepcluster_tsne_clusters.png`（簇编号）和 `deepcluster_tsne_original_labels.png`（原始 T 类别）。投影使用最终参与 KMeans 的 L2 归一化特征，单通道与 RGB 模式采用相同流程。`deepcluster_tsne.csv` 保存坐标与完整样本身份，`training_report.json` 的 `tsne` 记录参数及抽样数量。
 
@@ -233,7 +233,7 @@ python scripts/evaluate.py \
 
 ## 可选类别屏蔽实验
 
-在固定排除 `T0001` 的基础上，可通过 `--exclude-labels` 额外排除原始标签。标签与 T 编码的二进制值一致，例如 `T1101` 和 `T1110` 对应 `--exclude-labels 13 14`。程序会在模型内部重映射为连续标签，混淆矩阵坐标仍显示原始标签。
+可通过 `--exclude-labels` 排除任意原始研究标签。标签与 T 编码的二进制值一致，例如 `T1101` 和 `T1110` 对应 `--exclude-labels 13 14`。程序会在模型内部重映射为连续标签，混淆矩阵坐标仍显示原始标签。
 
 ```bash
 # STFT：训练与常规评估

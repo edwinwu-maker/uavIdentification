@@ -32,7 +32,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     sp.add_argument("--data-dir", required=True, help="Original clean STFT H5 directory")
     sp.add_argument("--output-dir", required=True, help="Output directory for audit.csv and audit_images/")
     sp.add_argument("--labels", nargs="+", type=int, default=list(DEFAULT_AUDIT_LABELS),
-                    help="Original UAV labels to sample (default: 10 low-quality classes)")
+                    help="Original UAV labels to sample (default: 11 low-quality classes)")
     sp.add_argument("--rf-channels", nargs="+", type=int, choices=DEFAULT_AUDIT_RF_CHANNELS,
                     default=list(DEFAULT_AUDIT_RF_CHANNELS), help="RF channels to include (default: 0 1)")
     sp.add_argument("--per-stratum", type=int, default=15, help="Max samples per (label, rf_channel) stratum")

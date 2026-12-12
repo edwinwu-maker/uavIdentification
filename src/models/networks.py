@@ -15,7 +15,7 @@ class DroneRFaResNet18(nn.Module):
     """ResNet-18 adapted for DroneRFa single-channel input (SCF / STFT).
 
     Input: (B, 1, H, W) — feature map from the selected RF channel.
-    Output: (B, num_classes) — 默认 16 类：背景与 15 类无人机。
+    Output: (B, num_classes) — 默认 17 类：背景与 16 类无人机。
     """
 
     def __init__(self, num_classes: int = NUM_CLASSES):

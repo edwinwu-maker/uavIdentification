@@ -31,7 +31,7 @@ from src.utils.device import default_device, set_random_seed, setup_device
 from src.utils.files import read_csv_records, write_json
 from src.utils.logger import log_current_command, logger
 
-DEFAULT_LABELS = (4, 6, 8, 10, 11, 12, 13, 14, 15, 16)
+DEFAULT_LABELS = (1, 4, 6, 8, 10, 11, 12, 13, 14, 15, 16)
 DEFAULT_RF_CHANNELS = (0, 1)
 
 
@@ -69,8 +69,8 @@ def main():
     log_current_command(logger)
     if args.n_clusters < 2:
         raise ValueError("n-clusters must be >= 2")
-    if not set(args.labels).issubset(set(range(2, 17))):
-        raise ValueError("labels must be original UAV labels within 2..16")
+    if not set(args.labels).issubset(set(range(1, 17))):
+        raise ValueError("labels must be original UAV labels within 1..16")
     rf_channels = sorted(set(args.rf_channels))
     if not rf_channels or not set(rf_channels).issubset(set(DEFAULT_RF_CHANNELS)):
         raise ValueError("rf-channels must be within 0..1")

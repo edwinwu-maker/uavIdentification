@@ -24,7 +24,7 @@ from src.data.stft_clustering import scan_clean_stft_h5
 from src.utils.files import H5FileHandleCache, compute_file_sha256, write_csv, write_json
 from src.utils.plot import StftReviewPlotter
 
-DEFAULT_AUDIT_LABELS = (4, 6, 8, 10, 11, 12, 13, 14, 15, 16)
+DEFAULT_AUDIT_LABELS = (1, 4, 6, 8, 10, 11, 12, 13, 14, 15, 16)
 DEFAULT_AUDIT_RF_CHANNELS = (0, 1)
 AUDIT_CSV_FIELDS = (
     "display_id",
@@ -69,7 +69,7 @@ def sample_cleaning_audit_set(
         raise ValueError("per_stratum must be positive")
     label_list = sorted({int(label) for label in labels})
     if not label_list or any(label == 0 or label not in RESEARCH_LABELS for label in label_list):
-        raise ValueError(f"labels must be non-empty UAV research labels (2..16), got {label_list}")
+        raise ValueError(f"labels must be non-empty UAV research labels (1..16), got {label_list}")
     channel_list = sorted({int(ch) for ch in rf_channels})
     if not channel_list or not set(channel_list).issubset({0, 1}):
         raise ValueError(f"rf_channels must be a non-empty subset of (0, 1), got {channel_list}")

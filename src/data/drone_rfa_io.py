@@ -12,8 +12,9 @@ ALL_LABEL_MAPPING = {
     for label, class_code in enumerate((*DRONE_CLASS_CODES, *CONTROLLER_CLASS_CODES))
 }
 DATASET_CLASS_CODES = frozenset(ALL_LABEL_MAPPING)
-# T0001 经人工鉴定为基于 WiFi 的射频信号，易与 WiFi 混淆，不纳入研究。
-EXCLUDED_CLASS_CODES = frozenset(("T0001",))
+# 保留全部 17 类（T0000 背景与 T0001-T10000 无人机），仅排除 T10001-T11000 飞控器；
+# T0001 与其他低质量类统一进入 DeepCluster 清洗流程判定去留。
+EXCLUDED_CLASS_CODES: frozenset[str] = frozenset()
 NUM_ORIGINAL_CLASSES = len(DRONE_CLASS_CODES)
 # 保留 T 编码的原始整数标签；连续模型标签由 ClassMapping 生成。
 LABEL_MAPPING = {

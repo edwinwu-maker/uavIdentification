@@ -31,7 +31,7 @@ class StftClusterSample:
 
 
 def scan_clean_stft_h5(data_dir: str) -> list[StftClusterSample]:
-    """索引 T0010-T10000 的 clean STFT，排除背景、T0001 及飞控器。"""
+    """索引 T0001-T10000 的 clean STFT，排除背景及飞控器。"""
     root = Path(data_dir).expanduser()
     if not root.is_dir():
         raise FileNotFoundError(f"STFT H5 directory does not exist: {root}")
@@ -66,7 +66,7 @@ def scan_clean_stft_h5(data_dir: str) -> list[StftClusterSample]:
                         resolved_path, row_idx, label, int(rf_channels[row_idx]), int(source_indices[row_idx])
                     ))
     if not samples:
-        raise ValueError(f"No clean T0010-T10000 STFT samples found in {root}")
+        raise ValueError(f"No clean T0001-T10000 STFT samples found in {root}")
     return samples
 
 
