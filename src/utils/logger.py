@@ -1,60 +1,55 @@
 import logging
+import os
+import shlex
+import subprocess
+import sys
 from datetime import datetime
 
 from src.utils.paths import log_dir
 
-# 标记本模块创建的 Handler，供重复初始化时识别和去重。
-def _mark_handler(handler, kind: str):
-    # 给 handler 添加一个自定义属性 _drone_rfa_kind，并将它的值设置为 kind
-    handler._drone_rfa_kind = kind
-    return handler
 
-# 检查是否已有指定类型的 Handler；指定日志路径时，文件 Handler 还需匹配该路径。
-def _has_handler(logger, kind: str, *, log_path: str | None = None) -> bool:
-    # 遍历 logger 的所有 handler。
-    for handler in logger.handlers: 
-        # 如果 handler 没有标记类型，则跳过。
+def log_current_command(target_logger) -> None:
+    """在脚本启动时打印一次当前可复现命令行。"""
+    parts = [sys.executable, *sys.argv]
+    cmd = subprocess.list2cmdline(parts) if os.name == "nt" else shlex.join(parts)
+    target_logger.info("Command: %s", cmd, stacklevel=2)
+
+
+def _has_handler(target_logger, kind: str, *, log_path: str | None = None) -> bool:
+    for handler in target_logger.handlers:
         if getattr(handler, "_drone_rfa_kind", None) != kind:
             continue
-        # 如果 handler 是文件类型，并且指定了日志路径，则检查该 handler 的日志路径是否匹配。
-        if kind == "file" and log_path is not None:
-            if getattr(handler, "baseFilename", None) == log_path:
-                return True # file_handler 合规
+        if kind == "file" and log_path is not None and getattr(handler, "baseFilename", None) != log_path:
             continue
-        return True # console_handler 合规
+        return True
     return False
 
 
 def setup_logger():
-    logger = logging.getLogger("DroneRFa")
-    logger.setLevel(logging.DEBUG)
-
-    # 日志格式
-    log_format = logging.Formatter(
+    """初始化带控制台与按日滚动文件的单例 Logger，重复调用不叠加 Handler。"""
+    inst = logging.getLogger("DroneRFa")
+    inst.setLevel(logging.DEBUG)
+    fmt = logging.Formatter(
         fmt="%(asctime)s | %(levelname)-6s | %(filename)s:%(lineno)-4d | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
+        datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    # 控制台 Handler
-    if not _has_handler(logger, "console"):
-        console_handler = _mark_handler(logging.StreamHandler(), "console")
-        console_handler.setLevel(logging.INFO)
-        console_handler.setFormatter(log_format)
-        logger.addHandler(console_handler)
+    if not _has_handler(inst, "console"):
+        console = logging.StreamHandler()
+        console._drone_rfa_kind = "console"
+        console.setLevel(logging.INFO)
+        console.setFormatter(fmt)
+        inst.addHandler(console)
 
-    # 文件 Handler
     log_path = log_dir() / f"{datetime.now().strftime('%Y%m%d')}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path_str = str(log_path)
-    if not _has_handler(logger, "file", log_path=log_path_str):
-        file_handler = _mark_handler(
-            logging.FileHandler(log_path, encoding="utf-8"),
-            "file",
-        )
+    if not _has_handler(inst, "file", log_path=str(log_path)):
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        file_handler._drone_rfa_kind = "file"
         file_handler.setLevel(logging.DEBUG)
-        file_handler.setFormatter(log_format)
-        logger.addHandler(file_handler)
-    return logger
+        file_handler.setFormatter(fmt)
+        inst.addHandler(file_handler)
+    return inst
 
-# 全局单例
+
 logger = setup_logger()

@@ -8,10 +8,21 @@ from typing import Final, Optional
 import numpy as np
 import torch
 
-from src.preprocess.window import create_window
 from src.utils.device import resolve_device
-from src.utils.dtype import get_real_dtype
 from src.utils.logger import logger
+
+_COMPLEX_TO_REAL_DTYPE = {torch.complex64: torch.float32, torch.complex128: torch.float64}
+
+
+def _create_window(name: str, length: int, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = name.lower()
+    if key in ("hamming", "hamm"):
+        return torch.hamming_window(length, periodic=False, device=device, dtype=dtype)
+    if key in ("hann", "hanning"):
+        return torch.hann_window(length, periodic=False, device=device, dtype=dtype)
+    if key in ("rect", "boxcar", "rectangle"):
+        return torch.ones(length, device=device, dtype=dtype)
+    raise ValueError(f"unsupported window: {key}")
 
 
 # 声明模块的公开接口，IDE 和静态检查工具依此识别公开 API。
@@ -80,18 +91,14 @@ def _validate_fam_grid_args(
         raise TypeError("x must be a torch.Tensor")
     if x.ndim != 1:
         raise ValueError("x must be a one-dimensional complex IQ sequence")
-    if nfft <= 0:
-        raise ValueError("nfft must be positive")
-    if hop <= 0:
-        raise ValueError("hop must be positive")
-    if f_bins <= 0:
-        raise ValueError("f_bins must be positive")
-    if alpha_bins <= 0:
-        raise ValueError("alpha_bins must be positive")
+    for name, val in (
+        ("nfft", nfft), ("hop", hop), ("f_bins", f_bins),
+        ("alpha_bins", alpha_bins), ("pair_chunk_size", pair_chunk_size),
+    ):
+        if val <= 0:
+            raise ValueError(f"{name} must be positive")
     if num_frames is not None and num_frames <= 0:
         raise ValueError("n_blocks must be positive")
-    if pair_chunk_size <= 0:
-        raise ValueError("pair_chunk_size must be positive")
     if f_range[0] >= f_range[1]:
         raise ValueError("f_range must be strictly increasing")
     if alpha_range[0] >= alpha_range[1]:
@@ -107,17 +114,7 @@ def _frame_iq_signal(
     *,
     num_frames: Optional[int],
 ) -> torch.Tensor:
-    """按 hop 对一维 IQ 信号分帧，末帧不足时补零。
-
-    输入：
-        x: 形状为 (L,) 的一维 IQ 张量。
-        nfft: 每帧的采样点数。
-        hop: 相邻帧起点之间的采样点间隔。
-        num_frames: 输出帧数；为 None 时自动计算以覆盖输入，且至少生成一帧。
-    输出：
-        形状为 (P, nfft) 的张量， P 为显式指定或自动计算的帧数；
-        dtype 和 device 与 x 一致，末尾不足部分用零填充。
-    """
+    """按 hop 对一维 IQ 信号分帧，返回 (P, nfft) 张量；不足部分补零。"""
     if num_frames is None:
         if x.numel() <= nfft:
             num_frames = 1
@@ -158,7 +155,7 @@ def _channelize_iq_signal(
     frame_count = blocks.shape[0]
 
     # Step2：对数据矩阵加窗
-    w = create_window(window, nfft, device=x.device, dtype=real_dtype, periodic=False)
+    w = _create_window(window, nfft, device=x.device, dtype=real_dtype)
     window_energy = torch.sum(torch.abs(w) ** 2)
     blocks_w = blocks * w[None, :]
 
@@ -503,7 +500,9 @@ def compute_fam_grid(
     )
 
     resolved_device = resolve_device(device)
-    real_dtype = get_real_dtype(dtype)
+    if dtype not in _COMPLEX_TO_REAL_DTYPE:
+        raise ValueError("dtype must be torch.complex64 or torch.complex128")
+    real_dtype = _COMPLEX_TO_REAL_DTYPE[dtype]
     grid_size = alpha_bins * f_bins
 
     # 初始化展平的 SCF 幅值网格，空 bin 保持为零。

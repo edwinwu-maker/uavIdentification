@@ -10,14 +10,20 @@ def build_raw_sample_png_path(
     sample_idx: int,
     rf_channel: int,
 ) -> Path:
-    """构造 raw 导图路径：<根目录>/<类别>/<源文件名>/<PNG 文件名>。
-
-    样本索引至少补齐四位；仅拼接路径，不创建目录或写入图片。
-    """
+    """构造 raw 导图路径：<save_root>/<类别>/<源文件名>/<stem>_RF<ch>_sample_<idx:04d>.png。"""
     stem = Path(filename).stem
-    class_code = stem.split("_")[0]
-    png_name = f"{stem}_RF{rf_channel}_sample_{sample_idx:04d}.png"
-    return save_root / class_code / stem / png_name
+    return save_root / stem.split("_")[0] / stem / f"{stem}_RF{rf_channel}_sample_{sample_idx:04d}.png"
+
+
+def build_sample_png_path(
+    save_root: str | Path,
+    drone_code: str,
+    name_no_extension: str,
+    sample_idx: int,
+    rf_channel: int,
+) -> str:
+    """构造 H5 导图路径：<save_root>/<drone_code>/<stem>_RF<ch>_sample_<idx:04d>.png。"""
+    return os.path.join(save_root, drone_code, f"{name_no_extension}_RF{rf_channel}_sample_{sample_idx:04d}.png")
 
 
 def project_root() -> Path:
@@ -25,11 +31,7 @@ def project_root() -> Path:
 
 
 def default_raw_data_dir() -> str:
-    """按平台返回 DroneRFa 原始 .mat 数据的默认目录。
-
-    输出：
-        仅返回路径，不检查目录是否存在，也不创建目录。
-    """
+    """按平台返回 DroneRFa 原始 .mat 数据的默认目录（不检查存在性）。"""
     if os.name == "nt":
         return "F:/droneRFa"
     if sys.platform == "darwin":

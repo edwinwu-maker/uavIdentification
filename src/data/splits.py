@@ -6,37 +6,36 @@ from pathlib import Path
 import torch
 from torch.utils.data import Dataset, Subset
 
+from src.utils.files import write_csv
+
 __all__ = ["load_test_file_ids", "load_test_subset", "prepare_training_split"]
 
 SPLIT_NAMES = ("train", "val", "test")
 
 
-def _compute_file_split_counts(
-    file_count: int,
-    *,
-    train_ratio: float,
-    val_ratio: float,
-) -> tuple[int, int, int]:
-    """计算单个类别的训练、验证和测试文件数量。
+def _shuffled_files_by_class(file_labels: dict[str, int], seed: int) -> list[tuple[int, list[str]]]:
+    """按类别分组，并使用 seed + label 对每类文件做确定性随机排序。"""
+    grouped: dict[int, list[str]] = defaultdict(list)
+    for file_id, label in file_labels.items():
+        grouped[label].append(file_id)
+    result: list[tuple[int, list[str]]] = []
+    for label in sorted(grouped):
+        file_ids = sorted(grouped[label])
+        generator = torch.Generator().manual_seed(seed + label)
+        order = torch.randperm(len(file_ids), generator=generator).tolist()
+        result.append((label, [file_ids[i] for i in order]))
+    return result
 
-    输入：
-        file_count: 该类别的文件总数，至少为 3。
-        train_ratio: 训练文件数的计算比例。
-        val_ratio: 验证文件数的计算比例，剩余文件分配给测试集。
-    输出：
-        (train_count, val_count, test_count) 整数元组，总和为 file_count。
-        按比例取整并调整数量，确保三个子集各至少有一个文件。
-    """
+
+def _compute_file_split_counts(file_count: int, *, train_ratio: float, val_ratio: float) -> tuple[int, int, int]:
+    """计算单类的 (train, val, test) 文件数，确保三者均至少为 1。"""
     if file_count < 3:
         raise ValueError("File-level split requires at least 3 files per class")
-
     train_count = max(1, int(file_count * train_ratio))
     val_count = max(1, int(file_count * val_ratio))
     if train_count + val_count >= file_count:
-        train_count = file_count - 2
-        val_count = 1
-    test_count = file_count - train_count - val_count
-    return train_count, val_count, test_count
+        train_count, val_count = file_count - 2, 1
+    return train_count, val_count, file_count - train_count - val_count
 
 
 def _build_file_split(
@@ -46,40 +45,19 @@ def _build_file_split(
     val_ratio: float,
     seed: int,
 ) -> dict[str, str]:
-    """按类别随机划分文件，固定 seed 时可复现。
-
-    输入：
-        file_labels: {文件 ID: 整数标签}，每个类别至少包含 3 个文件。
-        train_ratio: 每类训练文件数的计算比例。
-        val_ratio: 每类验证文件数的计算比例。
-        seed: 随机种子，每类使用 seed + label 生成打乱顺序。
-    输出：
-        {文件 ID: 子集名称} 字典，名称为 "train"、"val" 或 "test"。
-        每个文件只属于一个子集，每个类别在三个子集中均有文件。
-    """
-    grouped: dict[int, list[str]] = defaultdict(list)
-    for file_id, label in file_labels.items():
-        grouped[label].append(file_id)
-
+    """按类别随机划分文件到 train/val/test，固定 seed 可复现。"""
     split_by_file: dict[str, str] = {}
-    for label in sorted(grouped):
-        file_ids = sorted(grouped[label])
-        generator = torch.Generator().manual_seed(seed + label)
-        order = torch.randperm(len(file_ids), generator=generator).tolist()
-        file_ids = [file_ids[index] for index in order]
+    for _label, file_ids in _shuffled_files_by_class(file_labels, seed):
         train_count, val_count, _ = _compute_file_split_counts(
-            len(file_ids),
-            train_ratio=train_ratio,
-            val_ratio=val_ratio,
+            len(file_ids), train_ratio=train_ratio, val_ratio=val_ratio
         )
-        for index, file_id in enumerate(file_ids):
-            if index < train_count:
-                split_name = "train"
-            elif index < train_count + val_count:
-                split_name = "val"
+        for idx, file_id in enumerate(file_ids):
+            if idx < train_count:
+                split_by_file[file_id] = "train"
+            elif idx < train_count + val_count:
+                split_by_file[file_id] = "val"
             else:
-                split_name = "test"
-            split_by_file[file_id] = split_name
+                split_by_file[file_id] = "test"
     return split_by_file
 
 
@@ -89,66 +67,18 @@ def _select_files_per_class(
     files_per_class: int | None,
     seed: int,
 ) -> dict[str, int]:
-    """按类别和固定 seed 随机选择文件。
-
-    输入：
-        file_labels: {文件 ID: 整数标签}。
-        files_per_class: 每类选取的正整数文件数，None 表示使用全部文件。
-        seed: 随机种子，每类使用 seed + label 生成抽取顺序。
-    输出：
-        所选文件的 {文件 ID: 整数标签} 字典，不修改输入字典。
-        指定数量时，任一类别文件不足会抛出 ValueError。
-    """
-
+    """按类别随机抽取指定数量文件；files_per_class 为 None 时返回全部。"""
     if files_per_class is None:
         return dict(file_labels)
     if files_per_class <= 0:
         raise ValueError("files_per_class must be positive")
-
-    grouped: dict[int, list[str]] = defaultdict(list)
-    for file_id, label in file_labels.items():
-        grouped[label].append(file_id)
-
     selected: dict[str, int] = {}
-    for label in sorted(grouped):
-        file_ids = sorted(grouped[label])
+    for label, file_ids in _shuffled_files_by_class(file_labels, seed):
         if len(file_ids) < files_per_class:
-            raise ValueError(
-                f"Class {label} has {len(file_ids)} files, "
-                f"but files_per_class={files_per_class}"
-            )
-        generator = torch.Generator().manual_seed(seed + label)
-        order = torch.randperm(len(file_ids), generator=generator).tolist()
-        for index in order[:files_per_class]:
-            selected[file_ids[index]] = label
+            raise ValueError(f"Class {label} has {len(file_ids)} files, but files_per_class={files_per_class}")
+        for file_id in file_ids[:files_per_class]:
+            selected[file_id] = label
     return selected
-
-
-def _save_file_split_manifest(
-    manifest_path: str | os.PathLike[str],
-    file_labels: dict[str, int],
-    split_by_file: dict[str, str],
-) -> None:
-    """将文件级划分写入 CSV manifest。
-
-    输入：
-        manifest_path: CSV 输出路径，接受字符串或 os.PathLike。
-        file_labels: 待写入的 {文件 ID: 整数标签}。
-        split_by_file: {文件 ID: 子集名称}，须包含 file_labels 中的全部 ID。
-    输出：
-        返回 None ；按文件 ID 排序写入 file_id、label、split 三列。
-    """
-    path = Path(manifest_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as file_obj:
-        writer = csv.DictWriter(file_obj, fieldnames=["file_id", "label", "split"])
-        writer.writeheader()
-        for file_id in sorted(file_labels):
-            writer.writerow({
-                "file_id": file_id,
-                "label": file_labels[file_id],
-                "split": split_by_file[file_id],
-            })
 
 
 def _load_file_split_manifest(
@@ -158,33 +88,19 @@ def _load_file_split_manifest(
     files_per_class: int | None,
     include_labels: set[int] | None = None,
 ) -> dict[str, str]:
-    """读取并校验已有 CSV manifest ，可按类别筛选划分记录。
-
-    输入：
-        manifest_path: 已存在的 CSV 路径。
-        file_labels: 数据集的 {文件 ID: 整数标签}。
-        files_per_class: 每类文件数的校验值， None 表示不校验数量。
-        include_labels: 要保留的整数标签集合， None 表示不筛选类别。
-    输出：
-        校验并筛选后的 {文件 ID: 子集名称} 字典。
-    """
+    """读取并严格校验已有 CSV manifest，可选按类别筛选。"""
     path = Path(manifest_path)
     if not path.is_file():
         raise FileNotFoundError(f"Split manifest does not exist: {path}")
 
-    # 文件 ID 映射到所属子集名称：train、val 或 test。
     file_id_to_split: dict[str, str] = {}
     manifest_labels: dict[str, int] = {}
     with path.open(newline="", encoding="utf-8") as file_obj:
         reader = csv.DictReader(file_obj)
-        required_columns = {"file_id", "label", "split"}
-        if reader.fieldnames is None or not required_columns.issubset(reader.fieldnames):
-            raise ValueError(
-                "Split manifest must contain columns: file_id, label, split"
-            )
+        if reader.fieldnames is None or not {"file_id", "label", "split"}.issubset(reader.fieldnames):
+            raise ValueError("Split manifest must contain columns: file_id, label, split")
         for row in reader:
-            file_id = row["file_id"]
-            split_name = row["split"]
+            file_id, split_name = row["file_id"], row["split"]
             if split_name not in SPLIT_NAMES:
                 raise ValueError(f"Unknown split '{split_name}' for file {file_id}")
             if file_id in file_id_to_split:
@@ -197,107 +113,56 @@ def _load_file_split_manifest(
 
     missing = sorted(set(file_id_to_split) - set(file_labels))
     if missing:
-        raise ValueError(
-            "Split manifest contains files missing from the dataset: "
-            f"{missing[:5]}"
-        )
-    mismatched = sorted(
-        file_id for file_id, label in manifest_labels.items()
-        if file_labels[file_id] != label
-    )
+        raise ValueError(f"Split manifest contains files missing from the dataset: {missing[:5]}")
+    mismatched = sorted(fid for fid, lbl in manifest_labels.items() if file_labels[fid] != lbl)
     if mismatched:
         raise ValueError(f"Split manifest labels do not match the dataset: {mismatched[:5]}")
 
     dataset_labels = set(file_labels.values())
     if include_labels is not None:
         dataset_labels &= include_labels
-        file_id_to_split = {
-            file_id: split_name
-            for file_id, split_name in file_id_to_split.items()
-            if manifest_labels[file_id] in include_labels
-        }
-        manifest_labels = {
-            file_id: label
-            for file_id, label in manifest_labels.items()
-            if label in include_labels
-        }
+        file_id_to_split = {fid: sp for fid, sp in file_id_to_split.items() if manifest_labels[fid] in include_labels}
+        manifest_labels = {fid: lbl for fid, lbl in manifest_labels.items() if lbl in include_labels}
 
     manifest_label_set = set(manifest_labels.values())
     if manifest_label_set != dataset_labels:
-        missing_labels = sorted(dataset_labels - manifest_label_set)
-        extra_labels = sorted(manifest_label_set - dataset_labels)
         raise ValueError(
             "Split manifest class labels do not match the dataset: "
-            f"missing={missing_labels}, extra={extra_labels}"
+            f"missing={sorted(dataset_labels - manifest_label_set)}, "
+            f"extra={sorted(manifest_label_set - dataset_labels)}"
         )
 
     grouped_splits: dict[int, set[str]] = defaultdict(set)
     for file_id, split_name in file_id_to_split.items():
         grouped_splits[manifest_labels[file_id]].add(split_name)
     incomplete = {
-        label: sorted(set(SPLIT_NAMES) - grouped_splits[label])
-        for label in sorted(dataset_labels)
-        if grouped_splits[label] != set(SPLIT_NAMES)
+        lbl: sorted(set(SPLIT_NAMES) - grouped_splits[lbl])
+        for lbl in sorted(dataset_labels)
+        if grouped_splits[lbl] != set(SPLIT_NAMES)
     }
     if incomplete:
-        raise ValueError(
-            "Each class in the split manifest must contain train, val, and test files: "
-            f"{incomplete}"
-        )
+        raise ValueError(f"Each class in the split manifest must contain train, val, and test files: {incomplete}")
 
     if files_per_class is not None:
         grouped_counts = Counter(manifest_labels.values())
         invalid = {
-            label: grouped_counts.get(label, 0)
-            for label in sorted(set(file_labels.values()))
-            if grouped_counts.get(label, 0) != files_per_class
+            lbl: grouped_counts.get(lbl, 0)
+            for lbl in sorted(set(file_labels.values()))
+            if grouped_counts.get(lbl, 0) != files_per_class
         }
         if invalid:
-            raise ValueError(
-                "Split manifest file counts do not match files_per_class="
-                f"{files_per_class}: {invalid}"
-            )
+            raise ValueError(f"Split manifest file counts do not match files_per_class={files_per_class}: {invalid}")
     return file_id_to_split
 
 
 def _collect_file_labels(path_labels: list[tuple[str, int]]) -> dict[str, int]:
-    """从样本路径与标签中收集文件级标签。
-
-    输入：
-        path_labels: 按样本排列的 (文件路径, 整数标签) 列表，同文件可重复出现。
-    输出：
-        {文件 ID: 整数标签} 字典， ID 不含最后一个扩展名。
-    """
+    """收集文件级标签映射 {file_id: label}，同文件存在标签冲突时抛错。"""
     file_labels: dict[str, int] = {}
-    # 同一文件可对应大量样本，按路径与标签去重以减少路径解析，并保留标签冲突检查。
     for path, label in dict.fromkeys(path_labels):
-        file_id = Path(path).stem   # 提取文件名（不包含目录路径和最后一个扩展名）
-        # 检查字典 file_labels 中是否存在键 file_id。如果存在，返回原来的值；如果不存在，则添加 {file_id, label}，并返回 label。
-        previous_label = file_labels.setdefault(file_id, label) 
-        if previous_label != label:
+        file_id = Path(path).stem
+        if file_labels.setdefault(file_id, label) != label:
             raise ValueError(f"File has multiple labels: {file_id}")
     return file_labels
-
-
-def _group_indices_by_split(
-    path_labels: list[tuple[str, int]],
-    split_by_file: dict[str, str],
-) -> dict[str, list[int]]:
-    """按文件级划分收集样本索引。
-
-    输入：
-        path_labels: 按数据集索引顺序排列的 (文件路径, 整数标签) 列表。
-        split_by_file: {文件 ID: 子集名称}，名称为 "train"、"val" 或 "test"。
-    输出：
-        以三个子集名称为键、样本索引列表为值的字典，各列表保留原始索引顺序。
-        同一文件的样本归入同一子集，未出现在划分字典中的文件被跳过。
-    """
-    indices = {name: [] for name in SPLIT_NAMES}
-    for index, (path, _label) in enumerate(path_labels):
-        split_name = split_by_file.get(Path(path).stem)
-        if split_name is not None:
-            indices[split_name].append(index)
-    return indices
 
 
 def prepare_training_split(
@@ -309,48 +174,23 @@ def prepare_training_split(
     seed: int = 42,
     files_per_class: int | None = None,
 ) -> tuple[Subset, Subset, Subset]:
-    """训练专用：按 H5 源文件创建或复用 CSV manifest。
-
-    输入：
-        dataset: 带 index 属性的数据集，每项 entry[0] 为路径、entry[2] 为标签。
-        manifest_path: CSV 路径；已存在时校验并复用，不存在时创建。
-        train_ratio: 新建划分时每类训练文件的比例。
-        val_ratio: 新建划分时每类验证文件的比例。
-        seed: 新建划分及抽取文件时的随机种子。
-        files_per_class: 新建时每类抽取的文件数，复用时校验每类文件数。
-            None 表示新建时使用全部文件、复用时不校验数量。
-    输出：
-        按 (训练集, 验证集, 测试集) 顺序返回三个 torch.utils.data.Subset。
-    """
-
+    """按 H5 源文件创建或复用 CSV manifest，返回 (train, val, test) Subset。"""
     path_labels = [(entry[0], int(entry[2])) for entry in dataset.index]
     file_labels = _collect_file_labels(path_labels)
     if Path(manifest_path).is_file():
-        split_by_file = _load_file_split_manifest(
-            manifest_path,
-            file_labels,
-            files_per_class=files_per_class,
-        )
+        split_by_file = _load_file_split_manifest(manifest_path, file_labels, files_per_class=files_per_class)
     else:
-        selected_file_labels = _select_files_per_class(
-            file_labels,
-            files_per_class=files_per_class,
-            seed=seed,
-        )
-        split_by_file = _build_file_split(
-            selected_file_labels,
-            train_ratio=train_ratio,
-            val_ratio=val_ratio,
-            seed=seed,
-        )
-        _save_file_split_manifest(manifest_path, selected_file_labels, split_by_file)
+        selected = _select_files_per_class(file_labels, files_per_class=files_per_class, seed=seed)
+        split_by_file = _build_file_split(selected, train_ratio=train_ratio, val_ratio=val_ratio, seed=seed)
+        rows = [{"file_id": fid, "label": selected[fid], "split": split_by_file[fid]} for fid in sorted(selected)]
+        write_csv(manifest_path, rows, ["file_id", "label", "split"])
 
-    indices = _group_indices_by_split(path_labels, split_by_file)
-    return (
-        Subset(dataset, indices["train"]),
-        Subset(dataset, indices["val"]),
-        Subset(dataset, indices["test"]),
-    )
+    indices = {name: [] for name in SPLIT_NAMES}
+    for idx, (path, _label) in enumerate(path_labels):
+        split_name = split_by_file.get(Path(path).stem)
+        if split_name is not None:
+            indices[split_name].append(idx)
+    return Subset(dataset, indices["train"]), Subset(dataset, indices["val"]), Subset(dataset, indices["test"])
 
 
 def load_test_file_ids(
@@ -359,53 +199,20 @@ def load_test_file_ids(
     manifest_path: str | os.PathLike[str],
     include_labels: list[int] | tuple[int, ...] | set[int] | None = None,
 ) -> set[str]:
-    """严格读取已有 manifest ，并返回指定类别的测试文件 ID。
-
-    输入：
-        path_labels: 当前数据集的 (文件路径, 整数标签) 列表，同文件可重复出现。
-        manifest_path: 已存在的 CSV manifest 路径。
-        include_labels: 要保留的标签列表、元组或集合， None 表示不筛选类别。
-    输出：
-        测试文件 ID 集合 set[str], ID 为不含最后一个扩展名的文件名。
-        原始 .mat 与同名预计算 .h5 可匹配相同 ID。
-    """
-
+    """严格读取已有 manifest，返回测试集 file_id 集合。"""
     file_labels = _collect_file_labels(path_labels)
     split_by_file = _load_file_split_manifest(
-        manifest_path,
-        file_labels,
-        files_per_class=None,
+        manifest_path, file_labels, files_per_class=None,
         include_labels=None if include_labels is None else set(include_labels),
     )
-    return {
-        file_id for file_id, split_name in split_by_file.items()
-        if split_name == "test"
-    }
+    return {fid for fid, split_name in split_by_file.items() if split_name == "test"}
 
 
-def load_test_subset(
-    dataset: Dataset,
-    *,
-    manifest_path: str | os.PathLike[str],
-) -> Subset:
-    """严格按已有 manifest 返回预计算特征测试子集。
-
-    输入：
-        dataset: 带 index 属性的数据集，每项 entry[0] 为路径、entry[2] 为标签。
-        manifest_path: 已存在的 CSV manifest 路径，接受字符串或 os.PathLike。
-    输出：
-        引用原始 dataset 的 torch.utils.data.Subset ，按原始索引顺序包含测试样本。
-    """
-
+def load_test_subset(dataset: Dataset, *, manifest_path: str | os.PathLike[str]) -> Subset:
+    """严格按已有 manifest 返回预计算特征测试子集。"""
     path_labels = [(entry[0], int(entry[2])) for entry in dataset.index]
-    test_file_ids = load_test_file_ids(
-        path_labels,
-        manifest_path=manifest_path,
-    )
-    test_indices = [
-        index for index, (path, _label) in enumerate(path_labels)
-        if Path(path).stem in test_file_ids
-    ]
+    test_file_ids = load_test_file_ids(path_labels, manifest_path=manifest_path)
+    test_indices = [idx for idx, (path, _lbl) in enumerate(path_labels) if Path(path).stem in test_file_ids]
     if not test_indices:
         raise ValueError("No test samples available from the split manifest")
     return Subset(dataset, test_indices)

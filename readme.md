@@ -44,22 +44,21 @@ python <script-or-command>
 ├── scripts/
 │   ├── train.py                      # 统一训练入口，支持 --feature stft|scf
 │   ├── evaluate.py                   # 统一评估入口，支持 --feature stft|scf
-│   ├── precompute_stft_h5.py         # 将原始 .mat IQ 数据预计算为 STFT .h5
-│   ├── precompute_scf_h5.py          # 将原始 .mat IQ 数据预计算为 SCF/FAM .h5
-│   ├── generate_stft_png.py          # 从 STFT .h5 生成单通道频谱图 PNG
-│   ├── generate_scf_png.py           # 从 SCF/FAM .h5 生成单通道 SCF/FAM PNG
+│   ├── precompute_h5.py              # 统一预计算入口，支持 --feature stft|scf
+│   ├── generate_h5_png.py            # 统一 H5 导图入口，支持 --feature stft|scf
+│   ├── generate_raw_fft_png.py       # 从原始 .mat IQ 生成单通道 FFT 频谱 PNG
 │   ├── train_stft_deepcluster.py     # DeepCluster 训练、伪标签反馈与人工审核
-│   └── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
+│   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
+│   └── eval_cleaning_audit.py        # 独立清洗盲审抽样与效果评估脚本
 ├── src/
 │   ├── data/
-│   │   ├── cleaning_manifest.py      # DeepCluster 清洗清单加载、校验与原始 IQ 过滤
+│   │   ├── cleaning_manifest.py      # DeepCluster 清洗常量、公共校验、清单加载与 IQ 过滤
 │   │   ├── drone_rfa_io.py           # DroneRFa 原始 .mat 数据读取工具
-│   │   ├── h5_dataset.py             # STFT/SCF .h5 数据集通用加载基类与 STFT/SCF 数据集类
+│   │   ├── h5_dataset.py             # STFT/SCF .h5 数据集通用加载基类与单通道校验
 │   │   ├── splits.py                 # 数据集划分工具
 │   │   ├── stft_clustering.py        # STFT 聚类索引与模型输入预处理
-│   │   ├── deepcluster_export.py     # DeepCluster 人工审核、盲审评估与导出
+│   │   ├── deepcluster_export.py     # DeepCluster 人工审核决策与清单汇总
 │   │   ├── deepcluster_review.py     # 样本指纹与复核材料
-│   │   ├── deepcluster_constants.py  # 审核、导出与可视化共享常量
 │   │   └── deepcluster_visualization.py # DeepCluster t-SNE 与处置图
 │   ├── evaluation/
 │   │   └── cleaning_audit.py         # 清洗盲审抽样与效果评估工具
@@ -67,7 +66,6 @@ python <script-or-command>
 │   │   ├── __init__.py               # 统一导出两个模型类
 │   │   └── networks.py               # 分类 ResNet-18 与聚类轻量 CNN
 │   ├── preprocess/
-│   │   ├── h5_precompute.py          # STFT/SCF .h5 预计算通用流程
 │   │   ├── stft.py                   # STFT 频谱图特征生成
 │   │   ├── scf.py                    # 单通道 SCF/FAM 网格生成
 │   │   └── fam.py                    # PyTorch FAM/SCF 计算与默认坐标范围，支持 CPU/CUDA/MPS
@@ -78,12 +76,12 @@ python <script-or-command>
 │   │   ├── deepcluster.py            # 聚类伪标签迭代训练与 NMI 诊断
 │   │   └── trainer.py                # 模型训练循环
 │   └── utils/
-│       ├── logger.py                 # 全局日志工具
-│       ├── feature_config.py         # STFT/SCF 特征配置定义
-│       ├── device.py                 # 设备选择辅助函数
-│       ├── h5topng.py                # 从 .h5 样本批量导出 PNG 的通用工具
-│       ├── plot.py                   # 通用时域、频域和 STFT 可视化工具
-│       └── paths.py                  # 输出目录路径约定
+│       ├── logger.py                 # 全局日志与命令记录工具
+│       ├── feature_config.py         # STFT/SCF 特征配置与共享 DataLoader/CLI 工具
+│       ├── device.py                 # 设备选择与随机种子工具
+│       ├── files.py                  # 文件扫描、CSV/JSON 读写与 HDF5 句柄缓存
+│       ├── plot.py                   # 通用频谱、STFT/SCF 与盲审可视化工具
+│       └── paths.py                  # 输出目录与导图路径约定
 ├── docs/
 │   ├── TODO.md
 │   ├── Yan 等 - 2025 - TASE-Net A Novel Robust Deep-Learning Network for Open-Set Few-Shot UAV Recognition.pdf
@@ -107,7 +105,7 @@ python <script-or-command>
 ### 预计算 STFT 特征
 
 ```bash
-python scripts/precompute_stft_h5.py \
+python scripts/precompute_h5.py --feature stft \
   --data-dir ~/Desktop/dataset/droneRFa \
   --output-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 \
   --device mps
@@ -118,7 +116,7 @@ python scripts/precompute_stft_h5.py \
 预计算默认每条读取 10,000,000 点，在 100 MHz 下对应 100 ms。省略 `--segment-samples` 时，整条样本做一次 FAM；每批处理 512 对频率通道。
 
 ```bash
-python scripts/precompute_scf_h5.py \
+python scripts/precompute_h5.py --feature scf \
   --data-dir ~/Desktop/dataset/droneRFa \
   --output-dir ~/Desktop/dataset/scf_100ms_h5 \
   --device mps
@@ -137,12 +135,12 @@ python scripts/evaluate.py --feature scf --data-dir ~/Desktop/dataset/scf_100ms_
 
 ### 生成特征图片
 
-STFT 和 SCF/FAM 可视化统一先通过 `precompute_stft_h5.py` / `precompute_scf_h5.py` 预计算 `.h5`（需要局部预览时可配合 `--include-labels`），再从 `.h5` 批量导出图片：
+STFT 和 SCF/FAM 可视化统一先通过 `precompute_h5.py --feature stft|scf` 预计算 `.h5`（需要局部预览时可配合 `--include-labels`），再从 `.h5` 批量导出图片：
 
 ```bash
 # 从预计算 H5 生成单通道 STFT/SCF 图片
-python scripts/generate_stft_png.py --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
-python scripts/generate_scf_png.py --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
+python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
+python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
 ```
 
 H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM 图片默认保存到 H5 目录旁的 `scf_png/`，按类别子目录组织且文件名包含 RF 通道编号（`T0000` 同时输出 RF0/RF1，`S0000-S0111` 为 RF0，`S1000-S1111` 为 RF1）。图片与模型输入一致：STFT 显示逐样本 z-score 归一化功率（色条不表示可跨图片比较的绝对功率），SCF/FAM 经过 dB 压缩与主定义域 z-score 归一化。
@@ -192,7 +190,7 @@ checkpoint 和报告的 `model_type` 为 `stft_light_cnn`，`algorithm` 为 `dee
   --output-dir <新的清洗输出目录>
 ```
 
-支持在 `--work-dir` 中同时传入多个目录（如分通道 `RF0/RF1` 实验）合并导出，并可通过 `--passthrough-labels` 指定需要直接透传保留的原始类别（例如 `2 3 5 7 9`）。导出为轻量清单模式，不复制 H5 数据，仅在目标目录生成 `deepcluster_cleaning_manifest.csv`、`deepcluster_cleaning_report.json` 及决策 t-SNE 图；源文件不修改，目标不覆盖。`T0000` 自动透传保留，`T0001` 排除；未纳入本轮类别且未在 `--passthrough-labels` 中的文件不写入保留清单，另列报告。训练及导出通过源 H5 全文件 SHA256 核验内容，数据量大时需要额外顺序读取。下游预计算 STFT/SCF 特征时，在 `precompute_stft_h5.py` / `precompute_scf_h5.py` 中传入 `--cleaning-manifest <output-dir>/deepcluster_cleaning_manifest.csv` 即可仅对 `decision=keep` 的原始 IQ 样本计算 H5。审核采用人工语义，表征训练无监督。该实验允许全量无标签聚类，属于现有数据整理，不能据此宣称未见文件泛化能力。
+支持在 `--work-dir` 中同时传入多个目录（如分通道 `RF0/RF1` 实验）合并导出，并可通过 `--passthrough-labels` 指定需要直接透传保留的原始类别（例如 `2 3 5 7 9`）。导出为轻量清单模式，不复制 H5 数据，仅在目标目录生成 `deepcluster_cleaning_manifest.csv`、`deepcluster_cleaning_report.json` 及决策 t-SNE 图；源文件不修改，目标不覆盖。`T0000` 自动透传保留，`T0001` 排除；未纳入本轮类别且未在 `--passthrough-labels` 中的文件不写入保留清单，另列报告。训练及导出通过源 H5 全文件 SHA256 核验内容，数据量大时需要额外顺序读取。下游预计算 STFT/SCF 特征时，在 `precompute_h5.py` 中传入 `--cleaning-manifest <output-dir>/deepcluster_cleaning_manifest.csv` 即可仅对 `decision=keep` 的原始 IQ 样本计算 H5。审核采用人工语义，表征训练无监督。该实验允许全量无标签聚类，属于现有数据整理，不能据此宣称未见文件泛化能力。
 
 训练结束后自动生成 `deepcluster_tsne_clusters.png`（簇编号）和 `deepcluster_tsne_original_labels.png`（原始 T 类别）。投影使用最终参与 KMeans 的 L2 归一化特征，单通道与 RGB 模式采用相同流程。`deepcluster_tsne.csv` 保存坐标与完整样本身份，`training_report.json` 的 `tsne` 记录参数及抽样数量。
 

@@ -24,12 +24,6 @@ class ClassMapping:
         except ValueError as exc:
             raise ValueError(f"Original label is excluded: {original_label}") from exc
 
-    def to_original(self, model_label: int) -> int:
-        try:
-            return self.original_labels[int(model_label)]
-        except IndexError as exc:
-            raise ValueError(f"Unknown model label: {model_label}") from exc
-
 
 def build_class_mapping(num_classes: int, excluded_labels: list[int] | tuple[int, ...] | None) -> ClassMapping:
     """从原始标签空间选择研究类别，再应用额外的类别排除。"""

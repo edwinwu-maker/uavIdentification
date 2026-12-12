@@ -19,14 +19,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from src.data.deepcluster_export import (
-    build_reviewed_deepcluster_manifest,
-    resolve_deepcluster_decisions,
-)
+from src.data.cleaning_manifest import validate_separate_dirs
+from src.data.deepcluster_export import build_reviewed_deepcluster_manifest, resolve_deepcluster_decisions
 from src.data.deepcluster_visualization import read_deepcluster_tsne, write_deepcluster_decision_plot
-from src.utils.cli import log_current_command
-from src.utils.files import compute_file_sha256, read_csv_records, write_json, write_manifest
-from src.utils.logger import logger
+from src.utils.files import compute_file_sha256, read_csv_records, write_csv, write_json
+from src.utils.logger import log_current_command, logger
 
 REQUIRED_ARTIFACTS = (
     ("assignments", "deepcluster_assignments.csv"),
@@ -42,32 +39,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Export lightweight DeepCluster cleaning manifest, retention statistics, and decision t-SNE plots",
     )
     parser.add_argument("--data-dir", required=True, help="Original clean STFT H5 directory")
-    parser.add_argument(
-        "--work-dir",
-        nargs="+",
-        default=["outputs/stft_deepcluster"],
-        help="One or more DeepCluster work directories",
-    )
-    parser.add_argument(
-        "--passthrough-labels",
-        type=int,
-        nargs="*",
-        default=None,
-        help="Optional original UAV class labels to passthrough as keep (e.g. 2 3 5 7 9)",
-    )
-    parser.add_argument(
-        "--output-dir",
-        required=True,
-        help="New output directory for manifest, report, and decision t-SNE plots",
-    )
+    parser.add_argument("--work-dir", nargs="+", default=["outputs/stft_deepcluster"],
+                        help="One or more DeepCluster work directories")
+    parser.add_argument("--passthrough-labels", type=int, nargs="*", default=None,
+                        help="Optional original UAV class labels to passthrough as keep (e.g. 2 3 5 7 9)")
+    parser.add_argument("--output-dir", required=True,
+                        help="New output directory for manifest, report, and decision t-SNE plots")
     return parser.parse_args(argv)
 
 
 def _validate_directories(data_dir: str, output_dir: str, raw_work_dirs: list[str]) -> tuple[Path, Path, list[Path]]:
     source_root = Path(data_dir).expanduser().resolve()
     destination_root = Path(output_dir).expanduser().resolve()
-    if destination_root == source_root or source_root in destination_root.parents or destination_root in source_root.parents:
-        raise ValueError("output-dir and data-dir must be separate directories")
+    validate_separate_dirs(source_root, destination_root)
     if destination_root.exists():
         raise FileExistsError(f"Refusing to overwrite existing output directory: {destination_root}")
 
@@ -99,14 +83,13 @@ def _load_work_dir_run(work_dir: Path) -> dict[str, object]:
         paths["tsne"] = work_dir / "deepcluster_tsne.csv"
     else:
         logger.info("No DeepCluster t-SNE artifact in %s; exporting without its decision plot", work_dir)
-    hashes = {name: compute_file_sha256(path) for name, path in paths.items()}
     return {
         "name": work_dir.name,
         "path": work_dir,
         "decision_rows": decisions,
         "training_report": training_report,
         "coordinates": coordinates,
-        "input_sha256": hashes,
+        "input_sha256": {name: compute_file_sha256(path) for name, path in paths.items()},
     }
 
 
@@ -117,54 +100,32 @@ def main(argv: list[str] | None = None) -> None:
 
     runs = [_load_work_dir_run(work_dir) for work_dir in work_dirs]
     manifest, statistics = build_reviewed_deepcluster_manifest(
-        data_dir=source_root,
-        work_dir_runs=runs,
-        passthrough_labels=args.passthrough_labels,
+        data_dir=source_root, work_dir_runs=runs, passthrough_labels=args.passthrough_labels,
     )
+    if not manifest:
+        raise ValueError("Cannot write an empty cleaning manifest")
 
     # 全部身份、指纹与源 H5 元数据校验通过后再创建输出目录并写文件。
     output_dir.mkdir(parents=True)
-    write_manifest(output_dir / "deepcluster_cleaning_manifest.csv", manifest)
+    write_csv(output_dir / "deepcluster_cleaning_manifest.csv", manifest, list(manifest[0]))
 
-    if len(runs) == 1:
-        run = runs[0]
+    multi_run = len(runs) > 1
+    per_work_dir_tsne: dict[str, dict[str, object]] = {}
+    for run in runs:
+        run_name = str(run["name"])
         if run["coordinates"] is None:
-            tsne_single: dict[str, object] = {
+            run_tsne: dict[str, object] = {
                 "status": "unavailable",
                 "reason": "missing_training_coordinates",
                 "files": [],
             }
         else:
-            tsne_single = write_deepcluster_decision_plot(output_dir, run["coordinates"], run["decision_rows"])
-            tsne_single["projection"] = run["training_report"].get("tsne", {})
-        per_work_dir_tsne = {run["name"]: tsne_single}
-        top_tsne: dict[str, object] = tsne_single
-        top_input_sha256: dict[str, object] = run["input_sha256"]
-        top_dataset_fingerprint: object = run["training_report"]["dataset_fingerprint"]
-    else:
-        per_work_dir_tsne = {}
-        for run in runs:
-            run_name = str(run["name"])
-            if run["coordinates"] is None:
-                run_tsne: dict[str, object] = {
-                    "status": "unavailable",
-                    "reason": "missing_training_coordinates",
-                    "files": [],
-                }
-            else:
-                run_tsne = write_deepcluster_decision_plot(
-                    output_dir / "tsne" / run_name,
-                    run["coordinates"],
-                    run["decision_rows"],
-                )
+            plot_dir = output_dir / "tsne" / run_name if multi_run else output_dir
+            run_tsne = write_deepcluster_decision_plot(plot_dir, run["coordinates"], run["decision_rows"])
+            if multi_run:
                 run_tsne["files"] = [f"tsne/{run_name}/{filename}" for filename in run_tsne["files"]]
-                run_tsne["projection"] = run["training_report"].get("tsne", {})
-            per_work_dir_tsne[run_name] = run_tsne
-        top_tsne = per_work_dir_tsne
-        top_input_sha256 = {str(run["name"]): run["input_sha256"] for run in runs}
-        top_dataset_fingerprint = {
-            str(run["name"]): run["training_report"]["dataset_fingerprint"] for run in runs
-        }
+            run_tsne["projection"] = run["training_report"].get("tsne", {})
+        per_work_dir_tsne[run_name] = run_tsne
 
     work_dirs_report = {
         str(run["name"]): {
@@ -175,17 +136,21 @@ def main(argv: list[str] | None = None) -> None:
         }
         for run in runs
     }
-
+    first = runs[0]
     write_json(
         output_dir / "deepcluster_cleaning_report.json",
         {
             "analysis_mode": "deepcluster",
             "status": "exported",
-            "input_sha256": top_input_sha256,
-            "dataset_fingerprint": top_dataset_fingerprint,
+            "input_sha256": {str(r["name"]): r["input_sha256"] for r in runs} if multi_run else first["input_sha256"],
+            "dataset_fingerprint": (
+                {str(r["name"]): r["training_report"]["dataset_fingerprint"] for r in runs}
+                if multi_run
+                else first["training_report"]["dataset_fingerprint"]
+            ),
             "work_dirs": work_dirs_report,
             "output_dir": str(output_dir),
-            "tsne": top_tsne,
+            "tsne": per_work_dir_tsne if multi_run else per_work_dir_tsne[str(first["name"])],
             **statistics,
         },
     )
