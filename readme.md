@@ -6,7 +6,7 @@
 
 原始标签为 T 编码的二进制整数值（全部 25 类对应 `0-24`，研究类别为 `0-16`），H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-16`，混淆矩阵显示原始标签。`precompute_h5.py` 和 `generate_h5_png.py` 默认处理输入目录中的所有 DroneRFa 类别（含飞控器）；训练/评估的 H5 加载及 DeepCluster 清洗自动排除飞控器，无需额外指定排除飞控器标签。
 
-`T0000` 的 `RF0` 和 `RF1` 分别生成独立单通道样本；其他文件按 `S` 编码选择通道：`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 通过逐样本 `/rf_channel` 数据集记录实际通道。
+`T0000` 始终按 `RF0`、`RF1` 的顺序生成独立单通道样本。其他文件默认按 `S` 编码选择通道（`--rf-mode normal`），`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。`--rf-mode reverse` 交换这两组的通道，保留原始标签。STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 的 `rf_mode` 属性记录选择模式，逐样本 `/rf_channel` 数据集记录实际通道。
 
 ## 数据集
 
@@ -102,6 +102,15 @@ python <script-or-command>
 
 以下命令默认从仓库根目录运行。macOS 可将 `python` 替换为 `~/Desktop/venv/bin/python`。
 
+### 反向 RF 通道预计算
+
+```bash
+python scripts/precompute_h5.py --feature stft --rf-mode reverse --device mps
+python scripts/precompute_h5.py --feature scf --rf-mode reverse --device mps
+```
+
+反向模式默认写入原始数据目录旁的 `DroneRFa_<feature>_16class_reverse_h5`。使用 `--cleaning-manifest` 时，清单中的通道必须符合所选模式，否则预计算前会报错。此时反向模式的目录后缀为 `_reverse_cleaned_h5`。显式指定 `--output-dir` 时请为两种模式使用不同目录，以免覆盖同名 H5。
+
 ### 预计算 STFT 特征
 
 ```bash
@@ -143,7 +152,7 @@ python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/Dron
 python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
 ```
 
-H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM 图片默认保存到 H5 目录旁的 `scf_png/`，按类别子目录组织且文件名包含 RF 通道编号（`T0000` 同时输出 RF0/RF1，`S0000-S0111` 为 RF0，`S1000-S1111` 为 RF1）。图片与模型输入一致：STFT 显示逐样本 z-score 归一化功率（色条不表示可跨图片比较的绝对功率），SCF/FAM 经过 dB 压缩与主定义域 z-score 归一化。
+H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM 图片默认保存到 H5 目录旁的 `scf_png/`，按类别子目录组织且文件名包含 H5 中记录的实际 RF 通道编号。图片与模型输入一致：STFT 显示逐样本 z-score 归一化功率（色条不表示可跨图片比较的绝对功率），SCF/FAM 经过 dB 压缩与主定义域 z-score 归一化。
 
 实验使用带 `16class` 的独立目录和文件名，不覆盖已有产物。DeepCluster 实验使用独立 `work-dir` 保存训练与审核产物。
 

@@ -84,6 +84,7 @@ def iter_validated_physical_csv(
     required_columns: Iterable[str],
     label: str,
     validate_drone_filename: bool = False,
+    rf_mode: str = "normal",
     allowed_suffixes: frozenset[str] | None = None,
     allow_empty: bool = False,
 ) -> Iterator[tuple[int, dict[str, str], str, int | None, int, int, tuple[str, int, int]]]:
@@ -109,7 +110,7 @@ def iter_validated_physical_csv(
             if validate_drone_filename:
                 try:
                     expected_label = parse_label(source_file)
-                    allowed_channels = rf_channels_from_filename(source_file)
+                    allowed_channels = rf_channels_from_filename(source_file, rf_mode=rf_mode)
                 except (KeyError, ValueError) as exc:
                     raise ValueError(f"Invalid DroneRFa source_file in {path.name} row {row_num}: {source_file!r}") from exc
                 if has_original_label and str(row.get("original_label", "")).strip() != "":
@@ -120,8 +121,12 @@ def iter_validated_physical_csv(
                             f"in {path.name} row {row_num}"
                         )
             rf_channel = parse_int_field(row.get("rf_channel", ""), "rf_channel", row_num, path.name)
-            if rf_channel not in (0, 1) or rf_channel not in allowed_channels:
-                raise ValueError(f"Invalid rf_channel={rf_channel} for {source_file} in {path.name} row {row_num}")
+            if rf_channel not in allowed_channels:
+                expected = " or ".join(f"RF{ch}" for ch in allowed_channels)
+                raise ValueError(
+                    f"Invalid rf_channel={rf_channel} for {source_file} in {path.name} row {row_num} "
+                    f"(rf_mode={rf_mode}, expected {expected})"
+                )
             sample_idx = parse_int_field(row.get("source_sample_idx", ""), "source_sample_idx", row_num, path.name)
             if sample_idx < 0:
                 raise ValueError(f"Negative source_sample_idx={sample_idx} in {path.name} row {row_num}")
@@ -176,7 +181,7 @@ class CleaningManifest:
         return {rf_channel: list(keep_by_channel.get(rf_channel, ())) for rf_channel in channel_sample_counts}
 
 
-def load_cleaning_manifest(manifest_path: str | Path) -> CleaningManifest:
+def load_cleaning_manifest(manifest_path: str | Path, *, rf_mode: str = "normal") -> CleaningManifest:
     """读取并严格校验 deepcluster_cleaning_manifest.csv。"""
     path = Path(manifest_path).expanduser()
     keep_lists: dict[str, dict[int, list[int]]] = defaultdict(lambda: defaultdict(list))
@@ -191,6 +196,7 @@ def load_cleaning_manifest(manifest_path: str | Path) -> CleaningManifest:
         required_columns=REQUIRED_MANIFEST_COLUMNS,
         label="Cleaning manifest",
         validate_drone_filename=True,
+        rf_mode=rf_mode,
         allowed_suffixes=SUPPORTED_SOURCE_SUFFIXES,
     ):
         decision = str(row.get("decision", "")).strip().lower()

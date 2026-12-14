@@ -2,6 +2,8 @@
 
 Usage:
   python scripts/precompute_h5.py --feature stft --data-dir ~/Desktop/dataset/droneRFa --device mps
+  python scripts/precompute_h5.py --feature stft --rf-mode reverse --device mps
+  python scripts/precompute_h5.py --feature scf --rf-mode reverse --device mps
   python scripts/precompute_h5.py --feature stft --data-dir ... --output-dir ... --batch-size 1
   python scripts/precompute_h5.py --feature scf --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/scf_100ms_h5 --device mps
   python scripts/precompute_h5.py --feature scf --data-dir ... --segment-samples 1000000 --fam-nfft 1024 --fam-hop 256 --alpha-max 0.2
@@ -59,12 +61,14 @@ from src.utils.paths import default_raw_data_dir
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Convert DroneRFa .mat IQ files to STFT or SCF/FAM .h5 files")
     parser.add_argument("--feature", choices=("stft", "scf"), default="stft", help="Feature type to precompute")
+    parser.add_argument("--rf-mode", choices=("normal", "reverse"), default="normal",
+                        help="Reverse swaps RF0/RF1 for non-background files only (default: normal)")
     parser.add_argument("--data-dir", type=str, default=default_raw_data_dir(), help="Directory containing .mat files")
     parser.add_argument(
         "--output-dir",
         type=str,
         default=None,
-        help="Output .h5 directory (default: <data-dir-parent>/DroneRFa_<feature>_16class[_cleaned]_h5)",
+        help="Output .h5 directory (default: <data-dir-parent>/DroneRFa_<feature>_16class[_reverse][_cleaned]_h5)",
     )
     parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH,
                         help="IQ points per sample (default: %(default)s, 100 ms at 100 MHz)")
@@ -152,7 +156,7 @@ def process_one_mat(
     mat_name = os.path.basename(mat_path)
     out_path = os.path.join(output_dir, get_filename_with_suffix(mat_path, ".h5"))
     label = parse_label(mat_name, include_all_classes=True)
-    rf_channels = rf_channels_from_filename(mat_name)
+    rf_channels = rf_channels_from_filename(mat_name, rf_mode=args.rf_mode)
     sample_length = args.sample_length
     feature = args.feature
 
@@ -183,6 +187,7 @@ def process_one_mat(
             h5f.create_dataset("source_sample_idx", shape=(num_samples,), dtype="i8")
             h5f.create_dataset("rf_channel", shape=(num_samples,), dtype="i1")
             h5f.attrs["sample_length"] = int(sample_length)
+            h5f.attrs["rf_mode"] = args.rf_mode
             if cleaning_manifest is not None:
                 h5f.attrs["cleaning_manifest"] = cleaning_manifest.path.name
                 h5f.attrs["cleaning_manifest_sha256"] = cleaning_manifest.sha256
@@ -286,17 +291,22 @@ def _write_scf_samples(
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     log_current_command(logger)
-    cleaning_manifest = load_cleaning_manifest(args.cleaning_manifest) if args.cleaning_manifest else None
+    cleaning_manifest = (
+        load_cleaning_manifest(args.cleaning_manifest, rf_mode=args.rf_mode) if args.cleaning_manifest else None
+    )
 
     data_dir = os.path.expanduser(args.data_dir)
     suffix = "_cleaned_h5" if cleaning_manifest is not None else "_h5"
+    if args.rf_mode == "reverse":
+        suffix = "_reverse" + suffix
     output_dir = (
         os.path.expanduser(args.output_dir)
         if args.output_dir
         else str(Path(data_dir).parent / f"DroneRFa_{args.feature}_16class{suffix}")
     )
     device = "cuda:0" if args.device == "cuda" else args.device
-    logger.info("Feature: %s | Device: %s | Output directory: %s", args.feature, device, output_dir)
+    logger.info("Feature: %s | RF mode: %s | Device: %s | Output directory: %s",
+                args.feature, args.rf_mode, device, output_dir)
 
     mat_files = _filter_mat_files(data_dir, include_labels=args.include_labels, cleaning_manifest=cleaning_manifest)
     os.makedirs(output_dir, exist_ok=True)

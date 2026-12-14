@@ -46,12 +46,17 @@ def signal_code_from_filename(mat_file: str | os.PathLike[str]) -> str | None:
     return s_tokens[0]
 
 
-def rf_channels_from_filename(mat_file: str | os.PathLike[str]) -> tuple[int, ...]:
-    """根据文件名返回需读取的 RF 通道：背景返回 (0, 1)，S0000-S0111 返回 (0,)，S1000-S1111 返回 (1,)。"""
+def rf_channels_from_filename(mat_file: str | os.PathLike[str], *, rf_mode: str = "normal") -> tuple[int, ...]:
+    """按 S 编码选择 RF 通道，reverse 仅反转非背景文件，背景始终按 RF0、RF1 顺序读取。"""
+    if rf_mode not in ("normal", "reverse"):
+        raise ValueError(f"Invalid rf_mode: {rf_mode}")
     signal_code = signal_code_from_filename(mat_file)
     if signal_code is None:
         return (0, 1)
-    return (0,) if int(signal_code[1:], 2) <= 0b0111 else (1,)
+    channel = 0 if int(signal_code[1:], 2) <= 0b0111 else 1
+    if rf_mode == "reverse":
+        channel = 1 - channel
+    return (channel,)
 
 
 def select_mat_files(
