@@ -1,11 +1,10 @@
 """Utilities for training on a selected subset of the original classes."""
 
 from dataclasses import dataclass
-from pathlib import Path
 
 from torch.utils.data import Dataset
 
-from src.data.drone_rfa_io import RESEARCH_LABELS
+from src.data.labels import RESEARCH_LABELS
 
 
 @dataclass(frozen=True)
@@ -40,17 +39,6 @@ def build_class_mapping(num_classes: int, excluded_labels: list[int] | tuple[int
     return ClassMapping(original_labels=original_labels)
 
 
-def add_exclusion_suffix(path: str | Path, excluded_labels) -> str:
-    """为屏蔽类别实验生成独立输出名；未屏蔽时保持原路径。"""
-
-    labels = sorted(set(excluded_labels or ()))
-    if not labels:
-        return str(path)
-    output_path = Path(path)
-    suffix = "_exclude_" + "_".join(str(label) for label in labels)
-    return str(output_path.with_name(f"{output_path.stem}{suffix}{output_path.suffix}"))
-
-
 class RemappedSubset(Dataset):
     """过滤 Subset 中的类别，并把保留标签映射为连续编号。"""
 
@@ -61,7 +49,7 @@ class RemappedSubset(Dataset):
         self.indices = [
             index
             for index in subset.indices
-            if int(subset.dataset.index[index][2]) in allowed
+            if subset.dataset.index[index].label in allowed
         ]
         if not self.indices:
             raise ValueError("No samples remain after class exclusion")

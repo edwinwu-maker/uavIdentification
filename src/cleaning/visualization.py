@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from sklearn.manifold import TSNE
 
-from src.data.cleaning_manifest import DECISIONS, SOURCE_IDENTITY_FIELDS
+from src.cleaning.manifest import DECISIONS, SOURCE_IDENTITY_FIELDS
 from src.utils.files import read_csv_records, write_csv
 from src.utils.plot import import_pyplot
 

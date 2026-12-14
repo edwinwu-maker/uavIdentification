@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 from tqdm import tqdm
 
-from src.training.evaluator import evaluate
+from src.evaluation.evaluator import evaluate
 from src.training.model_io import save_model
 
 

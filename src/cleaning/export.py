@@ -8,14 +8,16 @@ from pathlib import Path
 
 import h5py
 
-from src.data.cleaning_manifest import (
+from src.cleaning.manifest import (
     DECISIONS,
     MANUAL_LABEL_DECISIONS,
     SOURCE_IDENTITY_FIELDS,
     parse_review_boolean,
 )
-from src.data.deepcluster_review import hash_json_payload, source_identity_to_key, validate_sample_review_row
-from src.data.drone_rfa_io import NON_RESEARCH_CLASS_CODES, RESEARCH_LABELS, parse_label
+from src.cleaning.review import hash_json_payload, source_identity_to_key, validate_sample_review_row
+from src.data.h5_index import research_h5_files
+from src.data.h5_schema import read_h5_metadata
+from src.data.labels import RESEARCH_LABELS, parse_label
 from src.utils.files import compute_file_sha256
 
 IDENTITY_FIELDS = (*SOURCE_IDENTITY_FIELDS, "cluster_id")
@@ -230,10 +232,7 @@ def build_reviewed_deepcluster_manifest(
         raise ValueError("work_dir_runs must not be empty")
 
     source_root = Path(data_dir).expanduser().resolve()
-    all_source_paths = [
-        path for path in sorted(source_root.glob("*.h5"))
-        if path.stem.split("_")[0] not in NON_RESEARCH_CLASS_CODES
-    ]
+    all_source_paths = research_h5_files(source_root)
     if not all_source_paths:
         raise ValueError(f"No source H5 found in {source_root}")
 
@@ -312,16 +311,10 @@ def build_reviewed_deepcluster_manifest(
     # 仅读取源 H5 元数据与形状做身份校验，不读取 stft[:] 像素数据。
     for path in source_paths:
         with h5py.File(path, "r") as source:
-            count = source["stft"].shape[0]
+            meta = read_h5_metadata(source, "stft", require_indices=True)
+            count = len(meta.labels)
             label = parse_label(path.name)
-            for field in ("labels", "rf_channel", "source_sample_idx"):
-                if source[field].shape != (count,):
-                    raise ValueError(f"Invalid source dataset {field}: {path}")
-            labels_arr = source["labels"][:]
-            rf_channels = source["rf_channel"][:]
-            sample_indices = source["source_sample_idx"][:]
-            if set(int(value) for value in labels_arr) - {label}:
-                raise ValueError(f"Source label mismatch: {path}")
+            labels_arr, rf_channels, sample_indices = meta.labels, meta.rf_channels, meta.source_indices
             rows = by_file[path.name]
             if label == 0 or label in passthrough_label_set:
                 if rows:

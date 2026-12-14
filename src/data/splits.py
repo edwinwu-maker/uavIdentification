@@ -175,7 +175,7 @@ def prepare_training_split(
     files_per_class: int | None = None,
 ) -> tuple[Subset, Subset, Subset]:
     """按 H5 源文件创建或复用 CSV manifest，返回 (train, val, test) Subset。"""
-    path_labels = [(entry[0], int(entry[2])) for entry in dataset.index]
+    path_labels = [(entry.path, entry.label) for entry in dataset.index]
     file_labels = _collect_file_labels(path_labels)
     if Path(manifest_path).is_file():
         split_by_file = _load_file_split_manifest(manifest_path, file_labels, files_per_class=files_per_class)
@@ -210,7 +210,7 @@ def load_test_file_ids(
 
 def load_test_subset(dataset: Dataset, *, manifest_path: str | os.PathLike[str]) -> Subset:
     """严格按已有 manifest 返回预计算特征测试子集。"""
-    path_labels = [(entry[0], int(entry[2])) for entry in dataset.index]
+    path_labels = [(entry.path, entry.label) for entry in dataset.index]
     test_file_ids = load_test_file_ids(path_labels, manifest_path=manifest_path)
     test_indices = [idx for idx, (path, _lbl) in enumerate(path_labels) if Path(path).stem in test_file_ids]
     if not test_indices:

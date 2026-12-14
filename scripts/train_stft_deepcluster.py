@@ -22,16 +22,16 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 
-from src.data.deepcluster_review import compute_dataset_fingerprint, write_deepcluster_review
-from src.data.deepcluster_visualization import write_deepcluster_tsne
-from src.data.stft_clustering import make_jet_rgb_lut, preload_pooled_stft, scan_clean_stft_h5
+from src.cleaning.clustering import train_deepcluster
+from src.cleaning.dataset import make_jet_rgb_lut, preload_pooled_stft, scan_clean_stft_h5
+from src.cleaning.review import compute_dataset_fingerprint, write_deepcluster_review
+from src.cleaning.visualization import write_deepcluster_tsne
+from src.data.labels import DEFAULT_CLEANING_LABELS, UAV_LABELS
 from src.models import StftCNN
-from src.training.deepcluster import train_deepcluster
 from src.utils.device import default_device, set_random_seed, setup_device
 from src.utils.files import read_csv_records, write_json
 from src.utils.logger import log_current_command, logger
 
-DEFAULT_LABELS = (1, 4, 6, 8, 10, 11, 12, 13, 14, 15, 16)
 DEFAULT_RF_CHANNELS = (0, 1)
 
 
@@ -41,7 +41,7 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--work-dir", default="outputs/stft_deepcluster")
     parser.add_argument("--input-mode", choices=("stft", "rgb"), default="stft",
                         help="Single-channel STFT matrix (default) or jet RGB pixels after pooling")
-    parser.add_argument("--labels", nargs="+", type=int, default=list(DEFAULT_LABELS))
+    parser.add_argument("--labels", nargs="+", type=int, default=list(DEFAULT_CLEANING_LABELS))
     parser.add_argument("--rf-channels", nargs="+", type=int, choices=DEFAULT_RF_CHANNELS,
                         default=list(DEFAULT_RF_CHANNELS), help="RF channels to include (default: 0 1)")
     parser.add_argument("--device", default=default_device())
@@ -69,7 +69,7 @@ def main():
     log_current_command(logger)
     if args.n_clusters < 2:
         raise ValueError("n-clusters must be >= 2")
-    if not set(args.labels).issubset(set(range(1, 17))):
+    if not set(args.labels).issubset(UAV_LABELS):
         raise ValueError("labels must be original UAV labels within 1..16")
     rf_channels = sorted(set(args.rf_channels))
     if not rf_channels or not set(rf_channels).issubset(set(DEFAULT_RF_CHANNELS)):

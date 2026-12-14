@@ -1,35 +1,12 @@
 import os
 import re
 from collections import defaultdict
+from collections.abc import Sequence
 
 import h5py
 import numpy as np
 
-DRONE_CLASS_CODES = tuple(f"T{label:04b}" for label in range(17))
-CONTROLLER_CLASS_CODES = tuple(f"T{label:b}" for label in range(17, 25))
-ALL_LABEL_MAPPING = {
-    class_code: label
-    for label, class_code in enumerate((*DRONE_CLASS_CODES, *CONTROLLER_CLASS_CODES))
-}
-DATASET_CLASS_CODES = frozenset(ALL_LABEL_MAPPING)
-# 保留全部 17 类（T0000 背景与 T0001-T10000 无人机），仅排除 T10001-T11000 飞控器；
-# T0001 与其他低质量类统一进入 DeepCluster 清洗流程判定去留。
-EXCLUDED_CLASS_CODES: frozenset[str] = frozenset()
-NUM_ORIGINAL_CLASSES = len(DRONE_CLASS_CODES)
-# 保留 T 编码的原始整数标签；连续模型标签由 ClassMapping 生成。
-LABEL_MAPPING = {
-    class_code: label for label, class_code in enumerate(DRONE_CLASS_CODES)
-    if class_code not in EXCLUDED_CLASS_CODES
-}
-NON_RESEARCH_CLASS_CODES = frozenset(DATASET_CLASS_CODES - frozenset(LABEL_MAPPING))
-RESEARCH_LABELS = tuple(LABEL_MAPPING.values())
-
-
-def parse_label(mat_file: str, *, include_all_classes: bool = False) -> int:
-    """从 DroneRFa 文件名解析原始整数类别标签（如 T0010 -> 2）；include_all_classes=True 时支持全部 25 类。"""
-    drone_code = os.path.basename(mat_file).split("_")[0]
-    mapping = ALL_LABEL_MAPPING if include_all_classes else LABEL_MAPPING
-    return mapping[drone_code]
+from src.data.labels import ALL_LABEL_MAPPING, DATASET_CLASS_CODES, LABEL_MAPPING
 
 
 def signal_code_from_filename(mat_file: str | os.PathLike[str]) -> str | None:
@@ -67,7 +44,7 @@ def select_mat_files(
     include_labels: list[int] | tuple[int, ...] | set[int] | None = None,
     include_all_classes: bool = False,
 ) -> list[str]:
-    """稳定选择原始 .mat 文件名；默认仅含 16 个研究类别，include_all_classes=True 时含全部 25 类。"""
+    """稳定选择原始 .mat 文件名；默认仅含 17 个研究类别，include_all_classes=True 时含全部 25 类。"""
     if not os.path.isdir(data_dir):
         raise FileNotFoundError(f"Raw data directory does not exist: {data_dir}")
 
@@ -139,3 +116,40 @@ def read_iq_samples(
     iq_samples[:, 0, :].real = h5_file[f"RF{rf_channel}_I"][0, start_pt:end_pt].reshape(num_samples, sample_length)
     iq_samples[:, 0, :].imag = h5_file[f"RF{rf_channel}_Q"][0, start_pt:end_pt].reshape(num_samples, sample_length)
     return iq_samples
+
+
+def read_selected_iq_samples(
+    h5_file: h5py.File,
+    *,
+    rf_channel: int,
+    sample_length: int,
+    sample_indices: Sequence[int],
+) -> np.ndarray:
+    """仅读取指定严格递增 sample_indices 的 IQ 片段，合并连续区间以减少 HDF5 切片。"""
+    if not sample_indices:
+        raise ValueError("sample_indices must be non-empty")
+    indices = [int(idx) for idx in sample_indices]
+    if indices[0] < 0 or any(curr <= prev for prev, curr in zip(indices, indices[1:])):
+        raise ValueError(f"sample_indices must be strictly increasing non-negative ints: {indices}")
+
+    runs: list[tuple[int, int]] = []
+    run_start, run_end = indices[0], indices[0] + 1
+    for idx in indices[1:]:
+        if idx == run_end:
+            run_end += 1
+        else:
+            runs.append((run_start, run_end))
+            run_start, run_end = idx, idx + 1
+    runs.append((run_start, run_end))
+
+    chunks = [
+        read_iq_samples(
+            h5_file,
+            rf_channel=rf_channel,
+            sample_length=sample_length,
+            start_sample_idx=start,
+            end_sample_idx=end,
+        )
+        for start, end in runs
+    ]
+    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)

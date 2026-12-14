@@ -42,6 +42,7 @@ python <script-or-command>
 ├── readme.md                         # 项目说明文档
 ├── requirements.txt                  # 项目依赖列表
 ├── scripts/
+│   ├── common.py                     # 监督训练和评估公共 CLI 参数
 │   ├── train.py                      # 统一训练入口，支持 --feature stft|scf
 │   ├── evaluate.py                   # 统一评估入口，支持 --feature stft|scf
 │   ├── precompute_h5.py              # 统一预计算入口，支持 --feature stft|scf
@@ -52,32 +53,41 @@ python <script-or-command>
 │   └── eval_cleaning_audit.py        # 独立清洗盲审抽样与效果评估脚本
 ├── src/
 │   ├── data/
-│   │   ├── cleaning_manifest.py      # DeepCluster 清洗常量、公共校验、清单加载与 IQ 过滤
-│   │   ├── drone_rfa_io.py           # DroneRFa 原始 .mat 数据读取工具
-│   │   ├── h5_dataset.py             # STFT/SCF .h5 数据集通用加载基类与单通道校验
-│   │   ├── splits.py                 # 数据集划分工具
-│   │   ├── stft_clustering.py        # STFT 聚类索引与模型输入预处理
-│   │   ├── deepcluster_export.py     # DeepCluster 人工审核决策与清单汇总
-│   │   ├── deepcluster_review.py     # 样本指纹与复核材料
-│   │   └── deepcluster_visualization.py # DeepCluster t-SNE 与处置图
+│   │   ├── labels.py                 # 类别定义、T 编码与标签解析
+│   │   ├── drone_rfa_io.py           # MAT 读取、RF 选择与 IQ 样本切片
+│   │   ├── h5_schema.py              # H5 格式校验与特征参数读取
+│   │   ├── h5_index.py               # 共享样本索引与跨文件一致性校验
+│   │   ├── h5_dataset.py             # 监督学习 Dataset
+│   │   ├── loader.py                 # DataLoader 构造
+│   │   ├── class_filter.py           # 类别过滤和连续映射
+│   │   └── splits.py                 # 文件级数据划分
+│   ├── cleaning/
+│   │   ├── dataset.py                # 聚类样本预加载与变换
+│   │   ├── clustering.py             # DeepCluster 训练
+│   │   ├── review.py                 # 样本指纹与人工审核
+│   │   ├── export.py                 # 清洗决策与清单导出
+│   │   ├── manifest.py               # 清单读取和样本筛选
+│   │   ├── visualization.py          # t-SNE 与处置图
+│   │   └── audit.py                  # 清洗效果盲审
 │   ├── evaluation/
-│   │   └── cleaning_audit.py         # 清洗盲审抽样与效果评估工具
+│   │   ├── evaluator.py              # 验证与测试循环
+│   │   └── metrics.py                # 分类指标和混淆矩阵
 │   ├── models/
 │   │   ├── __init__.py               # 统一导出两个模型类
 │   │   └── networks.py               # 分类 ResNet-18 与聚类轻量 CNN
 │   ├── preprocess/
+│   │   ├── config.py                 # 预计算参数
+│   │   ├── precompute.py             # MAT 筛选与特征计算调度
+│   │   ├── h5_writer.py              # H5 布局和样本写入
+│   │   ├── normalization.py          # 特征归一化
 │   │   ├── stft.py                   # STFT 频谱图特征生成
 │   │   ├── scf.py                    # 单通道 SCF/FAM 网格生成
 │   │   └── fam.py                    # PyTorch FAM/SCF 计算与默认坐标范围，支持 CPU/CUDA/MPS
 │   ├── training/
 │   │   ├── model_io.py               # 模型权重保存与加载
-│   │   ├── evaluator.py              # 验证/测试循环
-│   │   ├── metrics.py                # 训练评估指标计算
-│   │   ├── deepcluster.py            # 聚类伪标签迭代训练与 NMI 诊断
 │   │   └── trainer.py                # 模型训练循环
 │   └── utils/
 │       ├── logger.py                 # 全局日志与命令记录工具
-│       ├── feature_config.py         # STFT/SCF 特征配置与共享 DataLoader/CLI 工具
 │       ├── device.py                 # 设备选择与随机种子工具
 │       ├── files.py                  # 文件扫描、CSV/JSON 读写与 HDF5 句柄缓存
 │       ├── plot.py                   # 通用频谱、STFT/SCF 与盲审可视化工具
@@ -97,6 +107,14 @@ python <script-or-command>
 `outputs/` 是统一实验输出目录。日志默认写入 `outputs/logs/`，模型权重默认写入 `outputs/models/`，图片默认写入 `outputs/figures/`，指标和混淆矩阵数组默认写入 `outputs/metrics/`。
 
 仓库内代码使用 `src.*` 导入路径。FAM 相关实现位于 `src.preprocess`，绘图和 H5 导图工具位于 `src.utils`。
+
+## H5 数据兼容性
+
+默认目录和模型名中的 `16class` 沿用历史命名。监督学习默认包含 16 类无人机和背景，共 17 类。
+
+监督训练、评估和 DeepCluster 在构建索引时检查所用文件的 RF 模式、IQ 切片长度、特征尺寸和计算参数。STFT 比较 FFT、窗长和步长。SCF 还比较分段、FAM 参数、坐标轴、动态范围及归一化方式。请分目录存放不同配置。PNG 导出按文件校验。
+
+旧 H5 缺少 `rf_mode` 时，根据非背景文件的 S 编码和实际通道推断。背景文件可与两种模式搭配。缺失输出尺寸时使用矩阵形状。缺少 `source_sample_idx` 的文件仍可用于监督学习，聚类和清洗导出需要原始样本编号。若缺少实际通道、无法确定关键计算参数或仍为旧版双通道格式，请重新预计算。读取时不会修改原文件。
 
 ## 常用命令
 
@@ -158,14 +176,14 @@ H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM �
 
 ### DeepCluster 独立图传清洗
 
-从随机初始化的 CNN 开始，交替执行全量编码、L2 归一化、KMeans 伪标签和分类训练。默认处理低质量的 10 类 `4,6,8,10,11,12,13,14,15,16`，不使用机型标签训练。
+从随机初始化的 CNN 开始，交替执行全量编码、L2 归一化、KMeans 伪标签和分类训练。默认处理低质量的 11 类 `1,4,6,8,10,11,12,13,14,15,16`，不使用机型标签训练。
 
 ```bash
 ~/Desktop/venv/bin/python scripts/train_stft_deepcluster.py \
   --data-dir <原始clean-H5目录> --work-dir outputs/stft_deepcluster --device mps
 ```
 
-默认 K=32、20轮聚类反馈，每轮伪标签训练一个 epoch；可分别用 `--n-clusters 16`、`--n-clusters 64` 做对照。每轮重置分类头、按簇均衡抽样，最终更新后重新聚类。CNN 不包含 decoder，也不使用重建误差阈值。
+默认 K=32、20 轮聚类反馈，每轮伪标签训练 3 个 epoch（`--inner-epochs 3`）。可分别用 `--n-clusters 16`、`--n-clusters 64` 做对照。每轮重置分类头、按簇均衡抽样，最终更新后重新聚类。CNN 不包含 decoder，也不使用重建误差阈值。
 
 训练固定执行 `--epochs` 指定的轮数，默认20轮。history 和日志保留轮间 `reassignment_nmi` 作为诊断指标，不参与停止决策。训练结束后重新编码、聚类，最终聚类种子为 `seed + epochs`；checkpoint 与训练报告的 `training_summary` 记录 `epochs_requested` 和 `epochs_completed`。
 

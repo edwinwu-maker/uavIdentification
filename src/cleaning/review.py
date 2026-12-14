@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from src.data.cleaning_manifest import (
+from src.cleaning.manifest import (
     MANUAL_LABELS,
     SOURCE_IDENTITY_FIELDS,
     parse_manual_label,
@@ -23,15 +23,15 @@ from src.utils.plot import StftReviewPlotter, import_pyplot
 if TYPE_CHECKING:
     from logging import Logger
 
-    from src.data.stft_clustering import StftClusterSample
-    from src.training.deepcluster import DeepClusterResult
+    from src.data.h5_index import H5Sample
+    from src.cleaning.clustering import DeepClusterResult
 
 PREPROCESSING = {"input_size": 256, "clip_range": [-5.0, 5.0], "scale_divisor": 5.0}
 SHEET_ROLES = ("center", "boundary", "random")
 SHEET_COLS = 4
 
 
-def stft_sample_to_identity(sample: StftClusterSample) -> dict[str, str | int]:
+def stft_sample_to_identity(sample: H5Sample) -> dict[str, str | int]:
     """提取用于审核复用和数据指纹的来源身份。"""
     return {
         "source_file": Path(sample.path).name,
@@ -70,7 +70,7 @@ def validate_sample_review_row(row: Mapping[str, object], *, context: str = "") 
 
 
 def compute_dataset_fingerprint(
-    samples: Sequence[StftClusterSample],
+    samples: Sequence[H5Sample],
     logger: Logger | None = None,
 ) -> tuple[str, dict[str, object]]:
     """计算源文件内容与有序样本身份的联合 SHA-256 指纹。"""
@@ -181,7 +181,7 @@ def _select_review_samples(
 
 def write_deepcluster_review(
     work_dir: str | Path,
-    samples: Sequence[StftClusterSample],
+    samples: Sequence[H5Sample],
     result: DeepClusterResult,
     *,
     fingerprint: str,
@@ -226,7 +226,7 @@ def write_deepcluster_review(
     for stale_sheet in sheet_dir.glob("cluster_*.png"):
         stale_sheet.unlink()
 
-    sheet_entries: dict[int, dict[str, list[tuple[StftClusterSample, str, float]]]] = {
+    sheet_entries: dict[int, dict[str, list[tuple[H5Sample, str, float]]]] = {
         cid: defaultdict(list) for cid in sorted(counts)
     }
     sheet_paths: dict[int, str] = {}

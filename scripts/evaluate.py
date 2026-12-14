@@ -19,22 +19,19 @@ import numpy as np
 import torch.nn as nn
 from sklearn.metrics import confusion_matrix
 
-from src.data.class_filter import RemappedSubset, add_exclusion_suffix, build_class_mapping
-from src.data.drone_rfa_io import NUM_ORIGINAL_CLASSES
+from scripts.common import add_common_train_eval_args, resolve_common_feature_paths
+from src.data.class_filter import RemappedSubset, build_class_mapping
+from src.data.h5_dataset import load_feature_dataset
+from src.data.labels import NUM_ORIGINAL_CLASSES
+from src.data.loader import build_dataloader
 from src.data.splits import load_test_subset
+from src.evaluation.evaluator import evaluate
+from src.evaluation.metrics import compute_metrics, save_confusion_matrix_image
 from src.models import DroneRFaResNet18
-from src.training.evaluator import evaluate
-from src.training.metrics import compute_metrics, save_confusion_matrix_image
 from src.training.model_io import load_model
 from src.utils.device import setup_device
-from src.utils.feature_config import (
-    add_common_train_eval_args,
-    build_dataloader,
-    get_feature_config,
-    resolve_common_feature_paths,
-)
 from src.utils.logger import log_current_command, logger
-from src.utils.paths import figures_dir, metrics_dir
+from src.utils.paths import add_exclusion_suffix, feature_paths, figures_dir, metrics_dir
 
 BATCH_SIZE = 64
 
@@ -61,12 +58,11 @@ def main() -> None:
     if not Path(args.split_manifest).is_file():
         raise FileNotFoundError(f"Split manifest does not exist: {args.split_manifest}")
 
-    config = get_feature_config(args.feature)
     device = setup_device(args.device, logger)
-    dataset = config.dataset_class(args.data_dir)
+    dataset = load_feature_dataset(args.feature, args.data_dir)
     try:
         logger.info("Loaded %d %s samples from %d .h5 files in %s",
-                    len(dataset), config.name, len({s[0] for s in dataset.index}), args.data_dir)
+                    len(dataset), args.feature, len({s.path for s in dataset.index}), args.data_dir)
 
         test_ds = load_test_subset(dataset, manifest_path=args.split_manifest)
         mapping = build_class_mapping(NUM_ORIGINAL_CLASSES, args.exclude_labels)
@@ -74,7 +70,7 @@ def main() -> None:
         logger.info("Class mapping (model -> original): %s", mapping.original_labels)
         logger.info(
             "Loaded test split from %s: %d files, %d samples",
-            args.split_manifest, len({dataset.index[i][0] for i in test_ds.indices}), len(test_ds),
+            args.split_manifest, len({dataset.index[i].path for i in test_ds.indices}), len(test_ds),
         )
 
         test_loader = build_dataloader(
@@ -90,14 +86,14 @@ def main() -> None:
         metrics = compute_metrics(preds, labels)
         logger.info("=" * 55)
         logger.info("%s Test Results: Acc=%.4f | Prec=%.4f | Rec=%.4f | F1=%.4f | Loss=%.4f",
-                    config.name.upper(), metrics["accuracy"], metrics["precision"],
+                    args.feature.upper(), metrics["accuracy"], metrics["precision"],
                     metrics["recall"], metrics["f1"], test_loss)
         logger.info("=" * 55)
 
         cm = confusion_matrix(labels, preds, labels=range(mapping.num_classes))
         metric_path = metrics_dir()
         metric_path.mkdir(parents=True, exist_ok=True)
-        cm_path = Path(add_exclusion_suffix(metric_path / config.cm_array_name, args.exclude_labels))
+        cm_path = Path(add_exclusion_suffix(metric_path / feature_paths(args.feature).cm_array_name, args.exclude_labels))
         np.save(cm_path, cm)
         logger.info("Confusion matrix saved to %s", cm_path)
 

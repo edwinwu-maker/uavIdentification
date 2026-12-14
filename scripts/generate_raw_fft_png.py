@@ -22,12 +22,12 @@ from tqdm import tqdm
 
 from src.data.drone_rfa_io import (
     count_iq_samples,
-    parse_label,
     read_iq_samples,
     rf_channels_from_filename,
     select_mat_files,
     signal_code_from_filename,
 )
+from src.data.labels import parse_label
 from src.preprocess.stft import DEFAULT_SAMPLE_LENGTH as SAMPLE_LENGTH, DEFAULT_SAMPLE_RATE as FS
 from src.utils.device import default_device
 from src.utils.logger import log_current_command, logger

@@ -19,9 +19,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from src.data.cleaning_manifest import validate_separate_dirs
-from src.data.deepcluster_export import build_reviewed_deepcluster_manifest, resolve_deepcluster_decisions
-from src.data.deepcluster_visualization import read_deepcluster_tsne, write_deepcluster_decision_plot
+from src.cleaning.export import build_reviewed_deepcluster_manifest, resolve_deepcluster_decisions
+from src.cleaning.manifest import validate_separate_dirs
+from src.cleaning.visualization import read_deepcluster_tsne, write_deepcluster_decision_plot
 from src.utils.files import compute_file_sha256, read_csv_records, write_csv, write_json
 from src.utils.logger import log_current_command, logger
 

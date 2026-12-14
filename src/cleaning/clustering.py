@@ -14,7 +14,7 @@ from sklearn.cluster import KMeans
 from sklearn.metrics import normalized_mutual_info_score
 from tqdm import tqdm
 
-from src.data.stft_clustering import apply_rgb_lut
+from src.cleaning.dataset import apply_rgb_lut
 from src.models import StftCNN
 
 

@@ -14,7 +14,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from src.evaluation.cleaning_audit import (
+from src.cleaning.audit import (
     DEFAULT_AUDIT_LABELS,
     DEFAULT_AUDIT_RF_CHANNELS,
     evaluate_cleaning_audit,

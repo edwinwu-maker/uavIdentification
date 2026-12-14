@@ -18,18 +18,15 @@ sys.path.insert(0, str(REPO_ROOT))
 import torch
 import torch.nn as nn
 
+from scripts.common import add_common_train_eval_args, resolve_common_feature_paths
 from src.data.class_filter import RemappedSubset, build_class_mapping
-from src.data.drone_rfa_io import NUM_ORIGINAL_CLASSES
+from src.data.h5_dataset import load_feature_dataset
+from src.data.labels import NUM_ORIGINAL_CLASSES
+from src.data.loader import build_dataloader
 from src.data.splits import prepare_training_split
 from src.models import DroneRFaResNet18
 from src.training.trainer import train_model
 from src.utils.device import setup_device
-from src.utils.feature_config import (
-    add_common_train_eval_args,
-    build_dataloader,
-    get_feature_config,
-    resolve_common_feature_paths,
-)
 from src.utils.logger import log_current_command, logger
 
 BATCH_SIZE = 64
@@ -56,13 +53,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     log_current_command(logger)
-    config = get_feature_config(args.feature)
     device = setup_device(args.device, logger)
 
-    dataset = config.dataset_class(args.data_dir)
+    dataset = load_feature_dataset(args.feature, args.data_dir)
     try:
         logger.info("Loaded %d %s samples from %d .h5 files in %s",
-                    len(dataset), config.name, len({s[0] for s in dataset.index}), args.data_dir)
+                    len(dataset), args.feature, len({s.path for s in dataset.index}), args.data_dir)
 
         manifest_exists = Path(args.split_manifest).is_file()
         train_ds, val_ds, test_ds = prepare_training_split(
@@ -79,7 +75,7 @@ def main() -> None:
         logger.info("Class mapping (model -> original): %s", mapping.original_labels)
         logger.info("Split manifest %s: %s", "reused" if manifest_exists else "created", args.split_manifest)
         logger.info("Split - train: %d, val: %d, test: %d", len(train_ds), len(val_ds), len(test_ds))
-        file_counts = [len({dataset.index[i][0] for i in ds.indices}) for ds in (train_ds, val_ds, test_ds)]
+        file_counts = [len({dataset.index[i].path for i in ds.indices}) for ds in (train_ds, val_ds, test_ds)]
         logger.info("Selected %d files - train: %d, val: %d, test: %d", sum(file_counts), *file_counts)
 
         train_loader = build_dataloader(

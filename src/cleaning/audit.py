@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.data.cleaning_manifest import (
+from src.cleaning.manifest import (
     DECISIONS,
     MANUAL_LABELS,
     REQUIRED_MANIFEST_COLUMNS,
@@ -18,13 +18,13 @@ from src.data.cleaning_manifest import (
     physical_sample_key,
     validate_separate_dirs,
 )
-from src.data.deepcluster_review import make_review_id
-from src.data.drone_rfa_io import RESEARCH_LABELS
-from src.data.stft_clustering import scan_clean_stft_h5
+from src.cleaning.dataset import scan_clean_stft_h5
+from src.cleaning.review import make_review_id
+from src.data.labels import DEFAULT_CLEANING_LABELS, UAV_LABELS
 from src.utils.files import H5FileHandleCache, compute_file_sha256, write_csv, write_json
 from src.utils.plot import StftReviewPlotter
 
-DEFAULT_AUDIT_LABELS = (1, 4, 6, 8, 10, 11, 12, 13, 14, 15, 16)
+DEFAULT_AUDIT_LABELS = DEFAULT_CLEANING_LABELS
 DEFAULT_AUDIT_RF_CHANNELS = (0, 1)
 AUDIT_CSV_FIELDS = (
     "display_id",
@@ -68,7 +68,7 @@ def sample_cleaning_audit_set(
     if per_stratum <= 0:
         raise ValueError("per_stratum must be positive")
     label_list = sorted({int(label) for label in labels})
-    if not label_list or any(label == 0 or label not in RESEARCH_LABELS for label in label_list):
+    if not label_list or any(label not in UAV_LABELS for label in label_list):
         raise ValueError(f"labels must be non-empty UAV research labels (1..16), got {label_list}")
     channel_list = sorted({int(ch) for ch in rf_channels})
     if not channel_list or not set(channel_list).issubset({0, 1}):

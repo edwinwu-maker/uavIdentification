@@ -1,17 +1,15 @@
-"""DeepCluster 清洗常量、公共 CSV/身份校验工具，以及清洗清单加载与 IQ 选择读取。"""
+"""DeepCluster 清洗常量、公共 CSV/身份校验工具，以及清洗清单加载与样本筛选。"""
 
 from __future__ import annotations
 
 import csv
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-import h5py
-import numpy as np
-
-from src.data.drone_rfa_io import parse_label, read_iq_samples, rf_channels_from_filename
+from src.data.drone_rfa_io import rf_channels_from_filename
+from src.data.labels import parse_label
 from src.utils.files import compute_file_sha256
 
 # 来源身份字段，顺序固定；不含 cluster_id，避免重聚类后影响逐样本审核复用。
@@ -231,40 +229,3 @@ def load_cleaning_manifest(manifest_path: str | Path, *, rf_mode: str = "normal"
         file_labels=file_labels,
         decision_counts={action: int(decision_counts[action]) for action in sorted(DECISIONS)},
     )
-
-
-def read_selected_iq_samples(
-    h5_file: h5py.File,
-    *,
-    rf_channel: int,
-    sample_length: int,
-    sample_indices: Sequence[int],
-) -> np.ndarray:
-    """仅读取指定严格递增 sample_indices 的 IQ 片段，合并连续区间以减少 HDF5 切片。"""
-    if not sample_indices:
-        raise ValueError("sample_indices must be non-empty")
-    indices = [int(idx) for idx in sample_indices]
-    if indices[0] < 0 or any(curr <= prev for prev, curr in zip(indices, indices[1:])):
-        raise ValueError(f"sample_indices must be strictly increasing non-negative ints: {indices}")
-
-    runs: list[tuple[int, int]] = []
-    run_start, run_end = indices[0], indices[0] + 1
-    for idx in indices[1:]:
-        if idx == run_end:
-            run_end += 1
-        else:
-            runs.append((run_start, run_end))
-            run_start, run_end = idx, idx + 1
-    runs.append((run_start, run_end))
-
-    chunks = [
-        read_iq_samples(
-            h5_file,
-            rf_channel=rf_channel,
-            sample_length=sample_length,
-            start_sample_idx=start,
-            end_sample_idx=end,
-        )
-        for start, end in runs
-    ]
-    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)

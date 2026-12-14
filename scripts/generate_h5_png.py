@@ -19,12 +19,11 @@ sys.path.insert(0, str(REPO_ROOT))
 import h5py
 import tqdm
 
-from src.data.h5_dataset import validate_h5_feature_file
+from src.data.h5_schema import read_h5_metadata
 from src.preprocess.stft import DEFAULT_HOP_LENGTH, DEFAULT_N_FFT, DEFAULT_SAMPLE_LENGTH, DEFAULT_SAMPLE_RATE
-from src.utils.feature_config import get_feature_config
 from src.utils.files import list_files_by_suffix
 from src.utils.logger import log_current_command, logger
-from src.utils.paths import build_sample_png_path
+from src.utils.paths import build_sample_png_path, default_h5_dir
 from src.utils.plot import ScfSamplePlotter, StftSamplePlotter, stft_plot_axes
 
 
@@ -55,8 +54,9 @@ def process_one_h5(h5_path: str, save_root: str, *, feature: str) -> None:
 
     logger.info("Processing: %s", h5_name)
     with h5py.File(h5_path, "r") as h5f:
-        num_samples, _ = validate_h5_feature_file(h5f, feature)
-        data_ds, labels, rf_channels = h5f[feature], h5f["labels"], h5f["rf_channel"]
+        meta = read_h5_metadata(h5f, feature)
+        num_samples = len(meta.labels)
+        data_ds, labels, rf_channels = h5f[feature], meta.labels, meta.rf_channels
         with _make_plotter(h5f, feature) as plotter:
             for i in tqdm.tqdm(range(num_samples), total=num_samples, desc=f"  {h5_name}"):
                 rf_channel = int(rf_channels[i])
@@ -84,7 +84,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Output PNG directory (default: sibling <feature>_png next to --h5-dir)")
     args = parser.parse_args(argv)
     if args.h5_dir is None:
-        args.h5_dir = get_feature_config(args.feature).default_data_dir
+        args.h5_dir = default_h5_dir(args.feature)
     return args
 
 

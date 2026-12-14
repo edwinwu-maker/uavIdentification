@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 import h5py
@@ -12,59 +11,13 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from src.data.drone_rfa_io import NON_RESEARCH_CLASS_CODES, RESEARCH_LABELS
-from src.data.h5_dataset import validate_h5_feature_file
+from src.data.h5_index import H5Sample, build_h5_index
 from src.preprocess.stft import clip_scale_and_pool_stft
 
-REQUIRED_SAMPLE_DATASETS = ("stft", "labels", "source_sample_idx", "rf_channel")
 
-
-@dataclass(frozen=True)
-class StftClusterSample:
-    """不可变的单个 clean STFT 样本索引。"""
-
-    path: str
-    row_idx: int
-    label: int
-    rf_channel: int
-    source_sample_idx: int
-
-
-def scan_clean_stft_h5(data_dir: str) -> list[StftClusterSample]:
-    """索引 T0001-T10000 的 clean STFT，排除背景及飞控器。"""
-    root = Path(data_dir).expanduser()
-    if not root.is_dir():
-        raise FileNotFoundError(f"STFT H5 directory does not exist: {root}")
-
-    samples: list[StftClusterSample] = []
-    for path in sorted(root.glob("*.h5")):
-        if path.stem.split("_")[0] in NON_RESEARCH_CLASS_CODES:
-            continue
-        with h5py.File(path, "r") as h5f:
-            missing = [name for name in REQUIRED_SAMPLE_DATASETS if name not in h5f]
-            if missing:
-                raise ValueError(f"Missing datasets {missing} in {path}")
-            count, _ = validate_h5_feature_file(
-                h5f, "stft", dataset_name="STFT", expected_spatial_shape=(1024, 1024)
-            )
-            for name in ("labels", "source_sample_idx"):
-                if h5f[name].shape[:1] != (count,):
-                    raise ValueError(f"Dataset '{name}' has invalid length in {path}")
-
-            labels = h5f["labels"][:]
-            rf_channels = h5f["rf_channel"][:]
-            source_indices = h5f["source_sample_idx"][:]
-            invalid_labels = sorted({int(v) for v in labels if not 0 <= int(v) <= 16})
-            if invalid_labels:
-                raise ValueError(f"Invalid DroneRFa labels {invalid_labels} in {path}")
-
-            resolved_path = str(path.resolve())
-            for row_idx, raw_label in enumerate(labels):
-                label = int(raw_label)
-                if label != 0 and label in RESEARCH_LABELS:
-                    samples.append(StftClusterSample(
-                        resolved_path, row_idx, label, int(rf_channels[row_idx]), int(source_indices[row_idx])
-                    ))
+def scan_clean_stft_h5(data_dir: str) -> list[H5Sample]:
+    root = Path(data_dir).expanduser().resolve()
+    samples = build_h5_index(root, "stft", clustering=True)
     if not samples:
         raise ValueError(f"No clean T0001-T10000 STFT samples found in {root}")
     return samples
@@ -103,7 +56,7 @@ def _read_h5_rows(dataset: h5py.Dataset, row_indices: list[int]) -> np.ndarray:
 
 
 def preload_pooled_stft(
-    samples: Sequence[StftClusterSample],
+    samples: Sequence[H5Sample],
     *,
     output_size: int = 256,
     device: torch.device | str | None = None,

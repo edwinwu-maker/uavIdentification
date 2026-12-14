@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 from torchvision.models import resnet18
 
-from src.data.drone_rfa_io import RESEARCH_LABELS
+from src.data.labels import RESEARCH_LABELS
 
 NUM_CLASSES = len(RESEARCH_LABELS)
 
