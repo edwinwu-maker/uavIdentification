@@ -21,10 +21,12 @@ def build_sample_png_path(
     drone_code: str,
     name_no_extension: str,
     sample_idx: int,
-    rf_channel: int,
+    rf_channel: int | tuple[int, int],
 ) -> str:
-    """构造 H5 导图路径：<save_root>/<drone_code>/<stem>_RF<ch>_sample_<idx:04d>.png。"""
-    return os.path.join(save_root, drone_code, f"{name_no_extension}_RF{rf_channel}_sample_{sample_idx:04d}.png")
+    """双通道对比图在文件名中同时标出 RF0 和 RF1。"""
+    channels = (rf_channel,) if isinstance(rf_channel, int) else rf_channel
+    rf_name = "_".join(f"RF{ch}" for ch in channels)
+    return os.path.join(save_root, drone_code, f"{name_no_extension}_{rf_name}_sample_{sample_idx:04d}.png")
 
 
 def project_root() -> Path:

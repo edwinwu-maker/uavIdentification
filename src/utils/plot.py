@@ -82,8 +82,8 @@ class _ReusableFigurePlotter:
         self.close()
 
 
-class _SingleChannelImagePlotter(_ReusableFigurePlotter):
-    """复用单个画布批量保存单通道二维特征图，避免重复建图与双重布局渲染。"""
+class _FeatureImagePlotter(_ReusableFigurePlotter):
+    """复用单个画布批量保存单通道特征或双通道对比图，避免重复建图与双重布局渲染。"""
 
     def __init__(
         self,
@@ -94,6 +94,7 @@ class _SingleChannelImagePlotter(_ReusableFigurePlotter):
         ylabel: str,
         colorbar_label: str,
         dpi: int = 150,
+        dual: bool = False,
         transpose: bool = False,
         vmin: float | None = None,
         vmax: float | None = None,
@@ -105,22 +106,25 @@ class _SingleChannelImagePlotter(_ReusableFigurePlotter):
 
         left, right, top, bottom = margins
         # 用固定边距替代 constrained_layout 与 bbox_inches="tight"，避免每帧双重布局渲染。
-        self._fig, self._ax = self._plt.subplots(1, 1, figsize=figsize)
-        self._fig.subplots_adjust(left=left, right=right, top=top, bottom=bottom)
-        self._image = self._ax.imshow(
-            np.zeros((2, 2), dtype=np.float32),
-            origin="lower",
-            aspect="auto",
-            extent=extent,
-            cmap="jet",
-            vmin=vmin,
-            vmax=vmax,
-        )
-        self._title = self._ax.set_title("", fontsize=12)
-        self._ax.set_xlabel(xlabel, fontsize=10)
-        self._ax.set_ylabel(ylabel, fontsize=10)
-        self._colorbar = self._fig.colorbar(self._image, ax=self._ax, shrink=0.92, pad=0.02)
-        self._colorbar.set_label(colorbar_label, fontsize=9)
+        rows = 2 if dual else 1
+        size = (figsize[0], figsize[1] * rows)
+        self._fig, axes = self._plt.subplots(rows, 1, figsize=size, squeeze=False, sharex=dual)
+        self._fig.subplots_adjust(left=left, right=right, top=top, bottom=bottom / rows)
+        self._images = []
+        for channel, ax in enumerate(axes[:, 0]):
+            image = ax.imshow(
+                np.zeros((2, 2), dtype=np.float32),
+                origin="lower", aspect="auto", extent=extent, cmap="jet", vmin=vmin, vmax=vmax,
+            )
+            self._images.append(image)
+            if dual:
+                ax.set_title(f"RF{channel}", fontsize=12)
+            if channel == rows - 1:
+                ax.set_xlabel(xlabel, fontsize=10)
+            ax.set_ylabel(ylabel, fontsize=10)
+            colorbar = self._fig.colorbar(image, ax=ax, shrink=0.92, pad=0.02)
+            colorbar.set_label(colorbar_label, fontsize=9)
+        self._title = self._fig.suptitle("", fontsize=14) if dual else axes[0, 0].set_title("", fontsize=12)
 
     def save(
         self,
@@ -132,17 +136,19 @@ class _SingleChannelImagePlotter(_ReusableFigurePlotter):
         """更新数据、色阶与标题后保存 PNG；异常向调用方传播。"""
         self._ensure_open()
 
-        raw = sample[0] if sample.ndim == 3 else sample
-        data = raw.T if self._transpose else raw
-        self._image.set_data(data)
-        if not self._fixed_scale:
-            # 未锁定色阶时每张图独立自适应，保持与单次绘图一致。
-            self._image.autoscale()
+        channels = sample[None] if sample.ndim == 2 else sample
+        if channels.ndim != 3 or channels.shape[0] != len(self._images):
+            raise ValueError(f"Expected {len(self._images)} feature maps, got {sample.shape}")
+        for image, raw in zip(self._images, channels):
+            image.set_data(raw.T if self._transpose else raw)
+            if not self._fixed_scale:
+                # 每路单独更新色阶，避免另一通道或上一帧的范围掩盖细节。
+                image.autoscale()
         self._title.set_text(title)
         self._save_figure(save_path)
 
 
-class StftReviewPlotter(_SingleChannelImagePlotter):
+class StftReviewPlotter(_FeatureImagePlotter):
     """复用单个画布批量保存仅含审核编号的盲审 STFT PNG（固定 [-3, 3] z-score 色阶）。"""
 
     def __init__(self, *, dpi: int = 120) -> None:
@@ -159,29 +165,29 @@ class StftReviewPlotter(_SingleChannelImagePlotter):
         )
 
 
-class StftSamplePlotter(_SingleChannelImagePlotter):
-    """复用单个画布批量保存 z-score STFT 频谱图（输入 Hz/s 网格与 (1, H, W) 样本）。"""
+class StftSamplePlotter(_FeatureImagePlotter):
+    """复用单个画布批量保存 z-score STFT 频谱图（输入 Hz/s 网格与 (C, H, W) 样本）。"""
 
-    def __init__(self, freqs: np.ndarray, times: np.ndarray, *, dpi: int = 150) -> None:
+    def __init__(self, freqs: np.ndarray, times: np.ndarray, *, dual: bool = False, dpi: int = 150) -> None:
         x0, x1 = _uniform_axis_bounds(freqs / 1e6)
         y0, y1 = _uniform_axis_bounds(times * 1e3)
         super().__init__(
             figsize=(14, 5), extent=[x0, x1, y0, y1], xlabel="Frequency (MHz)",
             ylabel="Time (ms)", colorbar_label="Normalized Power (z-score)",
-            dpi=dpi, transpose=True, margins=(0.06, 0.96, 0.92, 0.12),
+            dpi=dpi, dual=dual, transpose=True, margins=(0.06, 0.96, 0.92, 0.12),
         )
 
 
-class ScfSamplePlotter(_SingleChannelImagePlotter):
+class ScfSamplePlotter(_FeatureImagePlotter):
     """复用单个画布批量保存归一化 SCF/FAM 特征图。"""
 
-    def __init__(self, f_axis: np.ndarray, alpha_axis: np.ndarray, *, dpi: int = 150) -> None:
+    def __init__(self, f_axis: np.ndarray, alpha_axis: np.ndarray, *, dual: bool = False, dpi: int = 150) -> None:
         x0, x1 = _uniform_axis_bounds(f_axis)
         y0, y1 = _uniform_axis_bounds(alpha_axis)
         super().__init__(
             figsize=(12, 5), extent=[x0, x1, y0, y1], xlabel="f (cycles/sample)",
             ylabel="alpha (cycles/sample)", colorbar_label="normalized |SCF|",
-            dpi=dpi, transpose=False,
+            dpi=dpi, dual=dual, transpose=False,
         )
 
 

@@ -1,4 +1,4 @@
-"""单通道 H5 的元数据读取与校验，不加载特征矩阵。"""
+"""特征 H5 的元数据读取与校验，不加载特征矩阵。"""
 
 from dataclasses import dataclass
 
@@ -17,22 +17,26 @@ class H5Metadata:
     rf_mode: str | None
 
 
-def read_h5_metadata(h5f: h5py.File, feature: str, *, require_indices: bool = False) -> H5Metadata:
+def read_h5_metadata(
+    h5f: h5py.File, feature: str, *, require_indices: bool = False, allow_dual: bool = False,
+) -> H5Metadata:
     path = h5f.filename
     if feature not in h5f:
         raise ValueError(f"Missing feature '{feature}' in {path}")
     shape = h5f[feature].shape
-    if len(shape) != 4 or shape[1] != 1:
-        raise ValueError(f"Expected (N, 1, H, W), got {shape} in {path}")
+    allowed = (1, 2) if allow_dual else (1,)
+    if len(shape) != 4 or shape[1] not in allowed:
+        raise ValueError(f"Expected (N, C, H, W) with C in {allowed}, got {shape} in {path}")
+    dual = shape[1] == 2
 
-    def vector(key: str) -> np.ndarray:
-        if key not in h5f or h5f[key].shape != (shape[0],) or h5f[key].dtype.kind not in "iu":
-            raise ValueError(f"Missing or invalid integer vector '{key}' in {path}")
+    def integer_data(key: str, expected: tuple[int, ...] = (shape[0],)) -> np.ndarray:
+        if key not in h5f or h5f[key].shape != expected or h5f[key].dtype.kind not in "iu":
+            raise ValueError(f"Missing or invalid integer data '{key}', expected shape {expected} in {path}")
         return h5f[key][:]
 
-    labels = vector("labels")
-    channels = vector("rf_channel")
-    indices = vector("source_sample_idx") if require_indices or "source_sample_idx" in h5f else None
+    labels = integer_data("labels")
+    channels = integer_data("rf_channel", shape[:2] if dual else (shape[0],))
+    indices = integer_data("source_sample_idx") if dual or require_indices or "source_sample_idx" in h5f else None
     if indices is not None and np.any(indices < 0):
         raise ValueError(f"Negative source_sample_idx in {path}")
     try:
@@ -47,10 +51,15 @@ def read_h5_metadata(h5f: h5py.File, feature: str, *, require_indices: bool = Fa
     mode = h5f.attrs.get("rf_mode")
     if isinstance(mode, bytes):
         mode = mode.decode("utf-8")
-    if mode not in (None, "normal", "reverse"):
+    if dual:
+        if mode != "dual" or not np.all(channels == (0, 1)):
+            raise ValueError(f"Expected rf_mode=dual and RF0, RF1 in that order in {path}")
+        if np.unique(indices).size != shape[0]:
+            raise ValueError(f"Duplicate source_sample_idx in {path}")
+    elif mode not in (None, "normal", "reverse"):
         raise ValueError(f"Invalid rf_mode={mode!r} in {path}")
     # 背景样本的物理通道不随模式变化，不能用于推断目录的 RF 模式。
-    if label == BACKGROUND_LABEL:
+    elif label == BACKGROUND_LABEL:
         mode = None
     elif channels.size:
         (normal,) = rf_channels_from_filename(path)
