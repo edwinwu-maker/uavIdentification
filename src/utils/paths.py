@@ -9,11 +9,13 @@ def build_raw_sample_png_path(
     *,
     filename: str,
     sample_idx: int,
-    rf_channel: int,
+    rf_channel: int | tuple[int, int],
 ) -> Path:
     """构造 raw 导图路径：<save_root>/<类别>/<源文件名>/<stem>_RF<ch>_sample_<idx:04d>.png。"""
     stem = Path(filename).stem
-    return save_root / stem.split("_")[0] / stem / f"{stem}_RF{rf_channel}_sample_{sample_idx:04d}.png"
+    channels = (rf_channel,) if isinstance(rf_channel, int) else rf_channel
+    rf_name = "_".join(f"RF{ch}" for ch in channels)
+    return save_root / stem.split("_")[0] / stem / f"{stem}_{rf_name}_sample_{sample_idx:04d}.png"
 
 
 def build_sample_png_path(

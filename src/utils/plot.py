@@ -665,27 +665,47 @@ class ScfSamplePlotter(_FeatureImagePlotter):
 
 
 class FftSpectrumPlotter(_ReusableFigurePlotter):
-    """复用单个画布批量保存基带物理频率（MHz）FFT 频谱图。"""
+    """复用单个画布批量保存基带物理频率（MHz）单通道或双通道对比 FFT 频谱图。"""
 
-    def __init__(self, *, sample_rate: float = 100e6, dpi: int = 150) -> None:
+    def __init__(self, *, sample_rate: float = 100e6, dual: bool = False, dpi: int = 150) -> None:
         if sample_rate <= 0:
             raise ValueError(f"sample_rate must be positive, got {sample_rate}")
         super().__init__(dpi=dpi)
+        self._dual = dual
+        rows = 2 if dual else 1
         half_bw_mhz = (sample_rate / 2.0) / 1e6
-        self._fig, self._ax = self._plt.subplots(1, 1, figsize=(14, 5))
-        self._fig.subplots_adjust(left=0.07, right=0.98, top=0.91, bottom=0.12)
-        (self._line,) = self._ax.plot([], [], linewidth=0.6, color="#9400d3")
-        self._title = self._ax.set_title("", fontsize=12)
-        self._ax.set_xlabel("Frequency (MHz)", fontsize=10)
-        self._ax.set_ylabel("Magnitude (dB)", fontsize=10)
-        self._ax.set_xlim(-half_bw_mhz, half_bw_mhz)
-        self._ax.grid(alpha=0.3)
+        self._fig, axes = self._plt.subplots(rows, 1, figsize=(14, 5 * rows), squeeze=False, sharex=dual)
+        self._axes = list(axes[:, 0])
+        self._fig.subplots_adjust(left=0.07, right=0.98, top=0.92 if dual else 0.91, bottom=0.12 / rows)
+        self._lines = []
+        for channel, ax in enumerate(self._axes):
+            (line,) = ax.plot([], [], linewidth=0.6, color="#9400d3")
+            self._lines.append(line)
+            if dual:
+                ax.set_title(f"RF{channel}", fontsize=12)
+            if channel == rows - 1:
+                ax.set_xlabel("Frequency (MHz)", fontsize=10)
+            ax.set_ylabel("Magnitude (dB)", fontsize=10)
+            ax.set_xlim(-half_bw_mhz, half_bw_mhz)
+            ax.grid(alpha=0.3)
+        self._title = self._fig.suptitle("", fontsize=14) if dual else self._axes[0].set_title("", fontsize=12)
 
-    def save(self, freqs_mhz: np.ndarray, mag_db: np.ndarray, save_path: str | Path, *, title: str) -> None:
-        """更新频率/幅度曲线与标题后保存 PNG。"""
+    @property
+    def dual(self) -> bool:
+        return self._dual
+
+    def save(self, freqs_mhz: np.ndarray, mag_db, save_path: str | Path, *, title: str) -> None:
+        """更新频率/幅度曲线与标题后保存 PNG；dual=True 时 mag_db 需提供 RF0/RF1 两路曲线。"""
         self._ensure_open()
-        self._line.set_data(freqs_mhz, mag_db)
-        self._ax.relim()
-        self._ax.autoscale_view(scalex=False, scaley=True)
+        if self._dual:
+            if len(mag_db) != 2:
+                raise ValueError(f"Expected 2 magnitude arrays in dual mode, got {len(mag_db)}")
+            mags = (mag_db[0], mag_db[1])
+        else:
+            mags = (mag_db,)
+        for ax, line, mag in zip(self._axes, self._lines, mags):
+            line.set_data(freqs_mhz, mag)
+            ax.relim()
+            ax.autoscale_view(scalex=False, scaley=True)
         self._title.set_text(title)
         self._save_figure(save_path)
