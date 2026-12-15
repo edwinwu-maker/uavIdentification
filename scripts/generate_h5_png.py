@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import os
 import sys
 from pathlib import Path
@@ -31,26 +32,67 @@ from src.utils.paths import build_sample_png_path, default_h5_dir
 from src.utils.plot import ScfSamplePlotter, StftSamplePlotter, stft_plot_axes
 
 
-def _make_plotter(h5f: h5py.File, feature: str, *, dual: bool):
+def _stft_axis_params(h5f: h5py.File) -> tuple[int, int, int, int, int]:
+    ds = h5f["stft"]
+    sample_length = int(h5f.attrs.get("sample_length", DEFAULT_SAMPLE_LENGTH))
+    n_fft = int(h5f.attrs.get("n_fft", DEFAULT_N_FFT))
+    hop_length = int(h5f.attrs.get("hop_length", DEFAULT_HOP_LENGTH))
+    source_time_bins = int(h5f.attrs.get("source_time_bins", 0)) or (sample_length // hop_length + 1)
+    return n_fft, hop_length, source_time_bins, int(ds.shape[2]), int(ds.shape[3])
+
+
+def _make_plotter(
+    h5f: h5py.File,
+    feature: str,
+    *,
+    dual: bool,
+    plotter_cache: dict | None = None,
+):
+    """按 (feature, dual, 坐标轴签名) 复用或创建 Plotter，确保不同坐标轴不混用底图。"""
     if feature == "stft":
-        ds = h5f["stft"]
-        sample_length = int(h5f.attrs.get("sample_length", DEFAULT_SAMPLE_LENGTH))
-        n_fft = int(h5f.attrs.get("n_fft", DEFAULT_N_FFT))
-        hop_length = int(h5f.attrs.get("hop_length", DEFAULT_HOP_LENGTH))
-        source_time_bins = int(h5f.attrs.get("source_time_bins", 0)) or (sample_length // hop_length + 1)
+        n_fft, hop_length, source_time_bins, freq_bins, time_bins = _stft_axis_params(h5f)
+        key = (feature, dual, n_fft, hop_length, source_time_bins, freq_bins, time_bins)
+        if plotter_cache is not None and key in plotter_cache:
+            return plotter_cache[key]
         freqs, times = stft_plot_axes(
             sample_rate=DEFAULT_SAMPLE_RATE,
             n_fft=n_fft,
             hop_length=hop_length,
             source_time_bins=source_time_bins,
-            output_freq_bins=ds.shape[2],
-            output_time_bins=ds.shape[3],
+            output_freq_bins=freq_bins,
+            output_time_bins=time_bins,
         )
-        return StftSamplePlotter(freqs, times, dual=dual)
-    return ScfSamplePlotter(h5f["f_axis"][:], h5f["alpha_axis"][:], dual=dual)
+        plotter = StftSamplePlotter(freqs, times, dual=dual)
+    else:
+        f_axis = np.asarray(h5f["f_axis"][:])
+        alpha_axis = np.asarray(h5f["alpha_axis"][:])
+        key = (
+            feature,
+            dual,
+            f_axis.dtype.str,
+            f_axis.shape,
+            f_axis.tobytes(),
+            alpha_axis.dtype.str,
+            alpha_axis.shape,
+            alpha_axis.tobytes(),
+        )
+        if plotter_cache is not None and key in plotter_cache:
+            return plotter_cache[key]
+        plotter = ScfSamplePlotter(f_axis, alpha_axis, dual=dual)
+
+    if plotter_cache is not None:
+        plotter_cache[key] = plotter
+    return plotter
 
 
-def process_one_h5(h5_path: str, save_root: str | None, *, feature: str, paired: bool = False) -> None:
+def process_one_h5(
+    h5_path: str,
+    save_root: str | None,
+    *,
+    feature: str,
+    paired: bool = False,
+    plotter_cache: dict | None = None,
+) -> None:
     """读取并校验特征 H5，逐样本导出 PNG；单样本绘图失败时记录并继续。"""
     h5_name = os.path.basename(h5_path)
     stem = os.path.splitext(h5_name)[0]
@@ -70,7 +112,10 @@ def process_one_h5(h5_path: str, save_root: str | None, *, feature: str, paired:
             save_root = str(Path(h5_path).parent.parent / folder)
         logger.info("Processing: %s | Output: %s", h5_name, save_root)
         data_ds, labels, rf_channels = h5f[feature], meta.labels, meta.rf_channels
-        with _make_plotter(h5f, feature, dual=paired) as plotter:
+        plotter = _make_plotter(h5f, feature, dual=paired, plotter_cache=plotter_cache)
+        # 仅当未传入外部缓存时由本函数负责关闭，保持单独调用向后兼容。
+        plotter_ctx = nullcontext(plotter) if plotter_cache is not None else plotter
+        with plotter_ctx:
             if paired:
                 # 按 source_sample_idx 配对 RF0/RF1 行索引，不依赖相邻行或固定分块顺序。
                 pairs: dict[int, dict[int, int]] = {}
@@ -131,8 +176,19 @@ def main(argv: list[str] | None = None) -> None:
 
     h5_files = list_files_by_suffix(h5_dir, ".h5")
     logger.info("Found %d .h5 files in %s", len(h5_files), h5_dir)
-    for h5_path in tqdm.tqdm(h5_files, desc="Processing .h5 files"):
-        process_one_h5(h5_path, save_root, feature=args.feature, paired=args.paired)
+    plotter_cache: dict = {}
+    try:
+        for h5_path in tqdm.tqdm(h5_files, desc="Processing .h5 files"):
+            process_one_h5(
+                h5_path,
+                save_root,
+                feature=args.feature,
+                paired=args.paired,
+                plotter_cache=plotter_cache,
+            )
+    finally:
+        for plotter in plotter_cache.values():
+            plotter.close()
     logger.info("All done!")
 
 
