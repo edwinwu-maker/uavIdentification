@@ -52,6 +52,7 @@ def compute_scf(
     pair_chunk_size: int,
     fam_nfft: int = DEFAULT_FAM_NFFT,
     fam_hop: int = DEFAULT_FAM_HOP,
+    fam_frame_policy: str = "aligned",
     f_range: tuple[float, float] = FAM_F_RANGE,
     alpha_range: tuple[float, float] = DEFAULT_SCF_ALPHA_RANGE,
     exclude_zero_alpha: bool = True,
@@ -86,6 +87,7 @@ def compute_scf(
             segment,
             nfft=fam_nfft,
             hop=fam_hop,
+            frame_policy=fam_frame_policy,
             f_bins=f_bins,
             alpha_bins=alpha_bins,
             window="hann",
@@ -108,12 +110,13 @@ def compute_scf(
     populated_mask = merged_fam_grid > 0.0
 
     # 相对峰值 dB 压缩：[-dynamic_range_db, 0] dB -> [0, 1]，空 bin 保持为 0。
-    max_value = float(torch.max(merged_fam_grid)) if merged_fam_grid.numel() else 0.0
-    if max_value > 0.0:
-        floor_ratio = 10.0 ** (-dynamic_range_db / 10.0)
-        relative_mag = torch.clamp(merged_fam_grid / max_value, min=floor_ratio)
-        db_norm = torch.clamp((10.0 * torch.log10(relative_mag) + dynamic_range_db) / dynamic_range_db, 0.0, 1.0)
-        merged_fam_grid = torch.where(populated_mask, db_norm, torch.zeros_like(merged_fam_grid))
+    # 保持峰值不参与求导，避免标量回读同步；全零输入使用安全分母。
+    max_value = merged_fam_grid.detach().amax()
+    safe_max = torch.where(max_value > 0, max_value, torch.ones_like(max_value))
+    floor_ratio = 10.0 ** (-dynamic_range_db / 10.0)
+    relative_mag = torch.clamp(merged_fam_grid / safe_max, min=floor_ratio)
+    db_norm = torch.clamp((10.0 * torch.log10(relative_mag) + dynamic_range_db) / dynamic_range_db, 0.0, 1.0)
+    merged_fam_grid = torch.where(populated_mask, db_norm, torch.zeros_like(merged_fam_grid))
 
     f_axis_f32 = f_axis.astype(np.float32)
     alpha_axis_f32 = alpha_axis.astype(np.float32)

@@ -86,6 +86,9 @@ def feature_settings(h5f: h5py.File, feature: str) -> dict:
         "segment_samples", "segment_hop_samples", "fam_nfft", "fam_hop",
         "alpha_range", "exclude_zero_alpha", "dynamic_range_db", "normalization",
     )
+    # 新版两个属性必须同时存在，避免将缺失策略的文件误判为旧版。
+    if feature == "scf" and ("fam_frame_policy" in h5f.attrs or "fam_frame_count" in h5f.attrs):
+        fields += ("fam_frame_policy", "fam_frame_count")
     settings = {"spatial_shape": h5f[feature].shape[2:]}
     for key in ("sample_length", *fields):
         if key not in h5f.attrs:
@@ -95,6 +98,24 @@ def feature_settings(h5f: h5py.File, feature: str) -> dict:
             raise ValueError(f"Invalid {key} in {h5f.filename}")
         settings[key] = value
     if feature == "scf":
+        if "fam_frame_policy" not in settings:
+            # 旧版每个分段都使用 aligned，仅在推导旧文件的帧数时加载 FAM。
+            from src.preprocess.fam import resolve_fam_frame_count
+
+            settings["fam_frame_policy"] = "aligned"
+            settings["fam_frame_count"] = resolve_fam_frame_count(
+                int(settings["segment_samples"]), int(settings["fam_nfft"]), int(settings["fam_hop"]),
+            )
+        else:
+            policy = settings["fam_frame_policy"]
+            if isinstance(policy, bytes):
+                policy = policy.decode("utf-8")
+            if policy not in ("aligned", "smooth"):
+                raise ValueError(f"Invalid fam_frame_policy in {h5f.filename}")
+            settings["fam_frame_policy"] = policy
+            count = settings["fam_frame_count"]
+            if not isinstance(count, (int, np.integer)) or count <= 0:
+                raise ValueError(f"Invalid fam_frame_count in {h5f.filename}")
         # 旧版允许显式配置保护带，当前文件省略该属性，固定使用 1 个频点。
         settings["nyquist_guard_bins"] = h5f.attrs.get("nyquist_guard_bins", 1)
         for key in ("alpha_axis", "f_axis"):

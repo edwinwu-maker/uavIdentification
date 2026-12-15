@@ -5,6 +5,7 @@ import numpy as np
 
 from src.cleaning.manifest import CleaningManifest
 from src.preprocess.config import ScfConfig, StftConfig
+from src.preprocess.fam import resolve_fam_frame_count
 from src.preprocess.stft import (
     DEFAULT_HOP_LENGTH,
     DEFAULT_N_FFT,
@@ -47,6 +48,10 @@ def initialize_h5(
         h5f.attrs["segment_hop_samples"] = int(config.segment_hop_samples)
         h5f.attrs["fam_nfft"] = int(config.fam_nfft)
         h5f.attrs["fam_hop"] = int(config.fam_hop)
+        h5f.attrs["fam_frame_policy"] = config.fam_frame_policy
+        h5f.attrs["fam_frame_count"] = resolve_fam_frame_count(
+            config.segment_samples, config.fam_nfft, config.fam_hop, frame_policy=config.fam_frame_policy,
+        )
         h5f.attrs["alpha_range"] = np.asarray(config.alpha_range, dtype=np.float32)
         h5f.attrs["exclude_zero_alpha"] = not config.keep_zero_alpha
         h5f.attrs["dynamic_range_db"] = float(config.dynamic_range_db)

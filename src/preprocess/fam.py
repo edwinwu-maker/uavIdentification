@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+import functools
 import math
 from typing import Final, Optional
 
@@ -31,6 +32,7 @@ __all__ = [
     "FAM_F_RANGE",
     "FAM_ALPHA_RANGE",
     "compute_fam_grid",
+    "resolve_fam_frame_count",
 ]
 
 # FAM/SCF 网格默认的归一化频率 f 与循环频率 alpha 范围。
@@ -107,6 +109,72 @@ def _validate_fam_grid_args(
         raise ValueError("nyquist_guard_bins must be non-negative")
 
 
+def _largest_smooth_multiple(limit: int, align: int) -> int:
+    """找出不超过 limit 的最大 2/3/5 平滑对齐帧数，找不到时返回 0。"""
+    remainder = align
+    for factor in (2, 3, 5):
+        while remainder % factor == 0:
+            remainder //= factor
+    if remainder != 1:
+        return 0
+
+    # 从对齐因子出发枚举 3、5 的幂，每组只需尝试不超限的最大 2 的幂。
+    best = 0
+    base = align
+    while base <= limit:
+        candidate = base
+        while candidate <= limit:
+            exponent = int(limit // candidate).bit_length() - 1
+            best = max(best, candidate << exponent)
+            candidate *= 5
+        base *= 3
+    return best
+
+
+@functools.lru_cache(maxsize=16)
+def _smooth_frame_count(aligned: int, align: int) -> int:
+    smooth = _largest_smooth_multiple(aligned, align)
+    if smooth and (aligned - smooth) * 100 <= aligned * 2:
+        return smooth
+    logger.info(
+        "FAM smooth fallback to %d aligned frames: %s",
+        aligned, "additional trim exceeds 2%" if smooth else "no aligned 2/3/5-smooth length",
+    )
+    return aligned
+
+
+def resolve_fam_frame_count(
+    sample_count: int,
+    nfft: int,
+    hop: int,
+    *,
+    frame_policy: str = "aligned",
+    n_blocks: int | None = None,
+) -> int:
+    """确定单段 FAM 帧数。显式 n_blocks 优先，smooth 最多额外舍弃 2% 的帧。"""
+    if frame_policy not in ("aligned", "smooth"):
+        raise ValueError("frame_policy must be aligned or smooth")
+    if sample_count < 0 or nfft <= 0 or hop <= 0:
+        raise ValueError("sample_count must be non-negative and nfft and hop must be positive")
+    if n_blocks is not None:
+        if n_blocks <= 0:
+            raise ValueError("n_blocks must be positive")
+        return n_blocks
+    if sample_count <= nfft:
+        return 1
+
+    # 保留原策略：仅在 hop 整除 nfft 且至少有一个周期时向下对齐。
+    aligned = full = (sample_count - nfft) // hop + 1
+    if nfft % hop == 0:
+        period = nfft // hop
+        aligned = full // period * period or full
+    if frame_policy == "aligned":
+        return aligned
+
+    # P * hop 须为 nfft 的整数倍，使 beta = ±1/nfft 落在第二级 DFT 频点上。
+    return _smooth_frame_count(aligned, nfft // math.gcd(nfft, hop))
+
+
 def _frame_iq_signal(
     x: torch.Tensor,
     nfft: int,
@@ -116,28 +184,49 @@ def _frame_iq_signal(
 ) -> torch.Tensor:
     """按 hop 对一维 IQ 信号分帧，返回 (P, nfft) 张量；不足部分补零。"""
     if num_frames is None:
-        if x.numel() <= nfft:
-            num_frames = 1
-        else:
-            full_frames = (x.numel() - nfft) // hop + 1
-            # 当 nfft 可被 hop 整除且完整帧数足够时，向下对齐到 nfft // hop 的整数倍：
-            # 既避免末帧补零，又使 beta = ±1/nfft 精确落在第二级 DFT 频点上，
-            # 防止相邻通道的 alpha = 0 平稳分量向非零 alpha 泄漏旁瓣。
-            if nfft % hop == 0:
-                align = nfft // hop
-                aligned_frames = (full_frames // align) * align
-                num_frames = aligned_frames if aligned_frames > 0 else full_frames
-            else:
-                num_frames = full_frames
+        num_frames = resolve_fam_frame_count(x.numel(), nfft, hop)
 
     total_needed = (num_frames - 1) * hop + nfft
     if x.numel() < total_needed:
         pad = torch.zeros(total_needed - x.numel(), dtype=x.dtype, device=x.device)
         x = torch.cat((x, pad))
 
-    starts = torch.arange(num_frames, device=x.device) * hop
-    sample_index = starts[:, None] + torch.arange(nfft, device=x.device)[None, :]
-    return x[sample_index]
+    # 重叠帧共享原始 IQ 存储，后续加窗不能原地修改。
+    return x.unfold(0, nfft, hop)[:num_frames]
+
+
+@functools.lru_cache(maxsize=1)
+@torch.inference_mode(False)
+@torch.no_grad()
+def _channelization_tables(
+    nfft: int,
+    hop: int,
+    window: str,
+    phase_rows: int,
+    device: torch.device,
+    real_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """只保留最近一组通道化常量，供推理和普通模式复用。"""
+    w = _create_window(window, nfft, device=device, dtype=real_dtype)
+    window_energy = torch.sum(torch.abs(w) ** 2)
+    freqs = torch.fft.fftfreq(nfft, d=1.0, device=device, dtype=real_dtype)
+    freqs = torch.fft.fftshift(freqs)
+
+    # 补偿分帧引入的相位偏移，统一各帧的时间原点。
+    # freqs = (arange(nfft) - nfft // 2) / nfft，先在 int64 下对 (frame * hop * freq_bin) mod nfft
+    # 精确折返，再映射到 (-2π, 0]，避免长序列下 float32 大相位自变量发生三角函数舍入失真，并兼容 MPS。
+    frame_mod = torch.remainder(
+        torch.arange(phase_rows, device=device, dtype=torch.int64) * (hop % nfft),
+        nfft,
+    )
+    freq_bins = torch.remainder(
+        torch.arange(nfft, device=device, dtype=torch.int64) - (nfft // 2),
+        nfft,
+    )
+    phase_bins = torch.remainder(frame_mod[:, None] * freq_bins[None, :], nfft)
+    phase_angle = (-2.0 * torch.pi / nfft) * phase_bins.to(dtype=real_dtype)
+    phase = torch.complex(torch.cos(phase_angle), torch.sin(phase_angle))
+    return w, window_energy, freqs, phase
 
 
 def _channelize_iq_signal(
@@ -149,39 +238,24 @@ def _channelize_iq_signal(
     num_frames: Optional[int],
     real_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """ 对 IQ 分块加窗、FFT 并校正时移相位，返回通道化频谱、频率坐标和窗能量。 """
-    # Step1：对一维 IQ 信号分帧，得到数据矩阵
+    """对 IQ 分块加窗、FFT 并校正时移相位，返回通道化频谱、频率坐标和窗能量。"""
     blocks = _frame_iq_signal(x, nfft, hop, num_frames=num_frames)
     frame_count = blocks.shape[0]
-
-    # Step2：对数据矩阵加窗
-    w = _create_window(window, nfft, device=x.device, dtype=real_dtype)
-    window_energy = torch.sum(torch.abs(w) ** 2)
-    blocks_w = blocks * w[None, :]
-
-    # Step3：对加窗后的矩阵做FFT
-    spectrum = torch.fft.fft(blocks_w, dim=1)
-    freqs = torch.fft.fftfreq(nfft, d=1.0, device=x.device, dtype=real_dtype)
+    # 帧起点按 nfft 取模后周期重复；短输入只需周期的前几行。
+    period = min(frame_count, nfft // math.gcd(nfft, hop))
+    w, window_energy, freqs, phase = _channelization_tables(
+        nfft, hop, window, period, x.device, real_dtype,
+    )
+    spectrum = torch.fft.fft(blocks * w[None, :], dim=1)
     spectrum = torch.fft.fftshift(spectrum, dim=1)
-    freqs = torch.fft.fftshift(freqs)
 
-    # 补偿分帧引入的相位偏移，统一各帧的时间原点。
-    # freqs = (arange(nfft) - nfft // 2) / nfft，先在 int64 下对 (frame * hop * freq_bin) mod nfft
-    # 精确折返，再映射到 (-2π, 0]，避免长序列下 float32 大相位自变量发生三角函数舍入失真，并兼容 MPS。
-    frame_mod = torch.remainder(
-        torch.arange(frame_count, device=x.device, dtype=torch.int64) * (hop % nfft),
-        nfft,
-    )
-    freq_bins = torch.remainder(
-        torch.arange(nfft, device=x.device, dtype=torch.int64) - (nfft // 2),
-        nfft,
-    )
-    phase_bins = torch.remainder(frame_mod[:, None] * freq_bins[None, :], nfft)
-    phase_angle = (-2.0 * torch.pi / nfft) * phase_bins.to(dtype=real_dtype)
-    phase = torch.complex(torch.cos(phase_angle), torch.sin(phase_angle))
-    x_tilde = spectrum * phase
-
-    return x_tilde, freqs, window_energy
+    # 只原地修改独立的频谱张量，完整周期广播校正，尾帧单独校正。
+    tail = frame_count % period
+    end = frame_count - tail
+    spectrum[:end].view(-1, period, nfft).mul_(phase)
+    if tail:
+        spectrum[end:].mul_(phase[:tail])
+    return spectrum, freqs, window_energy
 
 
 @dataclass(frozen=True)
@@ -467,6 +541,101 @@ def _iter_packed_diagonal_batches(
         )
 
 
+@dataclass(frozen=True)
+class _Reduction:
+    rows: slice | torch.Tensor
+    cols: slice
+    invalid: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class _ExecutionBatch:
+    k: torch.Tensor
+    l: torch.Tensor
+    flat_idx: torch.Tensor
+    reductions: list[_Reduction]
+
+
+@functools.lru_cache(maxsize=1)
+@torch.inference_mode(False)
+@torch.no_grad()
+def _execution_plan(
+    *,
+    nfft: int,
+    hop: int,
+    frame_count: int,
+    f_range: tuple[float, float],
+    alpha_range: tuple[float, float],
+    f_bins: int,
+    alpha_bins: int,
+    exclude_zero_alpha: bool,
+    nyquist_guard_bins: int,
+    pair_chunk_size: int,
+    device: torch.device,
+    real_dtype: torch.dtype,
+) -> list[_ExecutionBatch]:
+    """仅缓存最近一套配置。索引用普通张量，允许推理预计算与常规调用交替复用。"""
+    # 保持原设备上的频点舍入方式，不将随通道化缓存替换的张量对象作为缓存键。
+    freqs = torch.fft.fftfreq(nfft, device=device, dtype=real_dtype)
+    plans = _build_diagonal_plans(
+        nfft=nfft,
+        hop=hop,
+        frame_count=frame_count,
+        freqs_cpu=torch.fft.fftshift(freqs).cpu(),
+        f_range=f_range,
+        alpha_range=alpha_range,
+        f_bins=f_bins,
+        alpha_bins=alpha_bins,
+        exclude_zero_alpha=exclude_zero_alpha,
+        real_dtype=real_dtype,
+        nyquist_guard_bins=nyquist_guard_bins,
+    )
+
+    np_real_dtype = np.dtype(np.float64 if real_dtype == torch.float64 else np.float32)
+    half = np_real_dtype.type(0.5)
+    boundary = np_real_dtype.type(_PRINCIPAL_DOMAIN_BOUNDARY)
+    batches = []
+    for k_np, l_np, f_idx_np, segments in _iter_packed_diagonal_batches(plans, pair_chunk_size):
+        # 按归约顺序拼接目标索引，保证与执行时的 batch_max 逐行对应。
+        flat_parts = []
+        reductions = []
+        for row_start, row_end, abs_f_sub, slices in segments:
+            f_idx_sub = f_idx_np[row_start:row_end]
+            for s in slices:
+                cols = slice(s.col_start, s.col_end)
+                max_a = np_real_dtype.type(s.max_abs_alpha)
+                min_a = np_real_dtype.type(s.min_abs_alpha)
+                interior = (abs_f_sub + half * max_a) < boundary
+                interior_pos = np.flatnonzero(interior)
+                if interior_pos.size:
+                    # f_mid 单调递增使 |f_mid| 呈 V 字形，故严格内部行必为单段连续行区间。
+                    i0 = int(interior_pos[0])
+                    i1 = int(interior_pos[-1]) + 1
+                    flat_parts.append(s.a_idx * f_bins + f_idx_sub[i0:i1])
+                    reductions.append(_Reduction(slice(row_start + i0, row_start + i1), cols))
+
+                boundary_pos = np.flatnonzero(
+                    (~interior) & ((abs_f_sub + half * min_a) < boundary)
+                )
+                if boundary_pos.size:
+                    # 仅对主定义域菱形边界行保留逐 beta 掩码。
+                    rows = torch.as_tensor(boundary_pos + row_start, device=device)
+                    abs_f_b = torch.as_tensor(abs_f_sub[boundary_pos], device=device)
+                    abs_a_b = torch.as_tensor(s.abs_alpha_cols, device=device)
+                    valid = (abs_f_b[:, None] + 0.5 * abs_a_b[None, :]) < _PRINCIPAL_DOMAIN_BOUNDARY
+                    flat_parts.append(s.a_idx * f_bins + f_idx_sub[boundary_pos])
+                    reductions.append(_Reduction(rows, cols, ~valid))
+
+        if reductions:
+            batches.append(_ExecutionBatch(
+                k=torch.as_tensor(k_np, device=device),
+                l=torch.as_tensor(l_np, device=device),
+                flat_idx=torch.as_tensor(np.concatenate(flat_parts), device=device),
+                reductions=reductions,
+            ))
+    return batches
+
+
 def compute_fam_grid(
     x: torch.Tensor,
     *,
@@ -475,6 +644,7 @@ def compute_fam_grid(
     f_bins: int,
     alpha_bins: int,
     n_blocks: Optional[int] = None,
+    frame_policy: str = "aligned",
     window: str = "hamming",
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.complex64,
@@ -499,6 +669,7 @@ def compute_fam_grid(
         nyquist_guard_bins=nyquist_guard_bins,
     )
 
+    frame_count = resolve_fam_frame_count(x.numel(), nfft, hop, frame_policy=frame_policy, n_blocks=n_blocks)
     resolved_device = resolve_device(device)
     if dtype not in _COMPLEX_TO_REAL_DTYPE:
         raise ValueError("dtype must be torch.complex64 or torch.complex128")
@@ -509,109 +680,56 @@ def compute_fam_grid(
     scf_magnitude_grid = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
 
     x_tensor = x.to(device=resolved_device, dtype=dtype)
-    x_tilde, freqs, window_energy = _channelize_iq_signal(
+    x_tilde, _, window_energy = _channelize_iq_signal(
         x_tensor,
         nfft=nfft,
         hop=hop,
         window=window,
-        num_frames=n_blocks,
+        num_frames=frame_count,
         real_dtype=real_dtype,
     )
-    frame_count = x_tilde.shape[0]
     _warn_if_alpha_bins_exceeds_resolution(
         alpha_bins=alpha_bins,
         alpha_range=alpha_range,
         frame_count=frame_count,
         hop=hop,
     )
-    np_real_dtype = np.dtype(np.float64 if real_dtype == torch.float64 else np.float32)
-    freqs_cpu = freqs.detach().cpu()
-
-    plans = _build_diagonal_plans(
+    batches = _execution_plan(
         nfft=nfft,
         hop=hop,
         frame_count=frame_count,
-        freqs_cpu=freqs_cpu,
-        f_range=f_range,
-        alpha_range=alpha_range,
+        f_range=tuple(f_range),
+        alpha_range=tuple(alpha_range),
         f_bins=f_bins,
         alpha_bins=alpha_bins,
         exclude_zero_alpha=exclude_zero_alpha,
-        real_dtype=real_dtype,
         nyquist_guard_bins=nyquist_guard_bins,
+        pair_chunk_size=pair_chunk_size,
+        device=x_tilde.device,
+        real_dtype=real_dtype,
     )
 
     scale = frame_count * window_energy
-    half = np_real_dtype.type(0.5)
-    boundary = np_real_dtype.type(_PRINCIPAL_DOMAIN_BOUNDARY)
+    # 通道优先布局使每批通道乘积的帧维连续，第二级 FFT 可直接沿末维计算。
+    x_tilde_t = x_tilde.T.contiguous()
+    del x_tilde
+    for batch in batches:
+        # Step4：共轭侧由同一 FFT 幅值的反向频点给出。
+        product = x_tilde_t.index_select(0, batch.k) * x_tilde_t.index_select(0, batch.l).conj()
+        z_mag = torch.fft.fft(product, dim=1).abs()
+        del product
 
-    for k_np, l_np, f_idx_np, segments in _iter_packed_diagonal_batches(
-        plans, pair_chunk_size
-    ):
-        k = torch.as_tensor(k_np, dtype=torch.long, device=resolved_device)
-        l = torch.as_tensor(l_np, dtype=torch.long, device=resolved_device)
-        f_idx_batch = torch.as_tensor(f_idx_np, dtype=torch.long, device=resolved_device)
-
-        # Step4：对打包后的通道对整批做复数乘积与第二级 FFT，并取幅值 |z|（对共轭侧 |conj(z)| == |z|）。
-        product = x_tilde[:, k] * torch.conj(x_tilde[:, l])
-        z_mag = torch.abs(torch.fft.fft(product.T, dim=1))
-
-        batch_flat_idx: list[torch.Tensor] = []
-        batch_max: list[torch.Tensor] = []
-
-        # Step5：按对角线与 beta 连续切片在频点维先取最大值，消除海量单点原子写冲突。
-        for row_start, row_end, abs_f_sub, slices in segments:
-            f_idx_sub = f_idx_batch[row_start:row_end]
-            for s in slices:
-                max_a = np_real_dtype.type(s.max_abs_alpha)
-                min_a = np_real_dtype.type(s.min_abs_alpha)
-                interior = (abs_f_sub + half * max_a) < boundary
-
-                if np.any(interior):
-                    # f_mid 单调递增使 |f_mid| 呈 V 字形，故严格内部行必为单段连续行区间。
-                    interior_pos = np.flatnonzero(interior)
-                    i0 = int(interior_pos[0])
-                    i1 = int(interior_pos[-1]) + 1
-                    batch_flat_idx.append(s.a_idx * f_bins + f_idx_sub[i0:i1])
-                    batch_max.append(
-                        z_mag[
-                            row_start + i0 : row_start + i1,
-                            s.col_start : s.col_end,
-                        ].amax(dim=1)
-                    )
-
-                boundary_pos = np.flatnonzero(
-                    (~interior) & ((abs_f_sub + half * min_a) < boundary)
-                )
-                if boundary_pos.size > 0:
-                    # 仅对主定义域菱形边界的极少数行（通常 0~2 行）做逐 beta 精确掩码。
-                    b_local = torch.as_tensor(
-                        boundary_pos, dtype=torch.long, device=resolved_device
-                    )
-                    b_rows = b_local + row_start
-                    abs_f_b = torch.as_tensor(
-                        abs_f_sub[boundary_pos],
-                        dtype=real_dtype,
-                        device=resolved_device,
-                    )
-                    abs_a_b = torch.as_tensor(
-                        s.abs_alpha_cols, dtype=real_dtype, device=resolved_device
-                    )
-                    b_mask = (
-                        abs_f_b[:, None] + 0.5 * abs_a_b[None, :]
-                    ) < _PRINCIPAL_DOMAIN_BOUNDARY
-                    batch_flat_idx.append(s.a_idx * f_bins + f_idx_sub[b_local])
-                    b_slice = z_mag[b_rows, s.col_start : s.col_end]
-                    batch_max.append(b_slice.masked_fill(~b_mask, 0.0).amax(dim=1))
-
-        if not batch_flat_idx:
-            continue
-
-        # 整批合并后统一除以 scale 并执行一次 scatter_reduce_，兼顾防溢出与最少 kernel 启动次数。
-        flat_idx = torch.cat(batch_flat_idx)
+        # Step5：按预计算区域归约，再对整批执行一次 scatter_reduce_。
+        batch_max = []
+        for region in batch.reductions:
+            values = z_mag[region.rows, region.cols]
+            if region.invalid is not None:
+                values = values.masked_fill(region.invalid, 0.0)
+            batch_max.append(values.amax(dim=1))
+        del values, z_mag
         scf_magnitude_grid.scatter_reduce_(
             0,
-            flat_idx,
+            batch.flat_idx,
             torch.cat(batch_max) / scale,
             reduce="amax",
             include_self=True,

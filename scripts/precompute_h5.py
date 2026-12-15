@@ -2,10 +2,12 @@
 
 Usage:
   python scripts/precompute_h5.py --feature stft --rf-mode independent --iq-reader auto --reader-workers 3 --batch-size 1
+  python scripts/precompute_h5.py --feature scf --rf-mode independent --iq-reader auto --reader-workers 1 --device mps
   python scripts/precompute_h5.py --feature scf --rf-mode independent --cleaning-manifest .../deepcluster_cleaning_manifest.csv
   python scripts/precompute_h5.py --feature stft --data-dir ~/Desktop/dataset/droneRFa --device mps
   python scripts/precompute_h5.py --feature stft --rf-mode reverse --device mps
   python scripts/precompute_h5.py --feature scf --rf-mode reverse --device mps
+  python scripts/precompute_h5.py --feature scf --sample-length 10000000 --fam-frame-policy aligned --device mps
   python scripts/precompute_h5.py --feature stft --data-dir ... --output-dir ... --batch-size 1
   python scripts/precompute_h5.py --feature scf --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/scf_100ms_h5 --device mps
   python scripts/precompute_h5.py --feature scf --data-dir ... --segment-samples 1000000 --fam-nfft 1024 --fam-hop 256 --alpha-max 0.2
@@ -50,7 +52,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output-dir",
         type=str,
         default=None,
-        help="Output .h5 directory (default: <data-dir-parent>/DroneRFa_<feature>_16class[_reverse|_independent][_cleaned]_h5)",
+        help="Output .h5 directory (default: <data-dir-parent>/DroneRFa_<feature>_16class[_reverse|_independent][_cleaned][_smooth]_h5)",
     )
     parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH,
                         help="IQ points per sample (default: %(default)s, 100 ms at 100 MHz)")
@@ -59,11 +61,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Only process these original class labels, e.g. --include-labels 0 2 3 4")
     parser.add_argument("--cleaning-manifest", type=str, default=None,
                         help="Optional deepcluster_cleaning_manifest.csv to keep only decision==keep IQ samples")
+    parser.add_argument("--reader-workers", type=int, default=0, help="MAT reader processes (default: 0, serial)")
+    parser.add_argument("--iq-reader", choices=("h5py", "auto"), default="h5py",
+                        help="MAT IQ reader (auto tries direct gzip chunks, default: h5py)")
     # STFT 专用参数
     parser.add_argument("--batch-size", type=int, default=1, help="STFT batch size (stft only)")
-    parser.add_argument("--reader-workers", type=int, default=0, help="STFT reader processes (default: 0, serial)")
-    parser.add_argument("--iq-reader", choices=("h5py", "auto"), default="h5py",
-                        help="STFT IQ reader (auto tries direct gzip chunks, default: h5py)")
     # SCF/FAM 专用参数
     parser.add_argument("--segment-samples", type=int, default=None,
                         help="IQ points per FAM segment (scf only; default: full --sample-length)")
@@ -71,6 +73,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Hop between internal FAM segments (scf only; default: --segment-samples)")
     parser.add_argument("--fam-nfft", type=int, default=DEFAULT_FAM_NFFT, help="FAM FFT size (scf only)")
     parser.add_argument("--fam-hop", type=int, default=DEFAULT_FAM_HOP, help="FAM hop size (scf only)")
+    parser.add_argument("--fam-frame-policy", choices=("aligned", "smooth"), default="smooth",
+                        help="FAM frame count (scf only, default: smooth). Smooth trims up to 2%% more frames "
+                             "to use an aligned FFT length with only factors 2, 3 and 5.")
     parser.add_argument("--alpha-max", type=float, default=DEFAULT_SCF_ALPHA_MAX,
                         help="Half-width of normalized cyclic frequency range [-alpha_max, alpha_max] (scf only)")
     parser.add_argument("--keep-zero-alpha", action="store_true",
@@ -87,6 +92,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "rf_mode": args.rf_mode,
         "sample_length": args.sample_length,
         "device": "cuda:0" if args.device == "cuda" else args.device,
+        "reader_workers": args.reader_workers,
+        "iq_reader": args.iq_reader,
     }
     try:
         if args.feature == "scf":
@@ -94,13 +101,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             args.config = ScfConfig(
                 **common, segment_samples=segment, segment_hop_samples=args.segment_hop_samples or segment,
                 fam_nfft=args.fam_nfft, fam_hop=args.fam_hop, alpha_max=args.alpha_max,
+                fam_frame_policy=args.fam_frame_policy,
                 keep_zero_alpha=args.keep_zero_alpha, dynamic_range_db=args.dynamic_range_db,
                 f_bins=args.f_bins, alpha_bins=args.alpha_bins, pair_chunk_size=args.pair_chunk_size,
             )
         else:
-            args.config = StftConfig(
-                **common, batch_size=args.batch_size, reader_workers=args.reader_workers, iq_reader=args.iq_reader,
-            )
+            args.config = StftConfig(**common, batch_size=args.batch_size)
     except ValueError as exc:
         parser.error(str(exc))
     return args

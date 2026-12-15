@@ -62,11 +62,15 @@ def metrics_dir() -> Path:
     return output_dir() / "metrics"
 
 
-def default_h5_dir(feature: str, data_dir: str | None = None, *, rf_mode="normal", cleaned=False) -> str:
+def default_h5_dir(
+    feature: str, data_dir: str | None = None, *, rf_mode="normal", cleaned=False, fam_frame_policy="aligned",
+) -> str:
     parent = Path(data_dir or default_raw_data_dir()).parent
     suffix = f"_{rf_mode}" if rf_mode in ("reverse", "independent") else ""
     if cleaned:
         suffix += "_cleaned"
+    if feature == "scf" and fam_frame_policy == "smooth":
+        suffix += "_smooth"
     return str(parent / f"DroneRFa_{feature}_16class{suffix}_h5")
 
 

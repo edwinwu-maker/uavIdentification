@@ -4,6 +4,13 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 
+def _validate_reader(reader_workers: int, iq_reader: str) -> None:
+    if reader_workers < 0:
+        raise ValueError("--reader-workers must be non-negative")
+    if iq_reader not in ("h5py", "auto"):
+        raise ValueError("--iq-reader must be h5py or auto")
+
+
 @dataclass(frozen=True)
 class PrecomputeConfig:
     rf_mode: str
@@ -19,10 +26,7 @@ class StftConfig(PrecomputeConfig):
     iq_reader: str = "h5py"
 
     def __post_init__(self):
-        if self.reader_workers < 0:
-            raise ValueError("--reader-workers must be non-negative")
-        if self.iq_reader not in ("h5py", "auto"):
-            raise ValueError("--iq-reader must be h5py or auto")
+        _validate_reader(self.reader_workers, self.iq_reader)
         if self.batch_size <= 0:
             raise ValueError("--batch-size must be positive")
 
@@ -40,8 +44,14 @@ class ScfConfig(PrecomputeConfig):
     f_bins: int
     alpha_bins: int
     pair_chunk_size: int
+    fam_frame_policy: str = "smooth"
+    reader_workers: int = 0
+    iq_reader: str = "h5py"
 
     def __post_init__(self):
+        _validate_reader(self.reader_workers, self.iq_reader)
+        if self.fam_frame_policy not in ("aligned", "smooth"):
+            raise ValueError("--fam-frame-policy must be aligned or smooth")
         if not (0.0 < self.alpha_max <= 1.0):
             raise ValueError("--alpha-max must be in (0, 1]")
         if self.dynamic_range_db <= 0:
