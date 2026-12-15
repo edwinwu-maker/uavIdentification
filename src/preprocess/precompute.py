@@ -1,7 +1,10 @@
 """按文件筛选 IQ 样本并调度 STFT 或 SCF 计算。"""
 
 import os
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import perf_counter
 
 import h5py
 import numpy as np
@@ -13,13 +16,13 @@ from src.data.drone_rfa_io import (
     count_iq_samples,
     count_paired_iq_samples,
     read_iq_samples,
-    read_selected_iq_samples,
     rf_channels_from_filename,
     select_mat_files,
 )
 from src.data.labels import parse_label
 from src.preprocess.config import ScfConfig, StftConfig
 from src.preprocess.h5_writer import initialize_h5, write_axes, write_samples
+from src.preprocess.iq_prefetch import iter_iq_batches, reader_pool
 from src.preprocess.scf import compute_scf
 from src.preprocess.stft import (
     DEFAULT_HOP_LENGTH,
@@ -68,12 +71,26 @@ def _filter_mat_files(
     return mat_files
 
 
+@contextmanager
+def _stft_output(path):
+    # 同目录临时文件保证失败时不覆盖已有结果，Windows 下须先关闭再替换。
+    with NamedTemporaryFile(dir=os.path.dirname(path), suffix=".tmp", delete=False) as tmp:
+        temp_path = Path(tmp.name)
+    try:
+        with h5py.File(temp_path, "w") as output:
+            yield output
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 def process_one_mat(
     mat_path: str,
     output_dir: str,
     *,
     config: StftConfig | ScfConfig,
     cleaning_manifest: CleaningManifest | None = None,
+    readers=None,
 ) -> tuple[str, int]:
     """转换单个 MAT 文件为 STFT 或 SCF/FAM H5，返回 (源文件名, 写入样本数)。"""
     mat_name = os.path.basename(mat_path)
@@ -104,10 +121,12 @@ def process_one_mat(
             logger.info("Skipping %s: no keep samples in cleaning manifest", mat_name)
             return mat_name, 0
 
-        with h5py.File(out_path, "w") as h5f:
+        output = _stft_output(out_path) if isinstance(config, StftConfig) else h5py.File(out_path, "w")
+        with output as h5f:
             initialize_h5(h5f, config, num_samples, cleaning_manifest)
             if isinstance(config, StftConfig):
-                _write_stft_samples(src, h5f, mat_name, label, channel_selected, config)
+                with reader_pool(config) if readers is None else nullcontext(readers) as active:
+                    _write_stft_samples(src, h5f, mat_name, label, channel_selected, config, active)
             else:
                 axes = _write_scf_samples(src, h5f, mat_name, label, channel_selected, config)
                 write_axes(h5f, *axes)
@@ -116,27 +135,35 @@ def process_one_mat(
     return mat_name, num_samples
 
 
-def _write_stft_samples(src, h5f, mat_name, label, channel_selected, config: StftConfig) -> None:
-    sample_length, batch_size, device = config.sample_length, config.batch_size, config.device
-    channel_offset = 0
-    for rf_channel, selected_indices in channel_selected.items():
-        positions = range(0, len(selected_indices), batch_size)
-        for batch_pos in tqdm(positions, total=len(positions), desc=f"  {mat_name} RF{rf_channel}"):
-            batch_src_idx = selected_indices[batch_pos : batch_pos + batch_size]
-            chunk_iq = read_selected_iq_samples(
-                src, rf_channel=rf_channel, sample_length=sample_length, sample_indices=batch_src_idx,
-            )
-            batch_stft = compute_stft(
-                torch.as_tensor(chunk_iq, dtype=torch.complex64, device=device),
-                device,
-                n_fft=DEFAULT_N_FFT,
-                win_length=DEFAULT_WIN_LENGTH,
-                hop_length=DEFAULT_HOP_LENGTH,
-                output_freq_bins=DEFAULT_OUTPUT_FREQ_BINS,
-                output_time_bins=DEFAULT_OUTPUT_TIME_BINS,
-            ).cpu().numpy()
-            write_samples(h5f, "stft", channel_offset + batch_pos, batch_stft, label, rf_channel, batch_src_idx)
-        channel_offset += len(selected_indices)
+@torch.inference_mode()
+def _write_stft_samples(src, h5f, mat_name, label, channel_selected, config: StftConfig, readers) -> None:
+    jobs = []
+    offset = 0
+    for channel, indices in channel_selected.items():
+        for pos in range(0, len(indices), config.batch_size):
+            jobs.append((offset + pos, channel, indices[pos:pos + config.batch_size]))
+        offset += len(indices)
+
+    read_time = compute_time = write_time = 0.0
+    batches = iter_iq_batches(src, jobs, config, readers)
+    start = perf_counter()
+    for row, channel, indices, iq in tqdm(batches, total=len(jobs), desc=mat_name):
+        ready = perf_counter()
+        values = compute_stft(
+            torch.from_numpy(iq), config.device,
+            n_fft=DEFAULT_N_FFT, win_length=DEFAULT_WIN_LENGTH, hop_length=DEFAULT_HOP_LENGTH,
+            output_freq_bins=DEFAULT_OUTPUT_FREQ_BINS, output_time_bins=DEFAULT_OUTPUT_TIME_BINS,
+            cpu_output=True,
+        ).numpy()
+        computed = perf_counter()
+        write_samples(h5f, "stft", row, values, label, channel, indices)
+        finished = perf_counter()
+        read_time += ready - start
+        compute_time += computed - ready
+        write_time += finished - computed
+        start = finished
+    logger.info("STFT %s | read/wait %.4fs | compute %.4fs | write %.4fs",
+                mat_name, read_time, compute_time, write_time)
 
 
 def _write_scf_samples(src, h5f, mat_name, label, channel_selected, config: ScfConfig):
@@ -194,9 +221,12 @@ def precompute(
     os.makedirs(output_dir, exist_ok=True)
 
     total_samples = 0
-    for mat_file in tqdm(mat_files, desc="Processing .mat files"):
-        _, count = process_one_mat(
-            os.path.join(data_dir, mat_file), output_dir, config=config, cleaning_manifest=cleaning_manifest
-        )
-        total_samples += count
+    parallel = isinstance(config, StftConfig) and config.reader_workers > 0
+    with reader_pool(config) if parallel else nullcontext() as readers:
+        for mat_file in tqdm(mat_files, desc="Processing .mat files"):
+            _, count = process_one_mat(
+                os.path.join(data_dir, mat_file), output_dir, config=config,
+                cleaning_manifest=cleaning_manifest, readers=readers,
+            )
+            total_samples += count
     logger.info("All done. %d files -> %d %s samples", len(mat_files), total_samples, config.feature.upper())

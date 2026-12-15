@@ -1,5 +1,7 @@
 import os
 import re
+import sys
+import zlib
 from collections import defaultdict
 from collections.abc import Sequence
 
@@ -135,14 +137,79 @@ def read_iq_samples(
     return iq_samples
 
 
+def _can_read_chunks(ds: h5py.Dataset) -> bool:
+    # 直接读取会绕过所有 HDF5 过滤器，只支持仅含 deflate 的普通数值数据。
+    return (
+        ds.ndim == 2 and ds.shape[0] == 1 and ds.chunks is not None and ds.chunks[0] == 1
+        and ds.dtype.kind in "fiu" and ds.compression == "gzip"
+        and ds.id.get_create_plist().get_nfilters() == 1
+        and hasattr(ds.id, "read_direct_chunk") and hasattr(ds.id, "get_chunk_info_by_coord")
+    )
+
+
+def _prefetch_chunk_range(ds: h5py.Dataset, start: int, end: int) -> None:
+    # macOS 多进程交错读取时，数千次小块读取会反复等待磁盘。
+    # 只预热相邻块的文件缓存，解码仍由 read_direct_chunk 按真实偏移完成。
+    if ds.file.driver != "sec2":
+        return
+    width = ds.chunks[1]
+    first = ds.id.get_chunk_info_by_coord((0, start // width * width))
+    last = ds.id.get_chunk_info_by_coord((0, (end - 1) // width * width))
+    if first.byte_offset is None or last.byte_offset is None:
+        return
+    offset = first.byte_offset
+    stop = last.byte_offset + last.size
+    if stop - offset > (end - start) * ds.dtype.itemsize:
+        return
+    fd = ds.file.id.get_vfd_handle()
+    while offset < stop:
+        size = len(os.pread(fd, min(stop - offset, 4 * 1024 * 1024), offset))
+        if not size:
+            raise OSError(f"Unexpected EOF in {ds.file.filename} at {offset}")
+        offset += size
+
+
+def _read_component(ds: h5py.Dataset, start: int, dest: np.ndarray, direct: bool, prefetch: bool) -> None:
+    end = start + dest.size
+    if end > ds.shape[1]:
+        raise ValueError(f"IQ range exceeds {ds.name} in {ds.file.filename}")
+    if not direct:
+        dest[:] = ds[0, start:end]
+        return
+    if prefetch and sys.platform == "darwin":
+        _prefetch_chunk_range(ds, start, end)
+
+    # 样本边界通常不与 chunk 对齐，只复制两者交集。mask 为 1 表示该块跳过了压缩。
+    width = ds.chunks[1]
+    for pos in range(start // width * width, end, width):
+        try:
+            mask, data = ds.id.read_direct_chunk((0, pos))
+        except (OSError, RuntimeError):
+            # 仅未分配块回退读取填充值，避免每批扫描整个文件的 chunk 索引。
+            if ds.id.get_chunk_info_by_coord((0, pos)).byte_offset is not None:
+                raise
+            dest[:] = ds[0, start:end]
+            return
+        if mask:
+            dest[:] = ds[0, start:end]
+            return
+        raw = zlib.decompress(data)
+        if len(raw) != width * ds.dtype.itemsize:
+            raise ValueError(f"Unexpected chunk length in {ds.file.filename} {ds.name} at {pos}")
+        left, right = max(start, pos), min(end, pos + width)
+        dest[left - start:right - start] = np.frombuffer(raw, ds.dtype)[left - pos:right - pos]
+
+
 def read_selected_iq_samples(
     h5_file: h5py.File,
     *,
     rf_channel: int,
     sample_length: int,
     sample_indices: Sequence[int],
+    iq_reader: str = "h5py",
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
-    """仅读取指定严格递增 sample_indices 的 IQ 片段，合并连续区间以减少 HDF5 切片。"""
+    """合并严格递增索引中的连续区间；auto 尝试直接解压，可写入预分配的 complex64 缓冲区。"""
     if not sample_indices:
         raise ValueError("sample_indices must be non-empty")
     indices = [int(idx) for idx in sample_indices]
@@ -159,14 +226,27 @@ def read_selected_iq_samples(
             run_start, run_end = idx, idx + 1
     runs.append((run_start, run_end))
 
-    chunks = [
-        read_iq_samples(
-            h5_file,
-            rf_channel=rf_channel,
-            sample_length=sample_length,
-            start_sample_idx=start,
-            end_sample_idx=end,
+    if rf_channel not in (0, 1) or iq_reader not in ("h5py", "auto"):
+        raise ValueError("Invalid RF channel or IQ reader")
+    if out is None and iq_reader == "h5py" and len(runs) == 1:
+        return read_iq_samples(
+            h5_file, rf_channel=rf_channel, sample_length=sample_length,
+            start_sample_idx=runs[0][0], end_sample_idx=runs[0][1],
         )
-        for start, end in runs
-    ]
-    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    shape = (len(indices), 1, sample_length)
+    prefetch = out is not None
+    if out is None:
+        out = np.empty(shape, dtype=np.complex64)
+    elif out.shape != shape or out.dtype != np.complex64 or not out.flags.c_contiguous:
+        raise ValueError(f"Expected contiguous complex64 output of shape {shape}")
+
+    for suffix, component in (("I", out.real), ("Q", out.imag)):
+        ds = h5_file[f"RF{rf_channel}_{suffix}"]
+        direct = iq_reader == "auto" and _can_read_chunks(ds)
+        flat = component.reshape(-1)
+        offset = 0
+        for start, end in runs:
+            size = (end - start) * sample_length
+            _read_component(ds, start * sample_length, flat[offset:offset + size], direct, prefetch)
+            offset += size
+    return out

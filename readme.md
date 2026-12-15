@@ -140,6 +140,20 @@ python scripts/precompute_h5.py --feature stft \
   --device mps
 ```
 
+默认通过 h5py 串行读取（`--iq-reader h5py --reader-workers 0 --batch-size 1`）。MPS 遇到非整除的自适应池化时，会在 CPU 上完成池化和归一化，保留原始时间分桶。
+
+对 gzip 压缩的 MAT 文件，可显式启用并行预读。以下用 T0001 双通道数据举例，输出目录请与原有结果分开。
+
+```bash
+~/venv-3.12/bin/python scripts/precompute_h5.py --feature stft \
+  --data-dir ~/Desktop/T0001 --output-dir ~/Desktop/T0001_stft_optimized_h5 \
+  --rf-mode independent --device mps --iq-reader auto --reader-workers 3 --batch-size 1
+```
+
+- `--iq-reader auto` 对仅使用 gzip 过滤器的受支持数据集尝试直接读取压缩块并用 zlib 解压，其他布局和未分配块回退到普通切片。可与串行读取搭配。macOS 并行读取本地文件时会对相邻压缩块预读，减少交错小块读取造成的等待。
+- `--reader-workers` 为正时启动常驻读取进程。共享 IQ 内存约为 `(进程数 + 1) × batch_size × sample_length × 8` 字节，上例约 320 MB，另需预留计算内存。内存不足时优先减小批量或进程数。
+- 主进程按原样本位置写入，每个 STFT 文件成功关闭后才替换目标文件。日志中的 `read/wait` 包含等待预读的时间，并行时各阶段的耗时不能直接当作独立读取耗时。
+
 ### 预计算 SCF/FAM 特征
 
 预计算默认每条读取 10,000,000 点，在 100 MHz 下对应 100 ms。省略 `--segment-samples` 时，整条样本做一次 FAM；每批处理 512 对频率通道。

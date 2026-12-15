@@ -15,8 +15,14 @@ class PrecomputeConfig:
 class StftConfig(PrecomputeConfig):
     feature: ClassVar[str] = "stft"
     batch_size: int
+    reader_workers: int = 0
+    iq_reader: str = "h5py"
 
     def __post_init__(self):
+        if self.reader_workers < 0:
+            raise ValueError("--reader-workers must be non-negative")
+        if self.iq_reader not in ("h5py", "auto"):
+            raise ValueError("--iq-reader must be h5py or auto")
         if self.batch_size <= 0:
             raise ValueError("--batch-size must be positive")
 

@@ -1,7 +1,7 @@
 """将 DroneRFa 原始 .mat IQ 文件预计算为单通道 STFT 或 SCF/FAM .h5 文件。
 
 Usage:
-  python scripts/precompute_h5.py --feature stft --rf-mode independent
+  python scripts/precompute_h5.py --feature stft --rf-mode independent --iq-reader auto --reader-workers 3 --batch-size 1
   python scripts/precompute_h5.py --feature scf --rf-mode independent --cleaning-manifest .../deepcluster_cleaning_manifest.csv
   python scripts/precompute_h5.py --feature stft --data-dir ~/Desktop/dataset/droneRFa --device mps
   python scripts/precompute_h5.py --feature stft --rf-mode reverse --device mps
@@ -61,6 +61,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Optional deepcluster_cleaning_manifest.csv to keep only decision==keep IQ samples")
     # STFT 专用参数
     parser.add_argument("--batch-size", type=int, default=1, help="STFT batch size (stft only)")
+    parser.add_argument("--reader-workers", type=int, default=0, help="STFT reader processes (default: 0, serial)")
+    parser.add_argument("--iq-reader", choices=("h5py", "auto"), default="h5py",
+                        help="STFT IQ reader (auto tries direct gzip chunks, default: h5py)")
     # SCF/FAM 专用参数
     parser.add_argument("--segment-samples", type=int, default=None,
                         help="IQ points per FAM segment (scf only; default: full --sample-length)")
@@ -95,7 +98,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 f_bins=args.f_bins, alpha_bins=args.alpha_bins, pair_chunk_size=args.pair_chunk_size,
             )
         else:
-            args.config = StftConfig(**common, batch_size=args.batch_size)
+            args.config = StftConfig(
+                **common, batch_size=args.batch_size, reader_workers=args.reader_workers, iq_reader=args.iq_reader,
+            )
     except ValueError as exc:
         parser.error(str(exc))
     return args
