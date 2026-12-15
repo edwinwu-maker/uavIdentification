@@ -24,11 +24,11 @@ def signal_code_from_filename(mat_file: str | os.PathLike[str]) -> str | None:
 
 
 def rf_channels_from_filename(mat_file: str | os.PathLike[str], *, rf_mode: str = "normal") -> tuple[int, ...]:
-    """按 S 编码选择 RF 通道，reverse 仅反转非背景文件，背景始终按 RF0、RF1 顺序读取。"""
-    if rf_mode not in ("normal", "reverse"):
+    """按 S 编码选择 RF 通道，背景文件和 dual 模式均按 RF0、RF1 顺序读取。"""
+    if rf_mode not in ("normal", "reverse", "dual"):
         raise ValueError(f"Invalid rf_mode: {rf_mode}")
     signal_code = signal_code_from_filename(mat_file)
-    if signal_code is None:
+    if signal_code is None or rf_mode == "dual":
         return (0, 1)
     channel = 0 if int(signal_code[1:], 2) <= 0b0111 else 1
     if rf_mode == "reverse":
@@ -81,6 +81,23 @@ def select_mat_files(
             continue
         selected.extend(grouped[class_code][:files_per_class])
     return selected
+
+
+def count_paired_iq_samples(src: h5py.File, *, sample_length: int) -> int:
+    """双通道按原始点数校验，避免整除切片长度后掩盖两路的长度差异。"""
+    if sample_length <= 0:
+        raise ValueError("sample_length must be positive")
+    keys = ("RF0_I", "RF0_Q", "RF1_I", "RF1_Q")
+    for key in keys:
+        if key not in src or not isinstance(src[key], h5py.Dataset) or src[key].ndim != 2 or src[key].shape[0] != 1:
+            raise ValueError(f"Missing or invalid {key} in {src.filename}, expected shape (1, L)")
+    lengths = {key: src[key].shape[1] for key in keys}
+    if len(set(lengths.values())) != 1:
+        raise ValueError(f"Inconsistent IQ lengths in {src.filename}: {lengths}")
+    count = lengths["RF0_I"] // sample_length
+    if count == 0:
+        raise ValueError(f"No complete paired IQ samples in {src.filename} for sample_length={sample_length}")
+    return count
 
 
 def count_iq_samples(

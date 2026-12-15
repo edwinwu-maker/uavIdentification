@@ -62,7 +62,7 @@ def metrics_dir() -> Path:
 
 def default_h5_dir(feature: str, data_dir: str | None = None, *, rf_mode="normal", cleaned=False) -> str:
     parent = Path(data_dir or default_raw_data_dir()).parent
-    suffix = "_reverse" if rf_mode == "reverse" else ""
+    suffix = f"_{rf_mode}" if rf_mode in ("reverse", "dual") else ""
     if cleaned:
         suffix += "_cleaned"
     return str(parent / f"DroneRFa_{feature}_16class{suffix}_h5")
