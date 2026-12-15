@@ -6,7 +6,7 @@
 
 原始标签为 T 编码的二进制整数值（全部 25 类对应 `0-24`，研究类别为 `0-16`），H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-16`，混淆矩阵显示原始标签。`precompute_h5.py` 和 `generate_h5_png.py` 默认处理输入目录中的所有 DroneRFa 类别（含飞控器）；训练/评估的 H5 加载及 DeepCluster 清洗自动排除飞控器，无需额外指定排除飞控器标签。
 
-`T0000` 始终按 `RF0`、`RF1` 的顺序生成独立单通道样本。其他文件默认按 `S` 编码选择通道（`--rf-mode normal`），`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。`--rf-mode reverse` 交换这两组的通道，保留原始标签。推荐离线清洗使用 `--rf-mode independent`，保留双路独立候选，详见下文“双路候选清洗与人工择优”。`dual` 仅用于配对对比，形状为 `(N, 2, H, W)`。其余模式的 STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 的 `rf_mode` 属性记录选择模式，逐样本 `/rf_channel` 数据集记录实际通道。
+`T0000` 始终按 `RF0`、`RF1` 的顺序生成独立单通道样本。其他文件默认按 `S` 编码选择通道（`--rf-mode normal`），`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。`--rf-mode reverse` 交换这两组的通道，保留原始标签。推荐离线清洗与双路对比使用 `--rf-mode independent`，保留双路独立候选，详见下文“双路候选清洗与人工择优”。各模式的 STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 的 `rf_mode` 属性记录选择模式，逐样本 `/rf_channel` 数据集记录实际通道。
 
 ## 数据集
 
@@ -170,9 +170,12 @@ STFT 和 SCF/FAM 可视化统一先通过 `precompute_h5.py --feature stft|scf` 
 # 从预计算 H5 生成单通道 STFT/SCF 图片
 python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
 python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
+# 从未清洗的 independent H5 导出上下双通道对比图片
+python scripts/generate_h5_png.py --feature stft --paired --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_independent_h5
+python scripts/generate_h5_png.py --feature scf --paired --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_independent_h5
 ```
 
-H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM 图片默认保存到 H5 目录旁的 `scf_png/`，按类别子目录组织且文件名包含 H5 中记录的实际 RF 通道编号。图片与模型输入一致：STFT 显示逐样本 z-score 归一化功率（色条不表示可跨图片比较的绝对功率），SCF/FAM 经过 dB 压缩与主定义域 z-score 归一化。
+H5 生成的图片默认保存到 H5 目录旁：`normal`/`reverse` 为 `<feature>_png/`，未传 `--paired` 的 `independent` 为 `<feature>_independent_png/`，传 `--paired` 时为 `<feature>_paired_png/`（仅接受未清洗的 `independent` H5），按类别子目录组织且文件名包含 H5 中记录的实际 RF 通道编号。图片与模型输入一致：STFT 显示逐样本 z-score 归一化功率（色条不表示可跨图片比较的绝对功率），SCF/FAM 经过 dB 压缩与主定义域 z-score 归一化。
 
 实验使用带 `16class` 的独立目录和文件名，不覆盖已有产物。DeepCluster 实验使用独立 `work-dir` 保存训练与审核产物。
 

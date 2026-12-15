@@ -1,4 +1,4 @@
-"""单通道和双通道特征 H5 的布局、属性和样本写入。"""
+"""单通道特征 H5 的布局、属性和样本写入。"""
 
 import h5py
 import numpy as np
@@ -24,12 +24,10 @@ def initialize_h5(
         if isinstance(config, StftConfig)
         else (config.alpha_bins, config.f_bins)
     )
-    channels = 2 if config.rf_mode == "dual" else 1
-    h5f.create_dataset(feature, shape=(num_samples, channels, height, width), chunks=(1, 1, height, width), dtype="f4")
+    h5f.create_dataset(feature, shape=(num_samples, 1, height, width), chunks=(1, 1, height, width), dtype="f4")
     h5f.create_dataset("labels", shape=(num_samples,), dtype="i8")
     h5f.create_dataset("source_sample_idx", shape=(num_samples,), dtype="i8")
-    rf_shape = (num_samples, 2) if channels == 2 else (num_samples,)
-    h5f.create_dataset("rf_channel", shape=rf_shape, dtype="i1")
+    h5f.create_dataset("rf_channel", shape=(num_samples,), dtype="i1")
     h5f.attrs["sample_length"] = int(sample_length)
     h5f.attrs["rf_mode"] = config.rf_mode
     if cleaning_manifest is not None:
@@ -57,16 +55,8 @@ def initialize_h5(
 
 def write_samples(h5f, feature, start, values, label, rf_channel, sample_indices):
     rows = slice(start, start + len(sample_indices))
-    data = h5f[feature]
-    if data.shape[1] == 2:
-        # 同一切片的两路特征共用一行，标签和原始编号仅在写 RF0 时记录。
-        data[rows, rf_channel:rf_channel + 1] = values
-        h5f["rf_channel"][rows, rf_channel] = rf_channel
-        if rf_channel == 1:
-            return
-    else:
-        data[rows] = values
-        h5f["rf_channel"][rows] = rf_channel
+    h5f[feature][rows] = values
+    h5f["rf_channel"][rows] = rf_channel
     h5f["labels"][rows] = label
     h5f["source_sample_idx"][rows] = sample_indices
 

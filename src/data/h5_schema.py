@@ -18,16 +18,14 @@ class H5Metadata:
 
 
 def read_h5_metadata(
-    h5f: h5py.File, feature: str, *, require_indices: bool = False, allow_dual: bool = False,
+    h5f: h5py.File, feature: str, *, require_indices: bool = False,
 ) -> H5Metadata:
     path = h5f.filename
     if feature not in h5f:
         raise ValueError(f"Missing feature '{feature}' in {path}")
     shape = h5f[feature].shape
-    allowed = (1, 2) if allow_dual else (1,)
-    if len(shape) != 4 or shape[1] not in allowed:
-        raise ValueError(f"Expected (N, C, H, W) with C in {allowed}, got {shape} in {path}")
-    dual = shape[1] == 2
+    if len(shape) != 4 or shape[1] != 1:
+        raise ValueError(f"Expected (N, 1, H, W), got {shape} in {path}")
 
     def integer_data(key: str, expected: tuple[int, ...] = (shape[0],)) -> np.ndarray:
         if key not in h5f or h5f[key].shape != expected or h5f[key].dtype.kind not in "iu":
@@ -35,8 +33,8 @@ def read_h5_metadata(
         return h5f[key][:]
 
     labels = integer_data("labels")
-    channels = integer_data("rf_channel", shape[:2] if dual else (shape[0],))
-    indices = integer_data("source_sample_idx") if dual or require_indices or "source_sample_idx" in h5f else None
+    channels = integer_data("rf_channel")
+    indices = integer_data("source_sample_idx") if require_indices or "source_sample_idx" in h5f else None
     if indices is not None and np.any(indices < 0):
         raise ValueError(f"Negative source_sample_idx in {path}")
     try:
@@ -51,12 +49,7 @@ def read_h5_metadata(
     mode = h5f.attrs.get("rf_mode")
     if isinstance(mode, bytes):
         mode = mode.decode("utf-8")
-    if dual:
-        if mode != "dual" or not np.all(channels == (0, 1)):
-            raise ValueError(f"Expected rf_mode=dual and RF0, RF1 in that order in {path}")
-        if np.unique(indices).size != shape[0]:
-            raise ValueError(f"Duplicate source_sample_idx in {path}")
-    elif mode == "independent":
+    if mode == "independent":
         if indices is None or len(set(zip(channels, indices))) != len(indices):
             raise ValueError(f"Missing or duplicate independent sample identity in {path}")
         if "cleaning_manifest_sha256" not in h5f.attrs or label == BACKGROUND_LABEL:

@@ -1,4 +1,4 @@
-"""将 DroneRFa 原始 .mat IQ 文件预计算为单通道或双通道 STFT 或 SCF/FAM .h5 文件。
+"""将 DroneRFa 原始 .mat IQ 文件预计算为单通道 STFT 或 SCF/FAM .h5 文件。
 
 Usage:
   python scripts/precompute_h5.py --feature stft --rf-mode independent
@@ -6,8 +6,6 @@ Usage:
   python scripts/precompute_h5.py --feature stft --data-dir ~/Desktop/dataset/droneRFa --device mps
   python scripts/precompute_h5.py --feature stft --rf-mode reverse --device mps
   python scripts/precompute_h5.py --feature scf --rf-mode reverse --device mps
-  python scripts/precompute_h5.py --feature stft --rf-mode dual --device mps
-  python scripts/precompute_h5.py --feature scf --rf-mode dual --device mps
   python scripts/precompute_h5.py --feature stft --data-dir ... --output-dir ... --batch-size 1
   python scripts/precompute_h5.py --feature scf --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/scf_100ms_h5 --device mps
   python scripts/precompute_h5.py --feature scf --data-dir ... --segment-samples 1000000 --fam-nfft 1024 --fam-hop 256 --alpha-max 0.2
@@ -44,15 +42,15 @@ from src.utils.paths import default_raw_data_dir
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Convert DroneRFa .mat IQ files to STFT or SCF/FAM .h5 files")
     parser.add_argument("--feature", choices=("stft", "scf"), default="stft", help="Feature type to precompute")
-    parser.add_argument("--rf-mode", choices=("normal", "reverse", "dual", "independent"), default="normal",
-                        help="Reverse swaps non-background channels. Dual pairs RF0 and RF1 per slice "
-                             "for all classes. Independent writes one row per RF per slice (default: normal)")
+    parser.add_argument("--rf-mode", choices=("normal", "reverse", "independent"), default="normal",
+                        help="Reverse swaps non-background channels. Independent writes one row per RF per slice "
+                             "(default: normal)")
     parser.add_argument("--data-dir", type=str, default=default_raw_data_dir(), help="Directory containing .mat files")
     parser.add_argument(
         "--output-dir",
         type=str,
         default=None,
-        help="Output .h5 directory (default: <data-dir-parent>/DroneRFa_<feature>_16class[_reverse|_dual|_independent][_cleaned]_h5)",
+        help="Output .h5 directory (default: <data-dir-parent>/DroneRFa_<feature>_16class[_reverse|_independent][_cleaned]_h5)",
     )
     parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH,
                         help="IQ points per sample (default: %(default)s, 100 ms at 100 MHz)")
@@ -82,8 +80,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pair-chunk-size", type=int, default=DEFAULT_PAIR_CHUNK_SIZE,
                         help="Number of (k, l) channel pairs per torch batch (scf only)")
     args = parser.parse_args(argv)
-    if args.rf_mode == "dual" and args.cleaning_manifest is not None:
-        parser.error("--rf-mode dual does not support --cleaning-manifest")
     common = {
         "rf_mode": args.rf_mode,
         "sample_length": args.sample_length,

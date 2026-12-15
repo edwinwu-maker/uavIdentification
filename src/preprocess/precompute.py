@@ -86,26 +86,20 @@ def process_one_mat(
     logger.info("Processing: %s", mat_name)
     os.makedirs(output_dir, exist_ok=True)
     with h5py.File(mat_path, "r") as src:
-        if config.rf_mode == "dual":
-            if cleaning_manifest is not None:
-                raise ValueError("Dual RF mode does not support cleaning manifests")
-            num_samples = count_paired_iq_samples(src, sample_length=sample_length)
-            channel_selected = {ch: range(num_samples) for ch in rf_channels}
+        if config.rf_mode == "independent":
+            # 两路共用原始切片编号，但按单通道行写入，清洗后允许只保留一路。
+            count = count_paired_iq_samples(src, sample_length=sample_length)
+            channel_counts = dict.fromkeys(rf_channels, count)
         else:
-            if config.rf_mode == "independent":
-                # 两路共用原始切片编号，但按单通道行写入，清洗后允许只保留一路。
-                count = count_paired_iq_samples(src, sample_length=sample_length)
-                channel_counts = dict.fromkeys(rf_channels, count)
-            else:
-                channel_counts = {
-                    ch: count_iq_samples(src, rf_channel=ch, sample_length=sample_length) for ch in rf_channels
-                }
-            channel_selected = (
-                {ch: list(range(cnt)) for ch, cnt in channel_counts.items()}
-                if cleaning_manifest is None
-                else cleaning_manifest.selected_indices_for_file(mat_name, channel_counts)
-            )
-            num_samples = sum(len(indices) for indices in channel_selected.values())
+            channel_counts = {
+                ch: count_iq_samples(src, rf_channel=ch, sample_length=sample_length) for ch in rf_channels
+            }
+        channel_selected = (
+            {ch: list(range(cnt)) for ch, cnt in channel_counts.items()}
+            if cleaning_manifest is None
+            else cleaning_manifest.selected_indices_for_file(mat_name, channel_counts)
+        )
+        num_samples = sum(len(indices) for indices in channel_selected.values())
         if cleaning_manifest is not None and num_samples == 0:
             logger.info("Skipping %s: no keep samples in cleaning manifest", mat_name)
             return mat_name, 0
@@ -142,8 +136,7 @@ def _write_stft_samples(src, h5f, mat_name, label, channel_selected, config: Stf
                 output_time_bins=DEFAULT_OUTPUT_TIME_BINS,
             ).cpu().numpy()
             write_samples(h5f, "stft", channel_offset + batch_pos, batch_stft, label, rf_channel, batch_src_idx)
-        if config.rf_mode != "dual":
-            channel_offset += len(selected_indices)
+        channel_offset += len(selected_indices)
 
 
 def _write_scf_samples(src, h5f, mat_name, label, channel_selected, config: ScfConfig):
@@ -179,8 +172,7 @@ def _write_scf_samples(src, h5f, mat_name, label, channel_selected, config: ScfC
             )
             write_samples(h5f, "scf", channel_offset + local_idx, scf.detach().cpu().numpy()[None],
                           label, rf_channel, [sample_idx])
-        if config.rf_mode != "dual":
-            channel_offset += len(selected_indices)
+        channel_offset += len(selected_indices)
     return f_axis, alpha_axis
 
 
