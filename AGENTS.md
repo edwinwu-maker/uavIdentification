@@ -9,11 +9,13 @@ Project guidance for coding agents working in this repository.
   ```powershell
   conda activate droneRFa
   ```
-- On macOS, use the local virtual environment at `~/Desktop/venv`:
+- On macOS, use either `~/Desktop/venv` or `~/venv-3.12` for project commands and verification.
   ```bash
   ~/Desktop/venv/bin/python <script-or-command>
+  # or
+  ~/venv-3.12/bin/python <script-or-command>
   ```
-- On macOS, GPU/MPS availability checks may return false inside the Codex default sandbox even when the same `~/Desktop/venv` environment reports MPS as available in the user's terminal. For MPS/Metal validation, prefer the user's terminal result or run the check outside the sandbox when approval is available.
+- On macOS, GPU/MPS availability checks may return false inside the Codex default sandbox even when the same virtual environment reports MPS as available in the user's terminal. For MPS/Metal validation, prefer the user's terminal result or run the check outside the sandbox when approval is available.
 - Prefer commands that run from the repository root:
   - Windows: `E:\code\python\droneRFa`
   - macOS: `~/Desktop/code/uavIdentification`
@@ -43,8 +45,8 @@ Project guidance for coding agents working in this repository.
 - Define success criteria before non-trivial changes.
 - For bug fixes, reproduce the issue when practical, then verify the fix.
 - For new behavior, add or run focused tests when the repository supports it.
-- Run verification inside the `droneRFa` conda environment.
-- On macOS, run verification with `~/Desktop/venv`.
+- On Windows, run verification inside the `droneRFa` conda environment.
+- On macOS, run verification with either `~/Desktop/venv` or `~/venv-3.12`.
 - If tests under an ignored directory fail because they expect non-existent production APIs, do not make production code satisfy those tests unless the API is part of the actual task requirements.
 - If verification cannot be run, explain exactly why.
 

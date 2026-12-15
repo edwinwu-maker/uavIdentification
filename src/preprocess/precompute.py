@@ -92,9 +92,14 @@ def process_one_mat(
             num_samples = count_paired_iq_samples(src, sample_length=sample_length)
             channel_selected = {ch: range(num_samples) for ch in rf_channels}
         else:
-            channel_counts = {
-                ch: count_iq_samples(src, rf_channel=ch, sample_length=sample_length) for ch in rf_channels
-            }
+            if config.rf_mode == "independent":
+                # 两路共用原始切片编号，但按单通道行写入，清洗后允许只保留一路。
+                count = count_paired_iq_samples(src, sample_length=sample_length)
+                channel_counts = dict.fromkeys(rf_channels, count)
+            else:
+                channel_counts = {
+                    ch: count_iq_samples(src, rf_channel=ch, sample_length=sample_length) for ch in rf_channels
+                }
             channel_selected = (
                 {ch: list(range(cnt)) for ch, cnt in channel_counts.items()}
                 if cleaning_manifest is None
@@ -183,7 +188,10 @@ def precompute(
     config: StftConfig | ScfConfig, *, data_dir: str, output_dir: str | None,
     include_labels: list[int] | None, manifest_path: str | None,
 ) -> None:
-    cleaning_manifest = load_cleaning_manifest(manifest_path, rf_mode=config.rf_mode) if manifest_path else None
+    cleaning_manifest = (
+        load_cleaning_manifest(manifest_path, rf_mode=config.rf_mode, sample_length=config.sample_length)
+        if manifest_path else None
+    )
     output_dir = os.path.expanduser(output_dir) if output_dir else default_h5_dir(
         config.feature, data_dir, rf_mode=config.rf_mode, cleaned=cleaning_manifest is not None,
     )

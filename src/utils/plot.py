@@ -151,9 +151,9 @@ class _FeatureImagePlotter(_ReusableFigurePlotter):
 class StftReviewPlotter(_FeatureImagePlotter):
     """复用单个画布批量保存仅含审核编号的盲审 STFT PNG（固定 [-3, 3] z-score 色阶）。"""
 
-    def __init__(self, *, dpi: int = 120) -> None:
+    def __init__(self, *, dpi: int = 120, dual: bool = False) -> None:
         super().__init__(
-            figsize=(10, 5),
+            figsize=(10, 5), dual=dual,
             xlabel="Frequency bin",
             ylabel="Time bin",
             colorbar_label="Normalized power (z-score)",

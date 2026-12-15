@@ -179,7 +179,9 @@ class CleaningManifest:
         return {rf_channel: list(keep_by_channel.get(rf_channel, ())) for rf_channel in channel_sample_counts}
 
 
-def load_cleaning_manifest(manifest_path: str | Path, *, rf_mode: str = "normal") -> CleaningManifest:
+def load_cleaning_manifest(
+    manifest_path: str | Path, *, rf_mode: str = "normal", sample_length: int | None = None,
+) -> CleaningManifest:
     """读取并严格校验 deepcluster_cleaning_manifest.csv。"""
     path = Path(manifest_path).expanduser()
     keep_lists: dict[str, dict[int, list[int]]] = defaultdict(lambda: defaultdict(list))
@@ -189,6 +191,8 @@ def load_cleaning_manifest(manifest_path: str | Path, *, rf_mode: str = "normal"
     decision_counts: Counter[str] = Counter()
     seen_keys: set[tuple[str, int, int]] = set()
 
+    selected = set()
+    unselected = set()
     for row_num, row, _source_file, expected_label, rf_channel, sample_idx, key in iter_validated_physical_csv(
         path,
         required_columns=REQUIRED_MANIFEST_COLUMNS,
@@ -198,7 +202,22 @@ def load_cleaning_manifest(manifest_path: str | Path, *, rf_mode: str = "normal"
         allowed_suffixes=SUPPORTED_SOURCE_SUFFIXES,
     ):
         decision = str(row.get("decision", "")).strip().lower()
-        if decision not in DECISIONS:
+        if rf_mode == "independent":
+            length = parse_int_field(row.get("sample_length", ""), "sample_length", row_num, path.name)
+            if sample_length is None:
+                sample_length = length
+            if length <= 0 or length != sample_length:
+                raise ValueError(f"Inconsistent sample_length in {path}")
+            if expected_label == 0 and decision != "keep":
+                raise ValueError("Background must keep both channels")
+            if decision == "not_selected":
+                unselected.add((key[0], sample_idx))
+            if expected_label and decision == "keep":
+                pair = key[0], sample_idx
+                if pair in selected:
+                    raise ValueError(f"Multiple selected channels for {pair}")
+                selected.add(pair)
+        if decision not in DECISIONS and not (rf_mode == "independent" and decision == "not_selected"):
             raise ValueError(f"Invalid decision={decision!r} in {path.name} row {row_num}")
         if key in seen_keys:
             raise ValueError(f"Duplicate sample identity {key} in {path.name} row {row_num}")
@@ -214,6 +233,10 @@ def load_cleaning_manifest(manifest_path: str | Path, *, rf_mode: str = "normal"
         if decision == "keep":
             keep_lists[file_id][rf_channel].append(sample_idx)
 
+    if unselected - selected:
+        raise ValueError("not_selected requires a kept partner")
+    if rf_mode == "independent" and any((fid, 1 - ch, idx) not in seen_keys for fid, ch, idx in seen_keys):
+        raise ValueError("Missing RF partner in independent manifest")
     if decision_counts["keep"] == 0:
         raise ValueError(f"Cleaning manifest contains no 'keep' samples: {path}")
 
@@ -227,5 +250,5 @@ def load_cleaning_manifest(manifest_path: str | Path, *, rf_mode: str = "normal"
         max_index_by_file_channel={fid: dict(sorted(chs.items())) for fid, chs in max_indices.items()},
         manifest_file_ids=frozenset(manifest_file_ids),
         file_labels=file_labels,
-        decision_counts={action: int(decision_counts[action]) for action in sorted(DECISIONS)},
+        decision_counts={action: int(decision_counts[action]) for action in sorted(DECISIONS.union(decision_counts))},
     )

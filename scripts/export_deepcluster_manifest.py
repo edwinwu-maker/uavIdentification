@@ -1,6 +1,7 @@
 """按人工确认结果轻量导出 DeepCluster 清洗清单、统计报告与决策 t-SNE 图（不复制 H5 数据）。
 
 Usage:
+  python scripts/export_deepcluster_manifest.py --data-dir ... --work-dir rf0 rf1 --pair-review draft/pair_review.csv --output-dir final
   python scripts/export_deepcluster_manifest.py --data-dir ... --work-dir outputs/stft_deepcluster --output-dir ...
   python scripts/export_deepcluster_manifest.py --data-dir ... --work-dir outputs/stft_deepcluster_ch0 outputs/stft_deepcluster_ch1 --passthrough-labels 2 3 5 7 9 --output-dir ...
   ~/Desktop/venv/bin/python scripts/export_deepcluster_manifest.py --data-dir ... --work-dir outputs/stft_deepcluster_ch0 outputs/stft_deepcluster_ch1 --passthrough-labels 2 3 5 7 9 --output-dir ...
@@ -20,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.cleaning.export import build_reviewed_deepcluster_manifest, resolve_deepcluster_decisions
+from src.cleaning.pairs import write_pair_reviews
 from src.cleaning.manifest import validate_separate_dirs
 from src.cleaning.visualization import read_deepcluster_tsne, write_deepcluster_decision_plot
 from src.utils.files import compute_file_sha256, read_csv_records, write_csv, write_json
@@ -43,6 +45,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="One or more DeepCluster work directories")
     parser.add_argument("--passthrough-labels", type=int, nargs="*", default=None,
                         help="Optional original UAV class labels to passthrough as keep (e.g. 2 3 5 7 9)")
+    parser.add_argument("--pair-review", type=Path, help="Reviewed independent pair_review.csv")
     parser.add_argument("--output-dir", required=True,
                         help="New output directory for manifest, report, and decision t-SNE plots")
     return parser.parse_args(argv)
@@ -100,7 +103,7 @@ def main(argv: list[str] | None = None) -> None:
 
     runs = [_load_work_dir_run(work_dir) for work_dir in work_dirs]
     manifest, statistics = build_reviewed_deepcluster_manifest(
-        data_dir=source_root, work_dir_runs=runs, passthrough_labels=args.passthrough_labels,
+        data_dir=source_root, work_dir_runs=runs, pair_review=args.pair_review, passthrough_labels=args.passthrough_labels,
     )
     if not manifest:
         raise ValueError("Cannot write an empty cleaning manifest")
@@ -108,6 +111,10 @@ def main(argv: list[str] | None = None) -> None:
     # 全部身份、指纹与源 H5 元数据校验通过后再创建输出目录并写文件。
     output_dir.mkdir(parents=True)
     write_csv(output_dir / "deepcluster_cleaning_manifest.csv", manifest, list(manifest[0]))
+
+    if "candidate_decision" in manifest[0]:
+        statistics.update(write_pair_reviews(source_root, output_dir, manifest))
+        statistics["pair_review_sha256"] = compute_file_sha256(args.pair_review) if args.pair_review else None
 
     multi_run = len(runs) > 1
     per_work_dir_tsne: dict[str, dict[str, object]] = {}

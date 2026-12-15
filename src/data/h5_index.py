@@ -36,6 +36,12 @@ def build_h5_index(root: Path, feature: str, *, clustering: bool = False) -> lis
         with h5py.File(path, "r") as h5f:
             meta = read_h5_metadata(h5f, feature, require_indices=clustering)
             settings = feature_settings(h5f, feature)
+            if meta.rf_mode == "independent":
+                cleaned = "cleaning_manifest_sha256" in h5f.attrs
+                if cleaned == clustering:
+                    raise ValueError(f"Expected independent candidates for clustering and cleaned data for training: {path}")
+                if cleaned:
+                    settings["cleaning_manifest_sha256"] = h5f.attrs["cleaning_manifest_sha256"]
         if clustering and settings["spatial_shape"] != (1024, 1024):
             raise ValueError(f"Expected 1024x1024 STFT in {path}")
         if meta.rf_mode is not None:

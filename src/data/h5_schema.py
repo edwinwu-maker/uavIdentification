@@ -56,6 +56,14 @@ def read_h5_metadata(
             raise ValueError(f"Expected rf_mode=dual and RF0, RF1 in that order in {path}")
         if np.unique(indices).size != shape[0]:
             raise ValueError(f"Duplicate source_sample_idx in {path}")
+    elif mode == "independent":
+        if indices is None or len(set(zip(channels, indices))) != len(indices):
+            raise ValueError(f"Missing or duplicate independent sample identity in {path}")
+        if "cleaning_manifest_sha256" not in h5f.attrs or label == BACKGROUND_LABEL:
+            if not np.array_equal(np.sort(indices[channels == 0]), np.sort(indices[channels == 1])):
+                raise ValueError(f"Missing independent RF partner in {path}")
+        elif np.unique(indices).size != len(indices):
+            raise ValueError(f"Multiple selected channels for one time slice in {path}")
     elif mode not in (None, "normal", "reverse"):
         raise ValueError(f"Invalid rf_mode={mode!r} in {path}")
     # 背景样本的物理通道不随模式变化，不能用于推断目录的 RF 模式。

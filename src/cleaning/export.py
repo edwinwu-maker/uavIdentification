@@ -14,6 +14,7 @@ from src.cleaning.manifest import (
     SOURCE_IDENTITY_FIELDS,
     parse_review_boolean,
 )
+from src.cleaning.pairs import select_pairs
 from src.cleaning.review import hash_json_payload, source_identity_to_key, validate_sample_review_row
 from src.data.h5_index import research_h5_files
 from src.data.h5_schema import read_h5_metadata
@@ -172,7 +173,7 @@ def summarize_deepcluster_manifest(
     excluded_files: list[str],
 ) -> dict[str, object]:
     """按总体、类别、源文件、RF 通道和距离编码汇总清洗处置统计。"""
-    sorted_decisions = sorted(DECISIONS)
+    sorted_decisions = sorted(DECISIONS.union(row["decision"] for row in manifest))
     per_class = {}
     for label in sorted({int(row["original_label"]) for row in manifest}):
         rows = [row for row in manifest if int(row["original_label"]) == label]
@@ -225,6 +226,7 @@ def build_reviewed_deepcluster_manifest(
     *,
     data_dir: str | Path,
     work_dir_runs: Sequence[Mapping[str, object]],
+    pair_review: str | Path | None = None,
     passthrough_labels: Iterable[int] | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     """校验多运行目录审核结果与源 H5 元数据，生成轻量清洗清单与统计（不复制 STFT 数据）。"""
@@ -309,9 +311,22 @@ def build_reviewed_deepcluster_manifest(
     excluded_files = [p.name for p in all_source_paths if p not in source_paths]
 
     # 仅读取源 H5 元数据与形状做身份校验，不读取 stft[:] 像素数据。
+    independent = None
+    sample_length = None
     for path in source_paths:
         with h5py.File(path, "r") as source:
             meta = read_h5_metadata(source, "stft", require_indices=True)
+            if independent is None:
+                independent = meta.rf_mode == "independent"
+            if independent != (meta.rf_mode == "independent"):
+                raise ValueError("Cannot mix independent and legacy files")
+            if independent:
+                if passthrough_label_set or excluded_files or "cleaning_manifest_sha256" in source.attrs:
+                    raise ValueError("Independent export requires full candidate coverage without UAV passthrough")
+                length = int(source.attrs["sample_length"])
+                if sample_length is not None and length != sample_length:
+                    raise ValueError("Inconsistent candidate sample_length")
+                sample_length = length
             count = len(meta.labels)
             label = parse_label(path.name)
             labels_arr, rf_channels, sample_indices = meta.labels, meta.rf_channels, meta.source_indices
@@ -351,6 +366,12 @@ def build_reviewed_deepcluster_manifest(
         for path in source_paths
         for row in sorted(by_file[path.name], key=lambda item: int(item["source_row_idx"]))
     ]
+    if independent:
+        for row in raw_manifest:
+            row["sample_length"] = sample_length
+        select_pairs(raw_manifest, pair_review)
+    elif pair_review is not None:
+        raise ValueError("--pair-review requires independent candidates")
     extra_fields = [f for f in dict.fromkeys(k for row in raw_manifest for k in row) if f not in MANIFEST_CORE_FIELDS]
     fields = [*MANIFEST_CORE_FIELDS, *extra_fields]
     manifest = [{field: row.get(field, "") for field in fields} for row in raw_manifest]

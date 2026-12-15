@@ -6,7 +6,7 @@
 
 原始标签为 T 编码的二进制整数值（全部 25 类对应 `0-24`，研究类别为 `0-16`），H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-16`，混淆矩阵显示原始标签。`precompute_h5.py` 和 `generate_h5_png.py` 默认处理输入目录中的所有 DroneRFa 类别（含飞控器）；训练/评估的 H5 加载及 DeepCluster 清洗自动排除飞控器，无需额外指定排除飞控器标签。
 
-`T0000` 始终按 `RF0`、`RF1` 的顺序生成独立单通道样本。其他文件默认按 `S` 编码选择通道（`--rf-mode normal`），`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。`--rf-mode reverse` 交换这两组的通道，保留原始标签。STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 的 `rf_mode` 属性记录选择模式，逐样本 `/rf_channel` 数据集记录实际通道。
+`T0000` 始终按 `RF0`、`RF1` 的顺序生成独立单通道样本。其他文件默认按 `S` 编码选择通道（`--rf-mode normal`），`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。`--rf-mode reverse` 交换这两组的通道，保留原始标签。推荐离线清洗使用 `--rf-mode independent`，保留双路独立候选，详见下文“双路候选清洗与人工择优”。`dual` 仅用于配对对比，形状为 `(N, 2, H, W)`。其余模式的 STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 的 `rf_mode` 属性记录选择模式，逐样本 `/rf_channel` 数据集记录实际通道。
 
 ## 数据集
 
@@ -21,10 +21,12 @@
 
 ## 运行环境
 
-macOS 上优先使用本地虚拟环境：
+macOS 上可使用 `~/Desktop/venv` 或 `~/venv-3.12` 运行项目和验证代码。根据本机环境任选一条命令。
 
 ```bash
 ~/Desktop/venv/bin/python <script-or-command>
+# 或
+~/venv-3.12/bin/python <script-or-command>
 ```
 
 Windows 上使用 `droneRFa` conda 环境：
@@ -118,7 +120,7 @@ python <script-or-command>
 
 ## 常用命令
 
-以下命令默认从仓库根目录运行。macOS 可将 `python` 替换为 `~/Desktop/venv/bin/python`。
+以下命令默认从仓库根目录运行。macOS 可将示例中的 `python` 或 `~/Desktop/venv/bin/python` 换成本机虚拟环境的解释器，例如 `~/venv-3.12/bin/python`。
 
 ### 反向 RF 通道预计算
 
@@ -173,6 +175,45 @@ python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/Drone
 H5 生成的 STFT 图片默认保存到 H5 目录旁的 `stft_png/`，SCF/FAM 图片默认保存到 H5 目录旁的 `scf_png/`，按类别子目录组织且文件名包含 H5 中记录的实际 RF 通道编号。图片与模型输入一致：STFT 显示逐样本 z-score 归一化功率（色条不表示可跨图片比较的绝对功率），SCF/FAM 经过 dB 压缩与主定义域 z-score 归一化。
 
 实验使用带 `16class` 的独立目录和文件名，不覆盖已有产物。DeepCluster 实验使用独立 `work-dir` 保存训练与审核产物。
+
+### 双路候选清洗与人工择优
+
+以下为仓库根目录下的 Bash 示例，使用已激活的 Python 环境。每次实验使用新目录。候选 H5 每个完整时间片有两行，按 RF0、RF1 分块写入。按 `(文件名, source_sample_idx)` 配对，不能按相邻行配对。只有经清单回算的 independent H5 可用于监督训练。
+
+```bash
+python scripts/precompute_h5.py --feature stft --rf-mode independent --include-labels {0..16} --output-dir outputs/candidates
+for ch in 0 1; do
+  python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --labels {1..16} --rf-channels "$ch" --work-dir "outputs/rf$ch"
+done
+```
+
+分别填写两个目录的 `cluster_review.csv` 和 `sample_review.csv`（规则见下节）。覆盖全部无人机类别，不传 `--passthrough-labels`。背景自动保留两路。
+
+```bash
+python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates --work-dir outputs/rf0 outputs/rf1 --output-dir outputs/draft
+```
+
+查看 `outputs/draft/pair_images`，上图 RF0、下图 RF1。在 `pair_review.csv` 中填写 `selected_rf=0` 或 `1` 及 `confirmed=true`。仅两路均 keep 时需要择优。结构不清晰时留空，两路均隔离。固定色阶显示各自归一化的 STFT，不能比较绝对功率。冻结聚类审核后，使用同一批数据重新导出。
+
+```bash
+python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates --work-dir outputs/rf0 outputs/rf1 --pair-review outputs/draft/pair_review.csv --output-dir outputs/final
+manifest=outputs/final/deepcluster_cleaning_manifest.csv
+for feature in stft scf; do
+  python scripts/precompute_h5.py --rf-mode independent --feature "$feature" --cleaning-manifest "$manifest" --output-dir "outputs/clean_$feature"
+done
+```
+
+保持原始数据目录与 `--sample-length` 一致。训练时显式指定对应清洗目录。清单中 `candidate_decision`、`candidate_reason` 保留择优前的结论，t-SNE 也显示该阶段的决定。最终仅 `decision=keep` 写入训练数据。`not_selected` 表示两路均有效时未被选中的一路。
+
+独立盲审按机型、距离和 S 高位分层，每层最多抽 15 对，任一通道进入开发审核即排除整对。请由独立审核者按随机编号看图，隐藏元数据，逐行填写 `manual_label`，不得回填至开发审核。
+
+```bash
+python scripts/eval_cleaning_audit.py sample --paired --data-dir outputs/candidates --output-dir outputs/audit --exclude-review-csv outputs/rf0/sample_review.csv outputs/rf1/sample_review.csv
+# 完成 audit.csv 的独立标注后运行
+python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.csv --cleaning-manifest "$manifest"
+```
+
+查看报告的 `paired.overall` 及分组结果。成对指标仅使用两路都有明确标注的时间片。原规则漏选率为仅反向通道有效的对数除以至少一路有效的对数。累计结果描述抽样集，不能直接当作全量数据比例。顶层指标按物理通道样本统计。
 
 ### DeepCluster 独立图传清洗
 

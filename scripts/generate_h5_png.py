@@ -1,6 +1,7 @@
 """从预计算 STFT 或 SCF/FAM .h5 文件批量导出单通道或双通道对比 PNG 图像。
 
 Usage:
+  python scripts/generate_h5_png.py --feature stft --h5-dir .../DroneRFa_stft_16class_independent_h5
   python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_dual_h5
   python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_dual_h5
   python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
@@ -59,6 +60,8 @@ def process_one_h5(h5_path: str, save_root: str | None, *, feature: str) -> None
         dual = meta.rf_mode == "dual"
         if save_root is None:
             folder = f"{feature}_dual_png" if dual else f"{feature}_png"
+            if meta.rf_mode == "independent":
+                folder = f"{feature}_independent_png"
             save_root = str(Path(h5_path).parent.parent / folder)
         logger.info("Processing: %s | Output: %s", h5_name, save_root)
         num_samples = len(meta.labels)
@@ -71,12 +74,12 @@ def process_one_h5(h5_path: str, save_root: str | None, *, feature: str) -> None
                     rf_channel = (0, 1)
                     title = f"{feature.upper()} — Sample {sample_idx} (label={label})"
                 else:
-                    sample_idx = i
+                    sample_idx = int(meta.source_indices[i]) if meta.rf_mode == "independent" else i
                     rf_channel = int(rf_channels[i])
                     title = (
-                        f"RF{rf_channel} — Sample {i} (label={label})"
+                        f"RF{rf_channel} — Sample {sample_idx} (label={label})"
                         if feature == "stft"
-                        else f"RF{rf_channel} SCF - Sample {i} (label={label})"
+                        else f"RF{rf_channel} SCF - Sample {sample_idx} (label={label})"
                     )
                 save_path = build_sample_png_path(save_root, drone_code, stem, sample_idx, rf_channel)
                 # 逐行读取放在 try 外，读取错误向外传播，仅绘图失败时继续。

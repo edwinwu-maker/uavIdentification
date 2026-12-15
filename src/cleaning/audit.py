@@ -20,6 +20,7 @@ from src.cleaning.manifest import (
 )
 from src.cleaning.dataset import scan_clean_stft_h5
 from src.cleaning.review import make_review_id
+from src.data.drone_rfa_io import rf_channels_from_filename, signal_code_from_filename
 from src.data.labels import DEFAULT_CLEANING_LABELS, UAV_LABELS
 from src.utils.files import H5FileHandleCache, compute_file_sha256, write_csv, write_json
 from src.utils.plot import StftReviewPlotter
@@ -62,9 +63,10 @@ def sample_cleaning_audit_set(
     rf_channels: Sequence[int] = DEFAULT_AUDIT_RF_CHANNELS,
     per_stratum: int = 15,
     seed: int = 42,
+    paired: bool = False,
     exclude_review_csvs: Sequence[str | Path] | None = None,
 ) -> dict[str, object]:
-    """按 (original_label, rf_channel) 分层随机盲抽独立审计集并写出 audit.csv 与盲审 PNG。"""
+    """按类别与通道分层盲抽；配对模式按类别、距离和 S 高位抽取完整时间片。"""
     if per_stratum <= 0:
         raise ValueError("per_stratum must be positive")
     label_list = sorted({int(label) for label in labels})
@@ -84,32 +86,46 @@ def sample_cleaning_audit_set(
     excluded_keys = _load_excluded_review_keys(exclude_paths)
 
     label_set, channel_set = set(label_list), set(channel_list)
-    strata: dict[tuple[int, int], list] = defaultdict(list)
+    if paired and channel_list != [0, 1]:
+        raise ValueError("Paired audit requires both channels")
+    strata = defaultdict(list)
     excluded_hits = 0
+    partners = {}
     for sample in scan_clean_stft_h5(source_root):
         if sample.label not in label_set or sample.rf_channel not in channel_set:
             continue
-        if physical_sample_key(Path(sample.path).name, sample.rf_channel, sample.source_sample_idx) in excluded_keys:
+        path = Path(sample.path)
+        key = physical_sample_key(path.name, sample.rf_channel, sample.source_sample_idx)
+        if key in excluded_keys or (paired and (key[0], 1 - key[1], key[2]) in excluded_keys):
             excluded_hits += 1
             continue
-        strata[(sample.label, sample.rf_channel)].append(sample)
-
+        if paired:
+            partners.setdefault((path.name, sample.source_sample_idx), []).append(sample)
+        else:
+            strata[f"T{sample.label:04b}_RF{sample.rf_channel}"].append([sample])
+    for (name, idx), pair in partners.items():
+        if sorted(s.rf_channel for s in pair) != [0, 1]:
+            raise ValueError(f"Missing partner for {name} slice {idx}")
+        code = signal_code_from_filename(name)
+        strata[f"T{pair[0].label:04b}_{_distance(name)}_S{code[1]}"].append(pair)
     if not strata:
         raise ValueError("No candidate samples available after label/channel/exclude filtering")
 
     rng = np.random.default_rng(seed)
     selected_samples = []
-    per_stratum_counts: dict[str, dict[str, int]] = {}
-    for label, rf_channel in sorted(strata):
-        candidates = sorted(strata[(label, rf_channel)], key=lambda item: (Path(item.path).name, item.row_idx))
+    per_stratum_counts = {}
+    for group, candidates in sorted(strata.items(), key=lambda item: (item[1][0][0].label, item[0])):
         chosen = [candidates[pos] for pos in sorted(rng.permutation(len(candidates))[:per_stratum].tolist())]
-        selected_samples.extend(chosen)
-        per_stratum_counts[f"T{label:04b}_RF{rf_channel}"] = {
-            "label": label,
-            "rf_channel": rf_channel,
+        selected_samples.extend(sample for unit in chosen for sample in unit)
+        first = candidates[0][0]
+        per_stratum_counts[group] = {
+            "label": first.label,
+            "rf_channel": None if paired else first.rf_channel,
             "candidate_count": len(candidates),
             "sampled_count": len(chosen),
         }
+    if paired:
+        rng.shuffle(selected_samples)
 
     # 按分层结果确定性写出盲审图片；仅显示 A000001 短编号，避免先入为主。
     (dest_root / "audit_images").mkdir(parents=True, exist_ok=True)
@@ -135,9 +151,14 @@ def sample_cleaning_audit_set(
                 "manual_label": "",
             })
 
-    write_csv(dest_root / "audit.csv", audit_rows, AUDIT_CSV_FIELDS)
+    if paired:
+        for row in audit_rows:
+            row["paired"] = True
+    fields = (*AUDIT_CSV_FIELDS, "paired") if paired else AUDIT_CSV_FIELDS
+    write_csv(dest_root / "audit.csv", audit_rows, fields)
     report: dict[str, object] = {
         "review_type": "held_out_cleaning_audit_sampling",
+        "paired": paired,
         "data_dir": str(source_root),
         "output_dir": str(dest_root),
         "labels": label_list,
@@ -243,9 +264,16 @@ def evaluate_cleaning_audit(
 
     audit_rows: list[dict[str, object]] = []
     seen_audit: set[tuple[str, int, int]] = set()
+    paired = None
     for row_num, row, source_file, expected_label, rf_channel, sample_idx, key in iter_validated_physical_csv(
-        audit_path, required_columns=REQUIRED_AUDIT_COLUMNS, label="Audit CSV", validate_drone_filename=True
+        audit_path, required_columns=REQUIRED_AUDIT_COLUMNS, label="Audit CSV", validate_drone_filename=True, rf_mode="independent"
     ):
+        is_pair = parse_review_boolean(row.get("paired", ""), "paired")
+        if paired is not None and is_pair != paired:
+            raise ValueError("Mixed audit modes")
+        paired = is_pair
+        if not paired and rf_channel not in rf_channels_from_filename(source_file):
+            raise ValueError(f"Unexpected RF channel in {source_file}")
         manual_label = parse_manual_label(row.get("manual_label", ""), context=f"{audit_path.name} row {row_num}")
         if key in seen_audit:
             raise ValueError(f"Duplicate audit sample identity {key} in {audit_path.name} row {row_num}")
@@ -266,7 +294,7 @@ def evaluate_cleaning_audit(
         manifest_path, required_columns=REQUIRED_MANIFEST_COLUMNS, label="Cleaning manifest"
     ):
         decision = str(row.get("decision", "")).strip().lower()
-        if decision not in DECISIONS:
+        if decision not in DECISIONS and not (paired and decision == "not_selected"):
             raise ValueError(f"Invalid decision={decision!r} in {manifest_path.name} row {row_num}")
         if key in manifest_lookup:
             raise ValueError(f"Duplicate sample identity {key} in {manifest_path.name} row {row_num}")
@@ -325,6 +353,7 @@ def evaluate_cleaning_audit(
     }
 
     return {
+        **({"paired": _paired_report(matched_all)} if paired else {}),
         "review_type": "held_out_cleaning_audit",
         "audit_csv": str(audit_path),
         "audit_csv_sha256": compute_file_sha256(audit_path),
@@ -334,3 +363,66 @@ def evaluate_cleaning_audit(
         "per_rf_channel": per_rf_channel,
         "per_class": per_class,
     }
+
+
+def _distance(filename):
+    return next((t for t in Path(filename).stem.split("_") if t in ("D00", "D01", "D10")), "unknown")
+
+
+def _paired_report(rows):
+    """同一批盲审时间片上模拟两种 S 规则，并按最终清单统计找回和漏选。"""
+    pairs = defaultdict(dict)
+    for row in rows:
+        pairs[row["source_file"], row["source_sample_idx"]][row["rf_channel"]] = row
+
+    groups = defaultdict(Counter)
+    unique_channels = defaultdict(set)
+    single_counts = Counter()
+    for (name, idx), pair in pairs.items():
+        if set(pair) != {0, 1}:
+            raise ValueError(f"Incomplete audit pair: {name} {idx}")
+        kept = [ch for ch in pair if pair[ch]["decision"] == "keep"]
+        if len(kept) > 1:
+            raise ValueError(f"Multiple selected channels: {name} {idx}")
+        normal, = rf_channels_from_filename(name)
+        labels = [pair[ch]["audit_label"] for ch in (normal, 1 - normal)]
+        counts = Counter(total=1)
+        if any(label not in ("video", "other") for label in labels):
+            counts["uncertain_or_blank"] += 1
+        else:
+            valid = [label == "video" for label in labels]
+            if all(valid):
+                counts["both"] += 1
+            elif any(valid):
+                counts["normal_only" if valid[0] else "reverse_only"] += 1
+            else:
+                counts["neither"] += 1
+            if sum(valid) == 1:
+                single_counts[name] += 1
+                unique_channels[name].add(normal if valid[0] else 1 - normal)
+            if kept:
+                counts["selected"] += 1
+                if pair[kept[0]]["audit_label"] == "video":
+                    counts["correct"] += 1
+                    counts["recovered"] += int(not valid[0])
+            elif any(valid):
+                counts["quarantined" if any(r["decision"] == "quarantine" for r in pair.values()) else "dropped"] += 1
+        for key in ("overall", f"T{pair[0]['original_label']:04b}", _distance(name), signal_code_from_filename(name)[:2]):
+            groups[key].update(counts)
+
+    report = {}
+    for group, c in groups.items():
+        videos = c["both"] + c["normal_only"] + c["reverse_only"]
+        report[group] = {
+            **c, "video_pairs": videos,
+            "normal_miss_rate": c["reverse_only"] / videos if videos else None,
+            "reverse_miss_rate": c["normal_only"] / videos if videos else None,
+            "retention": c["correct"] / videos if videos else None,
+            "precision": c["correct"] / c["selected"] if c["selected"] else None,
+        }
+    switched = sorted(k for k, v in unique_channels.items() if len(v) == 2)
+    report["files_with_both_single_channel_outcomes"] = switched
+    comparable = sum(n >= 2 for n in single_counts.values())
+    report["files_with_multiple_single_channel_slices"] = comparable
+    report["observed_switch_fraction"] = len(switched) / comparable if comparable else None
+    return report

@@ -24,11 +24,11 @@ def signal_code_from_filename(mat_file: str | os.PathLike[str]) -> str | None:
 
 
 def rf_channels_from_filename(mat_file: str | os.PathLike[str], *, rf_mode: str = "normal") -> tuple[int, ...]:
-    """按 S 编码选择 RF 通道，背景文件和 dual 模式均按 RF0、RF1 顺序读取。"""
-    if rf_mode not in ("normal", "reverse", "dual"):
+    """按 S 编码选择 RF 通道，背景文件、dual 和 independent 模式均按 RF0、RF1 顺序读取。"""
+    if rf_mode not in ("normal", "reverse", "dual", "independent"):
         raise ValueError(f"Invalid rf_mode: {rf_mode}")
     signal_code = signal_code_from_filename(mat_file)
-    if signal_code is None or rf_mode == "dual":
+    if signal_code is None or rf_mode in ("dual", "independent"):
         return (0, 1)
     channel = 0 if int(signal_code[1:], 2) <= 0b0111 else 1
     if rf_mode == "reverse":
