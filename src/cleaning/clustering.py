@@ -37,6 +37,22 @@ def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | Non
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
+def _enable_cuda_tf32() -> None:
+    """启用 CUDA matmul/cuDNN 卷积 TF32；优先使用 PyTorch 2.9+ 新接口避免弃用告警。"""
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "fp32_precision"):
+        matmul.fp32_precision = "tf32"
+    else:
+        matmul.allow_tf32 = True
+
+    cudnn = torch.backends.cudnn
+    cudnn_conv = getattr(cudnn, "conv", None)
+    if cudnn_conv is not None and hasattr(cudnn_conv, "fp32_precision"):
+        cudnn_conv.fp32_precision = "tf32"
+    else:
+        cudnn.allow_tf32 = True
+
+
 def _make_adamw(params, *, lr: float, weight_decay: float, device: torch.device) -> torch.optim.AdamW:
     """CUDA 下优先使用 fused AdamW 降低小网络逐参数内核启动开销。"""
     if device.type == "cuda":
@@ -339,8 +355,7 @@ def train_deepcluster(
     # 实测 cuDNN 在单通道轻量 CNN 上仅 bfloat16 受益于 channels_last；fp32/fp16 会退化。
     use_channels_last = device.type == "cuda" and amp_dtype == torch.bfloat16
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        _enable_cuda_tf32()
         torch.backends.cudnn.benchmark = True
     model.to(device=device, memory_format=torch.channels_last) if use_channels_last else model.to(device)
 
