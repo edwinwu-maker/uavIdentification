@@ -59,9 +59,10 @@ class _AsymmetricStem(nn.Module):
 class _SubbandProjection(nn.Module):
     """按频率划分 8 个子带并投影为 (B, 128, 8)；可选拼接最大值以保留离散谱峰。"""
 
-    def __init__(self, channels: int, include_max: bool = False) -> None:
+    def __init__(self, channels: int, include_max: bool = False, *, temporal_topk: bool = False) -> None:
         super().__init__()
         self.include_max = include_max
+        self.temporal_topk = temporal_topk
         in_channels = 2 * channels if include_max else channels
         self.projection = nn.Conv1d(in_channels, 128, kernel_size=1, bias=False)
         self.norm = nn.GroupNorm(1, 128)
@@ -69,7 +70,14 @@ class _SubbandProjection(nn.Module):
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         avg = F.adaptive_avg_pool2d(features, (8, 1))
         if self.include_max:
-            peak = F.adaptive_max_pool2d(features, (8, 1))
+            if self.temporal_topk:
+                # 先保留各时刻的子带频率峰值，再沿时间取前 20% 均值，减弱孤立突发。
+                time_bins = features.shape[-1]
+                peak = F.adaptive_max_pool2d(features, (8, time_bins))
+                k = max(1, round(time_bins * 0.2))
+                peak = peak.topk(k, dim=-1).values.mean(dim=-1, keepdim=True)
+            else:
+                peak = F.adaptive_max_pool2d(features, (8, 1))
             bands = torch.cat((avg, peak), dim=1).squeeze(-1)
         else:
             bands = avg.squeeze(-1)
@@ -117,7 +125,7 @@ class _ModulationEncoder(nn.Module):
 class _SubbandMILHead(nn.Module):
     """融合对齐的子带特征，输出 320 维全局与粗频段描述。"""
 
-    def __init__(self, channels: int) -> None:
+    def __init__(self, channels: int, *, use_gate: bool = True) -> None:
         super().__init__()
         # 先初始化共享层，再创建输入通道数随分支数变化的融合层。
         self.coarse = nn.Sequential(nn.Conv1d(128, 16, kernel_size=1), nn.AdaptiveAvgPool1d(4))
@@ -126,6 +134,9 @@ class _SubbandMILHead(nn.Module):
             nn.BatchNorm1d(128),
             nn.ReLU(inplace=True),
         )
+        self.use_gate = use_gate
+        if not use_gate:
+            return
         # 门控零初始化，使 Epoch 0 跨子带权重严格均匀为 1/8，避免初始聚类被随机子带绑架。
         self.band_gate = nn.Conv1d(128, 1, kernel_size=1)
         nn.init.zeros_(self.band_gate.weight)
@@ -135,10 +146,12 @@ class _SubbandMILHead(nn.Module):
 
     def forward(self, bands: torch.Tensor) -> torch.Tensor:
         bands = self.fusion(bands)
+        coarse = self.coarse(bands).flatten(1)
+        if not self.use_gate:
+            return torch.cat((bands.amax(dim=-1), bands.mean(dim=-1), coarse), dim=1)
         # 门控注意力与均值汇总各带响应，另保留 4 个粗频段的位置特征。
         weights = torch.softmax(self.band_gate(bands), dim=-1)
         attended = (bands * weights).sum(dim=-1)
-        coarse = self.coarse(bands).flatten(1)
         pooled = torch.cat((attended, bands.mean(dim=-1), coarse), dim=1)
         return self.dropout(self.post_norm(pooled))
 
@@ -162,10 +175,13 @@ class StftCNN(nn.Module):
             raise ValueError("in_channels must be 1 or 3")
         if stem_type not in ("standard", "standard_maxpool", "asymmetric"):
             raise ValueError("stem_type must be standard, standard_maxpool or asymmetric")
-        if pool_type not in ("avg", "avgmax", "subband_mil"):
-            raise ValueError("pool_type must be avg, avgmax or subband_mil")
-        if use_modulation and (pool_type != "subband_mil" or in_channels != 1):
-            raise ValueError("use_modulation requires pool_type='subband_mil' and single-channel STFT input")
+        if pool_type not in ("avg", "avgmax", "subband_mil", "subband_mil_v15"):
+            raise ValueError("pool_type must be avg, avgmax, subband_mil or subband_mil_v15")
+        self.use_subbands = pool_type in ("subband_mil", "subband_mil_v15")
+        if pool_type == "subband_mil_v15" and not use_modulation:
+            raise ValueError("subband_mil_v15 requires use_modulation=True")
+        if use_modulation and (not self.use_subbands or in_channels != 1):
+            raise ValueError("use_modulation requires subband_mil or subband_mil_v15 and single-channel STFT input")
         if not math.isfinite(mod_tau) or mod_tau <= 0:
             raise ValueError("mod_tau must be finite and positive")
         self.latent_dim = latent_dim
@@ -198,7 +214,7 @@ class StftCNN(nn.Module):
             ))
 
         # 旧模型先创建全连接层再初始化卷积，保留相同种子下的原始权重。
-        if pool_type != "subband_mil":
+        if not self.use_subbands:
             self.encoder_pool = nn.AdaptiveAvgPool2d(1)
             if pool_type == "avgmax":
                 self.encoder_maxpool = nn.AdaptiveMaxPool2d(1)
@@ -208,7 +224,13 @@ class StftCNN(nn.Module):
             if isinstance(module, nn.Conv2d):
                 nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
 
-        if pool_type == "subband_mil":
+        if pool_type == "subband_mil_v15":
+            # 保持 v1 的构造顺序与默认初始化，避免改变初始权重和随机数状态。
+            self.subbands = _SubbandProjection(256, include_max=True, temporal_topk=True)
+            self.encoder_fc = nn.Linear(128 + 128 + 16 * 4, latent_dim)
+            self.mil_head = _SubbandMILHead(256, use_gate=False)
+            self.modulation = _ModulationEncoder(mod_tau)
+        elif pool_type == "subband_mil":
             def _init_convs(root: nn.Module, *, skip: tuple[nn.Module, ...] = ()) -> None:
                 for module in root.modules():
                     if isinstance(module, (nn.Conv1d, nn.Conv2d)) and module not in skip:
@@ -227,7 +249,7 @@ class StftCNN(nn.Module):
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         """输入 (B, in_channels, F, T)，返回 (B, latent_dim) 有符号特征。"""
         features = self.encoder_conv(inputs)
-        if self.pool_type == "subband_mil":
+        if self.use_subbands:
             bands = self.subbands(features)
             if self.use_modulation:
                 bands = torch.cat((bands, self.modulation(inputs)), dim=1)
