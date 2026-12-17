@@ -57,17 +57,22 @@ class _AsymmetricStem(nn.Module):
 
 
 class _SubbandProjection(nn.Module):
-    """按频率划分 8 个子带，每带汇聚均值和最大值，输出 (B, 128, 8)。"""
+    """按频率划分 8 个子带并投影为 (B, 128, 8)；可选拼接最大值以保留离散谱峰。"""
 
-    def __init__(self, channels: int) -> None:
+    def __init__(self, channels: int, include_max: bool = False) -> None:
         super().__init__()
-        self.projection = nn.Conv1d(2 * channels, 128, kernel_size=1, bias=False)
+        self.include_max = include_max
+        in_channels = 2 * channels if include_max else channels
+        self.projection = nn.Conv1d(in_channels, 128, kernel_size=1, bias=False)
         self.norm = nn.GroupNorm(1, 128)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         avg = F.adaptive_avg_pool2d(features, (8, 1))
-        peak = F.adaptive_max_pool2d(features, (8, 1))
-        bands = torch.cat((avg, peak), dim=1).squeeze(-1)
+        if self.include_max:
+            peak = F.adaptive_max_pool2d(features, (8, 1))
+            bands = torch.cat((avg, peak), dim=1).squeeze(-1)
+        else:
+            bands = avg.squeeze(-1)
         return self.norm(self.projection(bands))
 
 
@@ -88,7 +93,7 @@ class _ModulationEncoder(nn.Module):
             nn.BatchNorm2d(128),
             nn.ReLU(inplace=True),
         )
-        self.subbands = _SubbandProjection(128)
+        self.subbands = _SubbandProjection(128, include_max=True)
 
     def _modulation_spectrum(self, inputs: torch.Tensor) -> torch.Tensor:
         # 仅压缩频率轴，保留原时间序列。AMP 下仍用 FP32 计算 FFT 和相对幅度。
@@ -97,8 +102,13 @@ class _ModulationEncoder(nn.Module):
             x = x - x.mean(dim=-1, keepdim=True)
             # 去掉直流项，256 和 512 个时间点均取前 128 个非零频点。
             magnitude = torch.fft.rfft(x, dim=-1, norm="ortho").abs()[..., 1:129]
+            # 扣减局部 9-bin 平滑基线以抑制宽带短突发；不计 padding 避免边缘伪峰。
+            local_bg = F.avg_pool2d(
+                magnitude, kernel_size=(1, 9), stride=1, padding=(0, 4), count_include_pad=False
+            )
+            harmonic = F.relu(magnitude - local_bg)
             scale = torch.sqrt(magnitude.square().mean(dim=-1, keepdim=True) + self.tau ** 2)
-            return torch.cat((torch.log1p(magnitude), torch.log1p(magnitude / scale)), dim=1)
+            return torch.cat((torch.log1p(harmonic), torch.log1p(harmonic / scale)), dim=1)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.subbands(self.encoder(self._modulation_spectrum(inputs)))
@@ -116,12 +126,21 @@ class _SubbandMILHead(nn.Module):
             nn.BatchNorm1d(128),
             nn.ReLU(inplace=True),
         )
+        # 门控零初始化，使 Epoch 0 跨子带权重严格均匀为 1/8，避免初始聚类被随机子带绑架。
+        self.band_gate = nn.Conv1d(128, 1, kernel_size=1)
+        nn.init.zeros_(self.band_gate.weight)
+        nn.init.zeros_(self.band_gate.bias)
+        self.post_norm = nn.LayerNorm(320)
+        self.dropout = nn.Dropout(p=0.2)
 
     def forward(self, bands: torch.Tensor) -> torch.Tensor:
         bands = self.fusion(bands)
-        # 最大值与均值汇总各带响应，另保留 4 个粗频段的位置特征。
+        # 门控注意力与均值汇总各带响应，另保留 4 个粗频段的位置特征。
+        weights = torch.softmax(self.band_gate(bands), dim=-1)
+        attended = (bands * weights).sum(dim=-1)
         coarse = self.coarse(bands).flatten(1)
-        return torch.cat((bands.amax(dim=-1), bands.mean(dim=-1), coarse), dim=1)
+        pooled = torch.cat((attended, bands.mean(dim=-1), coarse), dim=1)
+        return self.dropout(self.post_norm(pooled))
 
 
 class StftCNN(nn.Module):
@@ -190,12 +209,20 @@ class StftCNN(nn.Module):
                 nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
 
         if pool_type == "subband_mil":
-            # 先构造共享层，避免可选调制分支改变主干及共享投影的初始化。
+            def _init_convs(root: nn.Module, *, skip: tuple[nn.Module, ...] = ()) -> None:
+                for module in root.modules():
+                    if isinstance(module, (nn.Conv1d, nn.Conv2d)) and module not in skip:
+                        nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
+
+            # 先构造并初始化共享层，避免可选调制分支改变主干及共享投影的初始化。
             self.subbands = _SubbandProjection(256)
             self.encoder_fc = nn.Linear(128 + 128 + 16 * 4, latent_dim)
+            _init_convs(self.subbands)
             self.mil_head = _SubbandMILHead(256 if use_modulation else 128)
+            _init_convs(self.mil_head, skip=(self.mil_head.band_gate,))
             if use_modulation:
                 self.modulation = _ModulationEncoder(mod_tau)
+                _init_convs(self.modulation)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         """输入 (B, in_channels, F, T)，返回 (B, latent_dim) 有符号特征。"""
