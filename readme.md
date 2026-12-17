@@ -224,20 +224,20 @@ python scripts/generate_h5_png.py --feature scf --paired --h5-dir ~/Desktop/data
 ```bash
 python scripts/precompute_h5.py --feature stft --rf-mode independent --include-labels {0..16} --output-dir outputs/candidates
 for ch in 0 1; do
-  python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --labels {1..16} --rf-channels "$ch" --work-dir "outputs/rf$ch"
+  python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels "$ch"
 done
 ```
 
 分别填写两个目录的 `cluster_review.csv` 和 `sample_review.csv`（规则见下节）。覆盖全部无人机类别，不传 `--passthrough-labels`。背景自动保留两路。
 
 ```bash
-python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates --work-dir outputs/rf0 outputs/rf1 --output-dir outputs/draft
+python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates --work-dir outputs/D2_D3_rf0 outputs/D2_D3_rf1 --output-dir outputs/draft
 ```
 
 查看 `outputs/draft/pair_images`，上图 RF0、下图 RF1。在 `pair_review.csv` 中填写 `selected_rf=0` 或 `1` 及 `confirmed=true`。仅两路均 keep 时需要择优。结构不清晰时留空，两路均隔离。固定色阶显示各自归一化的 STFT，不能比较绝对功率。冻结聚类审核后，使用同一批数据重新导出。
 
 ```bash
-python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates --work-dir outputs/rf0 outputs/rf1 --pair-review outputs/draft/pair_review.csv --output-dir outputs/final
+python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates --work-dir outputs/D2_D3_rf0 outputs/D2_D3_rf1 --pair-review outputs/draft/pair_review.csv --output-dir outputs/final
 manifest=outputs/final/deepcluster_cleaning_manifest.csv
 for feature in stft scf; do
   python scripts/precompute_h5.py --rf-mode independent --feature "$feature" --cleaning-manifest "$manifest" --output-dir "outputs/clean_$feature"
@@ -249,70 +249,31 @@ done
 独立盲审按机型、距离和 S 高位分层，每层最多抽 15 对，任一通道进入开发审核即排除整对。请由独立审核者按随机编号看图，隐藏元数据，逐行填写 `manual_label`，不得回填至开发审核。
 
 ```bash
-python scripts/eval_cleaning_audit.py sample --paired --data-dir outputs/candidates --output-dir outputs/audit --exclude-review-csv outputs/rf0/sample_review.csv outputs/rf1/sample_review.csv
+python scripts/eval_cleaning_audit.py sample --paired --data-dir outputs/candidates --output-dir outputs/audit --exclude-review-csv outputs/D2_D3_rf0/sample_review.csv outputs/D2_D3_rf1/sample_review.csv
 # 完成 audit.csv 的独立标注后运行
 python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.csv --cleaning-manifest "$manifest"
 ```
 
 查看报告的 `paired.overall` 及分组结果。成对指标仅使用两路都有明确标注的时间片。原规则漏选率为仅反向通道有效的对数除以至少一路有效的对数。累计结果描述抽样集，不能直接当作全量数据比例。顶层指标按物理通道样本统计。
 
-### DeepCluster 审核规则与常用选项
+### DeepCluster 训练与审核
 
-`train_stft_deepcluster.py` 使用轻量 CNN（`src.models.StftCNN`）进行无监督 L2 归一化 KMeans 交替训练（默认 `K=32`、`--epochs 20`、`--inner-epochs 3`），支持以下常用选项：
+训练入口固定使用原始 D2_D3 v1。每次必须用 `--rf-channels 0` 或 `--rf-channels 1` 指定一路。默认分别输出到 `outputs/D2_D3_rf0` 和 `outputs/D2_D3_rf1`。双路导出时显式传入两个工作目录，见上节。
 
-- `--input-mode stft|rgb`：默认 `stft` 单通道矩阵，可选 `rgb`（`jet` 查表三通道）；两种模式权重不可互换。
-- `--input-size FREQ TIME` 指定池化后的频率和时间格数，每轴可选 256 或 512，默认 `256 256`。H5 及审核图仍使用原始 1024×1024 矩阵。
-- `--stem-type standard|standard_maxpool|asymmetric` 默认使用原始步长 2 的 3×3 卷积。后两种使用步长 1 的 3×3 或双分支 7×3、3×7 卷积，激活后做 2×2 最大池化。
-- `--pool-type avg|avgmax|subband_mil|subband_mil_v15|subband_mil_v16a|subband_mil_v16b` 默认全局平均池化。`avgmax` 拼接全局平均与最大响应。`subband_mil`（v2）支持 STFT 和 RGB，对 8 个子带分别取均值，融合后拼接门控加权值、均值及 4 个粗频段的位置特征，再做 LayerNorm 和 Dropout。
-- `--use-modulation` 默认关闭，仅适用于子带模型的单通道 STFT。调制分支将频率压缩至 64 行，沿时间去均值并以 FP32 计算实数 FFT。正频点 1～128 的幅度扣除 9-bin 局部均值后取正部，按原始幅度 RMS 和稳定项 `--mod-tau`（默认 0.15）计算相对幅度。两路对数压缩后经卷积、子带均值和最大值汇聚，再与主干逐带融合。
-- v1.5、v1.6A 和 v1.6B 均要求 `--input-mode stft --use-modulation`。三者权重形状相同，恢复时须按 checkpoint 的 `pool_type` 区分。
-  - `subband_mil_v15` 主干每个子带保留均值，并对逐时刻的频率峰值取时间轴前 20% 均值（512、256 个输入时间点分别取 3、2 个）。融合后沿用 v1 的逐通道跨带最大值、均值及粗频段位置特征。
-  - `subband_mil_v16a` 仅将 v1.5 主干的时间池化比例改为 30%（512、256 个输入时间点分别取 5、2 个）。时间长度为 256 时与 v1.5 的 K 相同。
-  - `subband_mil_v16b` 保留 v1.5 的 20% 时间池化，仅调整调制谱。对原序列和循环平移 `T/4` 的序列分别切成两个半窗。每个半窗独立去均值、补零至全长 `T`，再计算实数 FFT 并扣除同样的 9-bin 基线。逐频率行计算每种切分下两个半窗谐波谱的余弦相似度，取两次的均值 `c`。全窗两路调制谱在 `log1p` 后同乘 `0.75 + 0.25 * c`。
-- 历史 v1 和 v2 均记录为 `subband_mil`。历史 v1（无 `mil_head.band_gate`）请使用提交 `63551bf` 恢复，v1.5 虽与 v1 权重形状相同，前向计算有差异。
-- 恢复模型时读取 checkpoint 的 `stem_type`、`pool_type`、`use_modulation` 和 `mod_tau`，旧文件缺字段时分别使用 `standard`、`avg`、`False` 和 `0.15`。两种标准 Stem 的权重形状相同，无法从权重判断步长。
-- `--encode-batch-size N` 独立控制每轮及最终全量编码批量。省略时沿用 `max(4 × batch_size, 256)`，高分辨率实验建议显式设置并先试跑一轮。
-- `--reuse-review-dir <参考目录>` 要求输入指纹一致。改变池化尺寸后不能直接复用。改变 Stem 或汇聚方式可保留已标注样本，代表样本按新簇重选，簇处置须重新确认。
-- 历史单路 `normal`/`reverse` 基线默认清洗 11 个低质量类（`1,4,6,8,10,11,12,13,14,15,16`），导出时可通过 `--passthrough-labels` 透传其余无人机类。
-
-高分辨率消融示例（每组使用独立输出目录，统一训练批量和 AMP 设置后重跑基线）
+- 单通道 STFT 截断缩放后池化到 512×512，审核图仍使用原始矩阵。主干使用 7×3 和 3×7 双分支首层。
+- 调制分支将频率压缩到 64 行，沿时间去均值后以 FP32 计算实数 FFT。取前 128 个非零频点的幅度及其相对幅度，分别做 `log1p`。相对幅度的分母为 `sqrt(mean(magnitude²) + tau²)`，默认 `--mod-tau 0.15`。
+- 两个分支各按 8 个频率子带取均值和最大值，逐带融合后拼接跨带最大值、均值和 4 个粗频段的位置特征，投影到 128 维。审核时注意强短突发可能造成的混簇。
+- 默认训练全部 16 类无人机，K=60，30 轮，每轮训练 3 个内层 epoch。训练和全量编码批量均为 64，可分别用 `--batch-size`、`--encode-batch-size` 调小。默认使用时间循环平移、零附加噪声、seed 42，CUDA 默认开启 AMP，可用 `--no-amp` 关闭。
+- 已有训练或审核产物的工作目录会被拒绝。重跑时用 `--work-dir` 指定新目录。可用 `--reuse-review-dir` 复用数据指纹一致的逐样本审核，簇决定须重新确认。
 
 ```bash
-python scripts/train_stft_deepcluster.py --data-dir "$STFT_H5" \
-  --device cuda:0 --amp --batch-size 16 --encode-batch-size 16 \
-  --labels 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --rf-channels 0 \
-  --n-clusters 60 --epochs 30 --inner-epochs 3 --augment-noise-std 0 \
-  --input-size 512 256 --stem-type asymmetric --pool-type avgmax \
-  --work-dir outputs/stft_ch0_k60_f512_t256_asym_avgmax
+python scripts/train_stft_deepcluster.py --data-dir "$STFT_H5" --rf-channels 0 \
+  --device cuda:0 --work-dir outputs/D2_D3_rf0_repeat --reuse-review-dir outputs/D2_D3_rf0
 ```
 
-与 B3 对照的 512×512 实验（Bash，`STFT_H5` 指向原始候选 H5 目录，使用新的输出目录）
+旧命令需移除 `--input-mode`、`--input-size`、`--stem-type`、`--pool-type` 和 `--[no-]use-modulation`。新权重和报告标记 `model_variant=d2_d3_v1`。恢复原始 v1 时用 `StftCNN(latent_dim=ckpt["latent_dim"], mod_tau=ckpt["mod_tau"])` 严格载入 `model_state_dict`。
 
-```bash
-common=(
-  --data-dir "$STFT_H5" --device cuda:0 --amp --input-mode stft
-  --input-size 512 512 --stem-type asymmetric --labels {1..16} --rf-channels 0
-  --batch-size 64 --encode-batch-size 64 --epochs 30 --inner-epochs 3
-  --n-clusters 60 --learning-rate 1e-4 --head-lr-scale 5 --cosine-scale 10
-  --augment-time-roll --augment-noise-std 0 --seed 42
-)
-python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type subband_mil \
-  --work-dir outputs/D2_f512_t512_asymmetric_subband_mil_seed42
-python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type subband_mil \
-  --use-modulation --mod-tau 0.15 \
-  --work-dir outputs/D2_D3_v2_inner3_f512_t512_asymmetric_subband_mil_seed42
-python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type subband_mil_v15 \
-  --use-modulation --mod-tau 0.15 \
-  --work-dir outputs/D2_D3_v1.5_f512_t512_asymmetric_subband_mil_seed42
-python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type subband_mil_v16a \
-  --use-modulation --mod-tau 0.15 \
-  --work-dir outputs/D2_D3_v1.6A_f512_t512_asymmetric_subband_mil_seed42
-python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type subband_mil_v16b \
-  --use-modulation --mod-tau 0.15 \
-  --work-dir outputs/D2_D3_v1.6B_f512_t512_asymmetric_subband_mil_seed42
-python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type avgmax \
-  --work-dir outputs/D1_f512_t512_asymmetric_avgmax_seed42
-```
+历史版本请先核实实验配置。原始 v1（`63551bf`）与 v2（`e0078e9`）均记录为 `subband_mil`，v2 含 `mil_head.band_gate`。v1.5（`b9e04b9`）和 v1.6A/B（`1fa39bd`）与 v1 的权重形状相同，前向计算不同，须按历史 `pool_type` 回到对应提交复现。
 
 **审核文件填写规则**：
 

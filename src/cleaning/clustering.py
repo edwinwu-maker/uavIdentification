@@ -14,7 +14,6 @@ from sklearn.cluster import KMeans
 from sklearn.metrics import normalized_mutual_info_score
 from tqdm import tqdm
 
-from src.cleaning.dataset import apply_rgb_lut
 from src.models import StftCNN
 
 
@@ -112,7 +111,6 @@ def _extract_embeddings(
     device: torch.device,
     amp_dtype: torch.dtype | None = None,
     use_channels_last: bool = False,
-    rgb_lut: torch.Tensor | None = None,
 ) -> np.ndarray:
     """提取全量 CNN 特征并按全局顺序返回；调用后保持 eval 模式。"""
     model.eval()
@@ -124,8 +122,6 @@ def _extract_embeddings(
     for start in tqdm(range(0, sample_count, batch_size), desc="Encoding STFT", leave=False):
         end = min(start + batch_size, sample_count)
         inputs = staging.transfer(stft_tensors[start:end])
-        if rgb_lut is not None:
-            inputs = apply_rgb_lut(inputs, rgb_lut)
         if use_channels_last:
             inputs = inputs.to(memory_format=torch.channels_last)
         with autocast_ctx:
@@ -149,7 +145,7 @@ def _validate_embeddings(embeddings: np.ndarray) -> np.ndarray:
 
 
 def _fit_l2_kmeans(
-    features: np.ndarray, *, n_clusters: int = 32, seed: int = 42,
+    features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
 ) -> tuple[KMeans, np.ndarray, np.ndarray, np.ndarray]:
     """L2 归一化后拟合 KMeans，返回 (kmeans, 归一化特征, 簇标签, 所属中心距离)。"""
     features = _validate_embeddings(features).copy()
@@ -250,10 +246,9 @@ def _train_deepcluster_epoch(
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
-    augment_noise_std: float = 0.05,
+    augment_noise_std: float = 0.0,
     amp_dtype: torch.dtype | None = None,
     use_channels_last: bool = False,
-    rgb_lut: torch.Tensor | None = None,
 ) -> tuple[float, float]:
     """在同一套伪标签下用原型热启动余弦分类头训练若干内层轮次，返回 (首轮损失, 末轮损失)。"""
     sample_count = stft_tensors.shape[0]
@@ -285,8 +280,6 @@ def _train_deepcluster_epoch(
         ):
             batch_idx = sampled_indices[start : min(start + batch_size, sample_count)]
             inputs = staging.transfer(stft_tensors, batch_idx)
-            if rgb_lut is not None:
-                inputs = apply_rgb_lut(inputs, rgb_lut)
             inputs = _augment_stft_batch(
                 inputs, time_roll=augment_time_roll, noise_std=augment_noise_std,
                 generator=augment_gen, base_idx=base_idx,
@@ -323,18 +316,17 @@ def train_deepcluster(
     stft_tensors: torch.Tensor,
     *,
     device: torch.device,
-    batch_size: int = 32,
-    encode_batch_size: int | None = None,
-    rgb_lut: torch.Tensor | None = None,
-    epochs: int = 20,
-    n_clusters: int = 32,
+    batch_size: int = 64,
+    encode_batch_size: int = 64,
+    epochs: int = 30,
+    n_clusters: int = 60,
     learning_rate: float = 1e-4,
     inner_epochs: int = 3,
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
-    augment_noise_std: float = 0.05,
-    use_amp: bool = False,
+    augment_noise_std: float = 0.0,
+    use_amp: bool = True,
     seed: int = 42,
     logger: Logger | None = None,
 ) -> DeepClusterResult:
@@ -350,10 +342,7 @@ def train_deepcluster(
     if not np.isfinite(augment_noise_std) or augment_noise_std < 0:
         raise ValueError("DeepCluster augment_noise_std must be non-negative")
 
-    # 仅在未指定时沿用原有放大规则，允许高分辨率编码使用更小的批量。
-    if encode_batch_size is None:
-        encode_batch_size = max(batch_size * 4, 256)
-    elif not isinstance(encode_batch_size, int) or encode_batch_size <= 0:
+    if not isinstance(encode_batch_size, int) or encode_batch_size <= 0:
         raise ValueError("DeepCluster encode_batch_size must be a positive integer")
 
     amp_dtype = _resolve_amp_dtype(device, use_amp)
@@ -369,14 +358,13 @@ def train_deepcluster(
         torch.backends.cudnn.benchmark = True
     model.to(device=device, memory_format=torch.channels_last) if use_channels_last else model.to(device)
 
-    device_lut = rgb_lut.to(device=device, dtype=torch.float32) if rgb_lut is not None else None
     encoder_optimizer = _make_adamw(model.parameters(), lr=learning_rate, weight_decay=1e-4, device=device)
     history: list[dict] = []
     previous_assignments: np.ndarray | None = None
     sample_count = stft_tensors.shape[0]
     runtime_kwargs = dict(
         device=device, amp_dtype=amp_dtype,
-        use_channels_last=use_channels_last, rgb_lut=device_lut,
+        use_channels_last=use_channels_last,
     )
 
     for epoch in range(1, epochs + 1):

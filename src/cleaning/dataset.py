@@ -23,22 +23,6 @@ def scan_clean_stft_h5(data_dir: str) -> list[H5Sample]:
     return samples
 
 
-def make_jet_rgb_lut() -> torch.Tensor:
-    """构造固定 256 色 jet RGB 查找表并缩放至 [-1, 1]，形状 (256, 3)。"""
-    from matplotlib import colormaps
-
-    colors = colormaps["jet"](np.linspace(0.0, 1.0, 256))[:, :3]
-    return torch.from_numpy(colors.astype(np.float32)).mul(2.0).sub(1.0)
-
-
-def apply_rgb_lut(stft: torch.Tensor, rgb_lut: torch.Tensor) -> torch.Tensor:
-    """将 [-1, 1] 单通道 STFT（(1, H, W) 或 (B, 1, H, W)）按 256 色查找表映射为 RGB。"""
-    if stft.ndim not in (3, 4) or stft.shape[-3] != 1:
-        raise ValueError(f"Expected STFT with shape (1, H, W) or (B, 1, H, W), got {tuple(stft.shape)}")
-    color_indices = ((stft.squeeze(-3) + 1.0) * 128.0).long().clamp_(0, 255)
-    return rgb_lut[color_indices].movedim(-1, -3).contiguous()
-
-
 def _is_contiguous_range(indices: list[int]) -> bool:
     return bool(indices) and all(b == a + 1 for a, b in zip(indices, indices[1:]))
 
