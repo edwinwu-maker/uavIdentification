@@ -3,6 +3,8 @@
 Usage:
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/clean_stft_h5
   python scripts/train_stft_deepcluster.py --data-dir ... --input-size 512 256 --stem-type asymmetric --pool-type avgmax --batch-size 16 --encode-batch-size 16 --amp --work-dir outputs/stft_asym_512x256
+  python scripts/train_stft_deepcluster.py --data-dir ... --input-size 512 512 --stem-type asymmetric --pool-type subband_mil --encode-batch-size 32 --work-dir outputs/stft_subband_mil
+  python scripts/train_stft_deepcluster.py --data-dir ... --input-size 512 512 --stem-type asymmetric --pool-type subband_mil --use-modulation --mod-tau 0.15 --encode-batch-size 32 --work-dir outputs/stft_subband_modulation
   python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --work-dir outputs/stft_deepcluster
   python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --batch-size 64 --amp --work-dir outputs/stft_deepcluster_amp
   python scripts/train_stft_deepcluster.py --data-dir ... --labels 4 6 8 --n-clusters 16
@@ -14,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -45,7 +48,11 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--input-size", nargs=2, type=int, choices=(256, 512), default=[256, 256],
                         metavar=("FREQ", "TIME"), help="Pooled frequency and time bins (each 256 or 512)")
     parser.add_argument("--stem-type", choices=("standard", "standard_maxpool", "asymmetric"), default="standard")
-    parser.add_argument("--pool-type", choices=("avg", "avgmax"), default="avg")
+    parser.add_argument("--pool-type", choices=("avg", "avgmax", "subband_mil"), default="avg")
+    parser.add_argument("--use-modulation", action=argparse.BooleanOptionalAction, default=False,
+                        help="Enable modulation features for single-channel STFT with subband_mil pooling")
+    parser.add_argument("--mod-tau", type=float, default=0.15,
+                        help="Positive stabilizer for modulation RMS normalization (default: 0.15)")
     parser.add_argument("--labels", nargs="+", type=int, default=list(DEFAULT_CLEANING_LABELS))
     parser.add_argument("--rf-channels", nargs="+", type=int, choices=DEFAULT_RF_CHANNELS,
                         default=list(DEFAULT_RF_CHANNELS), help="RF channels to include (default: 0 1)")
@@ -76,6 +83,10 @@ def main():
     log_current_command(logger)
     if args.encode_batch_size is not None and args.encode_batch_size <= 0:
         raise ValueError("encode-batch-size must be positive")
+    if not math.isfinite(args.mod_tau) or args.mod_tau <= 0:
+        raise ValueError("--mod-tau must be finite and positive")
+    if args.use_modulation and (args.pool_type != "subband_mil" or args.input_mode != "stft"):
+        raise ValueError("--use-modulation requires --pool-type subband_mil and --input-mode stft")
     input_size = tuple(args.input_size)
     if args.n_clusters < 2:
         raise ValueError("n-clusters must be >= 2")
@@ -111,15 +122,18 @@ def main():
     rgb_lut = make_jet_rgb_lut() if args.input_mode == "rgb" else None
 
     model = StftCNN(in_channels=3 if args.input_mode == "rgb" else 1,
-                    stem_type=args.stem_type, pool_type=args.pool_type)
+                    stem_type=args.stem_type, pool_type=args.pool_type,
+                    use_modulation=args.use_modulation, mod_tau=args.mod_tau)
     model_config = {
         "model_type": "stft_light_cnn", "algorithm": "deepcluster_v1", "feature_transform": "l2",
         "input_size": fingerprint_payload["preprocessing"]["input_size"],
         "stem_type": model.stem_type, "pool_type": model.pool_type, "encode_batch_size": args.encode_batch_size,
+        "use_modulation": args.use_modulation, "mod_tau": args.mod_tau,
     }
-    logger.info("DeepCluster backbone: %s input=%s (F,T)=%s stem=%s pool=%s latent_dim=%d parameters=%d",
+    logger.info("DeepCluster backbone: %s input=%s (F,T)=%s stem=%s pool=%s use_modulation=%s mod_tau=%g "
+                "latent_dim=%d parameters=%d",
                 model_config["model_type"], args.input_mode, input_size, model.stem_type, model.pool_type,
-                model.latent_dim, sum(p.numel() for p in model.parameters()))
+                args.use_modulation, args.mod_tau, model.latent_dim, sum(p.numel() for p in model.parameters()))
 
     result = train_deepcluster(
         model, stft_tensors, device=device, batch_size=args.batch_size, rgb_lut=rgb_lut,

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torchvision.models import resnet18
 
 from src.data.labels import RESEARCH_LABELS
@@ -53,6 +56,74 @@ class _AsymmetricStem(nn.Module):
         return self.fuse(torch.cat((self.freq_conv(inputs), self.time_conv(inputs)), dim=1))
 
 
+class _SubbandProjection(nn.Module):
+    """按频率划分 8 个子带，每带汇聚均值和最大值，输出 (B, 128, 8)。"""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.projection = nn.Conv1d(2 * channels, 128, kernel_size=1, bias=False)
+        self.norm = nn.GroupNorm(1, 128)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        avg = F.adaptive_avg_pool2d(features, (8, 1))
+        peak = F.adaptive_max_pool2d(features, (8, 1))
+        bands = torch.cat((avg, peak), dim=1).squeeze(-1)
+        return self.norm(self.projection(bands))
+
+
+class _ModulationEncoder(nn.Module):
+    """沿时间轴提取调制谱，与 STFT 主干按频率子带对齐。"""
+
+    def __init__(self, tau: float) -> None:
+        super().__init__()
+        self.tau = tau
+        self.encoder = nn.Sequential(
+            nn.Conv2d(2, 32, kernel_size=(3, 5), stride=(2, 1), padding=(1, 2), bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 64, kernel_size=(3, 5), stride=(2, 2), padding=(1, 2), bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(64, 128, kernel_size=(1, 3), stride=(1, 2), padding=(0, 1), bias=False),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+        )
+        self.subbands = _SubbandProjection(128)
+
+    def _modulation_spectrum(self, inputs: torch.Tensor) -> torch.Tensor:
+        # 仅压缩频率轴，保留原时间序列。AMP 下仍用 FP32 计算 FFT 和相对幅度。
+        with torch.autocast(device_type=inputs.device.type, enabled=False):
+            x = F.avg_pool2d(inputs.float(), kernel_size=(inputs.shape[-2] // 64, 1))
+            x = x - x.mean(dim=-1, keepdim=True)
+            # 去掉直流项，256 和 512 个时间点均取前 128 个非零频点。
+            magnitude = torch.fft.rfft(x, dim=-1, norm="ortho").abs()[..., 1:129]
+            scale = torch.sqrt(magnitude.square().mean(dim=-1, keepdim=True) + self.tau ** 2)
+            return torch.cat((torch.log1p(magnitude), torch.log1p(magnitude / scale)), dim=1)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        return self.subbands(self.encoder(self._modulation_spectrum(inputs)))
+
+
+class _SubbandMILHead(nn.Module):
+    """融合对齐的子带特征，输出 320 维全局与粗频段描述。"""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        # 先初始化共享层，再创建输入通道数随分支数变化的融合层。
+        self.coarse = nn.Sequential(nn.Conv1d(128, 16, kernel_size=1), nn.AdaptiveAvgPool1d(4))
+        self.fusion = nn.Sequential(
+            nn.Conv1d(channels, 128, kernel_size=1, bias=False),
+            nn.BatchNorm1d(128),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, bands: torch.Tensor) -> torch.Tensor:
+        bands = self.fusion(bands)
+        # 最大值与均值汇总各带响应，另保留 4 个粗频段的位置特征。
+        coarse = self.coarse(bands).flatten(1)
+        return torch.cat((bands.amax(dim=-1), bands.mean(dim=-1), coarse), dim=1)
+
+
 class StftCNN(nn.Module):
     """用于 STFT 深度聚类的轻量编码器，支持独立选择首层结构和全局汇聚方式。"""
 
@@ -64,18 +135,26 @@ class StftCNN(nn.Module):
         *,
         stem_type: str = "standard",
         pool_type: str = "avg",
+        use_modulation: bool = False,
+        mod_tau: float = 0.15,
     ) -> None:
         super().__init__()
         if in_channels not in (1, 3):
             raise ValueError("in_channels must be 1 or 3")
         if stem_type not in ("standard", "standard_maxpool", "asymmetric"):
             raise ValueError("stem_type must be standard, standard_maxpool or asymmetric")
-        if pool_type not in ("avg", "avgmax"):
-            raise ValueError("pool_type must be avg or avgmax")
+        if pool_type not in ("avg", "avgmax", "subband_mil"):
+            raise ValueError("pool_type must be avg, avgmax or subband_mil")
+        if use_modulation and (pool_type != "subband_mil" or in_channels != 1):
+            raise ValueError("use_modulation requires pool_type='subband_mil' and single-channel STFT input")
+        if not math.isfinite(mod_tau) or mod_tau <= 0:
+            raise ValueError("mod_tau must be finite and positive")
         self.latent_dim = latent_dim
         self.in_channels = in_channels
         self.stem_type = stem_type
         self.pool_type = pool_type
+        self.use_modulation = use_modulation
+        self.mod_tau = mod_tau
 
         # 首层仍占 encoder_conv[0]，保持默认模型的权重键名和初始化顺序。
         if stem_type == "asymmetric":
@@ -99,18 +178,34 @@ class StftCNN(nn.Module):
                 nn.ReLU(inplace=True),
             ))
 
-        self.encoder_pool = nn.AdaptiveAvgPool2d(1)
-        if pool_type == "avgmax":
-            self.encoder_maxpool = nn.AdaptiveMaxPool2d(1)
-        self.encoder_fc = nn.Linear(512 if pool_type == "avgmax" else 256, latent_dim)
+        # 旧模型先创建全连接层再初始化卷积，保留相同种子下的原始权重。
+        if pool_type != "subband_mil":
+            self.encoder_pool = nn.AdaptiveAvgPool2d(1)
+            if pool_type == "avgmax":
+                self.encoder_maxpool = nn.AdaptiveMaxPool2d(1)
+            self.encoder_fc = nn.Linear(512 if pool_type == "avgmax" else 256, latent_dim)
 
         for module in self.encoder_conv.modules():
             if isinstance(module, nn.Conv2d):
                 nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
 
+        if pool_type == "subband_mil":
+            # 先构造共享层，避免可选调制分支改变主干及共享投影的初始化。
+            self.subbands = _SubbandProjection(256)
+            self.encoder_fc = nn.Linear(128 + 128 + 16 * 4, latent_dim)
+            self.mil_head = _SubbandMILHead(256 if use_modulation else 128)
+            if use_modulation:
+                self.modulation = _ModulationEncoder(mod_tau)
+
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         """输入 (B, in_channels, F, T)，返回 (B, latent_dim) 有符号特征。"""
         features = self.encoder_conv(inputs)
+        if self.pool_type == "subband_mil":
+            bands = self.subbands(features)
+            if self.use_modulation:
+                bands = torch.cat((bands, self.modulation(inputs)), dim=1)
+            return self.encoder_fc(self.mil_head(bands))
+
         pooled = self.encoder_pool(features).flatten(1)
         if self.pool_type == "avgmax":
             pooled = torch.cat((pooled, self.encoder_maxpool(features).flatten(1)), dim=1)

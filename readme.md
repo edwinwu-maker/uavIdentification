@@ -263,7 +263,9 @@ python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.c
 - `--input-mode stft|rgb`：默认 `stft` 单通道矩阵，可选 `rgb`（`jet` 查表三通道）；两种模式权重不可互换。
 - `--input-size FREQ TIME` 指定池化后的频率和时间格数，每轴可选 256 或 512，默认 `256 256`。H5 及审核图仍使用原始 1024×1024 矩阵。
 - `--stem-type standard|standard_maxpool|asymmetric` 默认使用原始步长 2 的 3×3 卷积。后两种使用步长 1 的 3×3 或双分支 7×3、3×7 卷积，激活后做 2×2 最大池化。
-- `--pool-type avg|avgmax` 默认全局平均池化，可选拼接全局平均与最大响应。恢复模型时读取 checkpoint 的 `stem_type` 和 `pool_type`，旧文件缺字段时使用 `standard` 和 `avg`。两种标准 Stem 的权重形状相同，无法从权重判断步长。
+- `--pool-type avg|avgmax|subband_mil` 默认全局平均池化。`avgmax` 拼接全局平均与最大响应。`subband_mil`（D2）将特征按频率划分为 8 个子带，分别提取平均与最大响应，再汇总跨带最大值、均值和 4 个粗频带的位置特征。D2 支持 STFT 和 RGB。
+- `--use-modulation` 默认关闭，仅适用于 `--input-mode stft --pool-type subband_mil`。启用后，D3 将同一输入沿频率轴平均池化到 64 行，沿时间轴去均值并以 FP32 计算实数 FFT。取正频点 1～128 的幅度和相对幅度，经对数压缩、卷积后与 D2 逐带融合。`--mod-tau` 是相对幅度归一化的稳定项，须为有限正数，默认 0.15 尚未用真实数据校准。
+- 恢复模型时读取 checkpoint 的 `stem_type`、`pool_type`、`use_modulation` 和 `mod_tau`，旧文件缺字段时分别使用 `standard`、`avg`、`False` 和 `0.15`。两种标准 Stem 的权重形状相同，无法从权重判断步长。
 - `--encode-batch-size N` 独立控制每轮及最终全量编码批量。省略时沿用 `max(4 × batch_size, 256)`，高分辨率实验建议显式设置并先试跑一轮。
 - `--reuse-review-dir <参考目录>` 要求输入指纹一致。改变池化尺寸后不能直接复用。改变 Stem 或汇聚方式可保留已标注样本，代表样本按新簇重选，簇处置须重新确认。
 - 历史单路 `normal`/`reverse` 基线默认清洗 11 个低质量类（`1,4,6,8,10,11,12,13,14,15,16`），导出时可通过 `--passthrough-labels` 透传其余无人机类。
@@ -277,6 +279,25 @@ python scripts/train_stft_deepcluster.py --data-dir "$STFT_H5" \
   --n-clusters 60 --epochs 30 --inner-epochs 3 --augment-noise-std 0 \
   --input-size 512 256 --stem-type asymmetric --pool-type avgmax \
   --work-dir outputs/stft_ch0_k60_f512_t256_asym_avgmax
+```
+
+与 B3 对照的 512×512 实验（Bash，`STFT_H5` 指向原始候选 H5 目录，使用新的输出目录）
+
+```bash
+common=(
+  --data-dir "$STFT_H5" --device cuda:0 --amp --input-mode stft
+  --input-size 512 512 --stem-type asymmetric --labels {1..16} --rf-channels 0
+  --batch-size 64 --encode-batch-size 64 --epochs 30 --inner-epochs 3
+  --n-clusters 60 --learning-rate 1e-4 --head-lr-scale 5 --cosine-scale 10
+  --augment-time-roll --augment-noise-std 0 --seed 42
+)
+python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type subband_mil \
+  --work-dir outputs/D2_f512_t512_asymmetric_subband_mil_seed42
+python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type subband_mil \
+  --use-modulation --mod-tau 0.15 \
+  --work-dir outputs/D2_D3_f512_t512_asymmetric_subband_mil_seed42
+python scripts/train_stft_deepcluster.py "${common[@]}" --pool-type avgmax \
+  --work-dir outputs/D1_f512_t512_asymmetric_avgmax_seed42
 ```
 
 **审核文件填写规则**：
