@@ -59,7 +59,7 @@ class _AsymmetricStem(nn.Module):
 class _SubbandProjection(nn.Module):
     """按频率划分 8 个子带并投影为 (B, 128, 8)；可选拼接最大值以保留离散谱峰。"""
 
-    def __init__(self, channels: int, include_max: bool = False, *, temporal_topk: bool = False) -> None:
+    def __init__(self, channels: int, include_max: bool = False, *, temporal_topk: float | None = None) -> None:
         super().__init__()
         self.include_max = include_max
         self.temporal_topk = temporal_topk
@@ -70,11 +70,11 @@ class _SubbandProjection(nn.Module):
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         avg = F.adaptive_avg_pool2d(features, (8, 1))
         if self.include_max:
-            if self.temporal_topk:
-                # 先保留各时刻的子带频率峰值，再沿时间取前 20% 均值，减弱孤立突发。
+            if self.temporal_topk is not None:
+                # 先保留各时刻的子带频率峰值，再按比例取时间轴 Top-K 均值，减弱孤立突发。
                 time_bins = features.shape[-1]
                 peak = F.adaptive_max_pool2d(features, (8, time_bins))
-                k = max(1, round(time_bins * 0.2))
+                k = max(1, round(time_bins * self.temporal_topk))
                 peak = peak.topk(k, dim=-1).values.mean(dim=-1, keepdim=True)
             else:
                 peak = F.adaptive_max_pool2d(features, (8, 1))
@@ -87,9 +87,10 @@ class _SubbandProjection(nn.Module):
 class _ModulationEncoder(nn.Module):
     """沿时间轴提取调制谱，与 STFT 主干按频率子带对齐。"""
 
-    def __init__(self, tau: float) -> None:
+    def __init__(self, tau: float, *, use_consistency: bool = False) -> None:
         super().__init__()
         self.tau = tau
+        self.use_consistency = use_consistency
         self.encoder = nn.Sequential(
             nn.Conv2d(2, 32, kernel_size=(3, 5), stride=(2, 1), padding=(1, 2), bias=False),
             nn.BatchNorm2d(32),
@@ -103,20 +104,37 @@ class _ModulationEncoder(nn.Module):
         )
         self.subbands = _SubbandProjection(128, include_max=True)
 
+    @staticmethod
+    def _magnitude_and_harmonic(x: torch.Tensor, n_fft: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # 每个窗口独立去均值，半窗补零到全长，使前 128 个非零频点与全窗对齐。
+        x = x - x.mean(dim=-1, keepdim=True)
+        magnitude = torch.fft.rfft(x, n=n_fft, dim=-1, norm="ortho").abs()[..., 1:129]
+        # 扣减局部 9-bin 平滑基线以抑制宽带短突发；不计 padding 避免边缘伪峰。
+        local_bg = F.avg_pool2d(
+            magnitude, kernel_size=(1, 9), stride=1, padding=(0, 4), count_include_pad=False
+        )
+        return magnitude, F.relu(magnitude - local_bg)
+
+    def _consistency_weight(self, x: torch.Tensor) -> torch.Tensor:
+        # 两组切分相差四分之一窗，降低局部突发恰好跨越切分边界的影响。
+        time_bins = x.shape[-1]
+        shifted = x.roll(time_bins // 4, dims=-1)
+        windows = torch.cat((*x.chunk(2, dim=-1), *shifted.chunk(2, dim=-1)), dim=1)
+        _, harmonic = self._magnitude_and_harmonic(windows, time_bins)
+        # 逐射频行比较同一组的前后半窗，再对两组取均值，两个调制通道共享权重。
+        similarity = F.cosine_similarity(harmonic[:, 0::2], harmonic[:, 1::2], dim=-1, eps=1e-6)
+        return 0.75 + 0.25 * similarity.clamp(0, 1).mean(dim=1, keepdim=True).unsqueeze(-1)
+
     def _modulation_spectrum(self, inputs: torch.Tensor) -> torch.Tensor:
         # 仅压缩频率轴，保留原时间序列。AMP 下仍用 FP32 计算 FFT 和相对幅度。
         with torch.autocast(device_type=inputs.device.type, enabled=False):
             x = F.avg_pool2d(inputs.float(), kernel_size=(inputs.shape[-2] // 64, 1))
-            x = x - x.mean(dim=-1, keepdim=True)
-            # 去掉直流项，256 和 512 个时间点均取前 128 个非零频点。
-            magnitude = torch.fft.rfft(x, dim=-1, norm="ortho").abs()[..., 1:129]
-            # 扣减局部 9-bin 平滑基线以抑制宽带短突发；不计 padding 避免边缘伪峰。
-            local_bg = F.avg_pool2d(
-                magnitude, kernel_size=(1, 9), stride=1, padding=(0, 4), count_include_pad=False
-            )
-            harmonic = F.relu(magnitude - local_bg)
+            magnitude, harmonic = self._magnitude_and_harmonic(x, x.shape[-1])
             scale = torch.sqrt(magnitude.square().mean(dim=-1, keepdim=True) + self.tau ** 2)
-            return torch.cat((torch.log1p(harmonic), torch.log1p(harmonic / scale)), dim=1)
+            spectrum = torch.cat((torch.log1p(harmonic), torch.log1p(harmonic / scale)), dim=1)
+            if self.use_consistency:
+                spectrum = spectrum * self._consistency_weight(x)
+            return spectrum
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.subbands(self.encoder(self._modulation_spectrum(inputs)))
@@ -175,13 +193,16 @@ class StftCNN(nn.Module):
             raise ValueError("in_channels must be 1 or 3")
         if stem_type not in ("standard", "standard_maxpool", "asymmetric"):
             raise ValueError("stem_type must be standard, standard_maxpool or asymmetric")
-        if pool_type not in ("avg", "avgmax", "subband_mil", "subband_mil_v15"):
-            raise ValueError("pool_type must be avg, avgmax, subband_mil or subband_mil_v15")
-        self.use_subbands = pool_type in ("subband_mil", "subband_mil_v15")
-        if pool_type == "subband_mil_v15" and not use_modulation:
-            raise ValueError("subband_mil_v15 requires use_modulation=True")
+        use_temporal_topk = pool_type in ("subband_mil_v15", "subband_mil_v16a", "subband_mil_v16b")
+        self.use_subbands = pool_type == "subband_mil" or use_temporal_topk
+        if not self.use_subbands and pool_type not in ("avg", "avgmax"):
+            raise ValueError("pool_type must be avg, avgmax, subband_mil, subband_mil_v15, "
+                             "subband_mil_v16a or subband_mil_v16b")
+        if use_temporal_topk and not use_modulation:
+            raise ValueError(f"{pool_type} requires use_modulation=True")
         if use_modulation and (not self.use_subbands or in_channels != 1):
-            raise ValueError("use_modulation requires subband_mil or subband_mil_v15 and single-channel STFT input")
+            raise ValueError(f"use_modulation requires subband MIL and single-channel STFT input, got {pool_type} "
+                             f"with {in_channels} channels")
         if not math.isfinite(mod_tau) or mod_tau <= 0:
             raise ValueError("mod_tau must be finite and positive")
         self.latent_dim = latent_dim
@@ -224,12 +245,13 @@ class StftCNN(nn.Module):
             if isinstance(module, nn.Conv2d):
                 nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
 
-        if pool_type == "subband_mil_v15":
+        if use_temporal_topk:
             # 保持 v1 的构造顺序与默认初始化，避免改变初始权重和随机数状态。
-            self.subbands = _SubbandProjection(256, include_max=True, temporal_topk=True)
+            ratio = 0.3 if pool_type == "subband_mil_v16a" else 0.2
+            self.subbands = _SubbandProjection(256, include_max=True, temporal_topk=ratio)
             self.encoder_fc = nn.Linear(128 + 128 + 16 * 4, latent_dim)
             self.mil_head = _SubbandMILHead(256, use_gate=False)
-            self.modulation = _ModulationEncoder(mod_tau)
+            self.modulation = _ModulationEncoder(mod_tau, use_consistency=pool_type == "subband_mil_v16b")
         elif pool_type == "subband_mil":
             def _init_convs(root: nn.Module, *, skip: tuple[nn.Module, ...] = ()) -> None:
                 for module in root.modules():

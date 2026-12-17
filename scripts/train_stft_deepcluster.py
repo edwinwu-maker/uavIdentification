@@ -6,6 +6,8 @@ Usage:
   python scripts/train_stft_deepcluster.py --data-dir ... --input-size 512 512 --stem-type asymmetric --pool-type subband_mil --encode-batch-size 32 --work-dir outputs/stft_subband_mil
   python scripts/train_stft_deepcluster.py --data-dir ... --input-size 512 512 --stem-type asymmetric --pool-type subband_mil --use-modulation --mod-tau 0.15 --encode-batch-size 32 --work-dir outputs/stft_subband_modulation
   python scripts/train_stft_deepcluster.py --data-dir ... --input-size 512 512 --stem-type asymmetric --pool-type subband_mil_v15 --use-modulation --mod-tau 0.15 --encode-batch-size 64 --work-dir outputs/stft_subband_mil_v15
+  python scripts/train_stft_deepcluster.py --data-dir ... --input-size 512 512 --stem-type asymmetric --pool-type subband_mil_v16a --use-modulation --mod-tau 0.15 --encode-batch-size 64 --work-dir outputs/stft_subband_mil_v16a
+  python scripts/train_stft_deepcluster.py --data-dir ... --input-size 512 512 --stem-type asymmetric --pool-type subband_mil_v16b --use-modulation --mod-tau 0.15 --encode-batch-size 64 --work-dir outputs/stft_subband_mil_v16b
   python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --work-dir outputs/stft_deepcluster
   python scripts/train_stft_deepcluster.py --data-dir ... --device cuda:0 --batch-size 64 --amp --work-dir outputs/stft_deepcluster_amp
   python scripts/train_stft_deepcluster.py --data-dir ... --labels 4 6 8 --n-clusters 16
@@ -38,6 +40,7 @@ from src.utils.files import read_csv_records, write_json
 from src.utils.logger import log_current_command, logger
 
 DEFAULT_RF_CHANNELS = (0, 1)
+MODULATION_REQUIRED_POOLS = ("subband_mil_v15", "subband_mil_v16a", "subband_mil_v16b")
 
 
 def parse_args(argv: list[str] | None = None):
@@ -49,10 +52,11 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--input-size", nargs=2, type=int, choices=(256, 512), default=[256, 256],
                         metavar=("FREQ", "TIME"), help="Pooled frequency and time bins (each 256 or 512)")
     parser.add_argument("--stem-type", choices=("standard", "standard_maxpool", "asymmetric"), default="standard")
-    parser.add_argument("--pool-type", choices=("avg", "avgmax", "subband_mil", "subband_mil_v15"),
-                        default="avg", help="subband_mil_v15 requires --input-mode stft and --use-modulation")
+    parser.add_argument("--pool-type", choices=("avg", "avgmax", "subband_mil", *MODULATION_REQUIRED_POOLS),
+                        default="avg", help=f"{', '.join(MODULATION_REQUIRED_POOLS)} require "
+                                            "--input-mode stft and --use-modulation")
     parser.add_argument("--use-modulation", action=argparse.BooleanOptionalAction, default=False,
-                        help="Enable modulation features for single-channel STFT with subband_mil or subband_mil_v15")
+                        help="Enable modulation features for single-channel STFT with subband MIL pooling")
     parser.add_argument("--mod-tau", type=float, default=0.15,
                         help="Positive stabilizer for modulation RMS normalization (default: 0.15)")
     parser.add_argument("--labels", nargs="+", type=int, default=list(DEFAULT_CLEANING_LABELS))
@@ -87,10 +91,11 @@ def main():
         raise ValueError("encode-batch-size must be positive")
     if not math.isfinite(args.mod_tau) or args.mod_tau <= 0:
         raise ValueError("--mod-tau must be finite and positive")
-    if args.pool_type == "subband_mil_v15" and not args.use_modulation:
-        raise ValueError("--pool-type subband_mil_v15 requires --use-modulation")
-    if args.use_modulation and (args.pool_type not in ("subband_mil", "subband_mil_v15") or args.input_mode != "stft"):
-        raise ValueError("--use-modulation requires --pool-type subband_mil or subband_mil_v15 and --input-mode stft")
+    if args.pool_type in MODULATION_REQUIRED_POOLS:
+        if not args.use_modulation or args.input_mode != "stft":
+            raise ValueError(f"--pool-type {args.pool_type} requires --input-mode stft and --use-modulation")
+    elif args.use_modulation and (args.pool_type != "subband_mil" or args.input_mode != "stft"):
+        raise ValueError("--use-modulation requires a subband MIL --pool-type and --input-mode stft")
     input_size = tuple(args.input_size)
     if args.n_clusters < 2:
         raise ValueError("n-clusters must be >= 2")
