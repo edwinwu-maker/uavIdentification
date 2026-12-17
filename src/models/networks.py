@@ -35,39 +35,83 @@ class DroneRFaResNet18(nn.Module):
         return self.model(x)
 
 
+class _AsymmetricStem(nn.Module):
+    """在完整时频网格上分别沿频率轴和时间轴提取局部特征。"""
+
+    def __init__(self, in_channels: int) -> None:
+        super().__init__()
+        # 输入为 (B, C, F, T)，卷积核的第一维对应频率。
+        self.freq_conv = nn.Conv2d(in_channels, 16, kernel_size=(7, 3), padding=(3, 1), bias=False)
+        self.time_conv = nn.Conv2d(in_channels, 16, kernel_size=(3, 7), padding=(1, 3), bias=False)
+        self.fuse = nn.Sequential(
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2, stride=2),
+        )
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        return self.fuse(torch.cat((self.freq_conv(inputs), self.time_conv(inputs)), dim=1))
+
+
 class StftCNN(nn.Module):
-    """五层 Conv-BN-ReLU 与全局平均池化，用于快速验证深度聚类。"""
+    """用于 STFT 深度聚类的轻量编码器，支持独立选择首层结构和全局汇聚方式。"""
 
     # latent_dim 为输出特征维度（默认 128），in_channels 为输入通道数（STFT 1、RGB 3）。
-    def __init__(self, latent_dim: int = 128, in_channels: int = 1) -> None:
+    def __init__(
+        self,
+        latent_dim: int = 128,
+        in_channels: int = 1,
+        *,
+        stem_type: str = "standard",
+        pool_type: str = "avg",
+    ) -> None:
         super().__init__()
         if in_channels not in (1, 3):
             raise ValueError("in_channels must be 1 or 3")
+        if stem_type not in ("standard", "standard_maxpool", "asymmetric"):
+            raise ValueError("stem_type must be standard, standard_maxpool or asymmetric")
+        if pool_type not in ("avg", "avgmax"):
+            raise ValueError("pool_type must be avg or avgmax")
         self.latent_dim = latent_dim
         self.in_channels = in_channels
+        self.stem_type = stem_type
+        self.pool_type = pool_type
 
-        channels = (in_channels, 32, 64, 128, 256, 256)
-        # 堆叠五层步长为 2 的 Conv-BN-ReLU，逐级下采样并提取时频特征。
-        self.encoder_conv = nn.Sequential(*(
-            nn.Sequential(
-                nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
-                nn.BatchNorm2d(out_channels),
+        # 首层仍占 encoder_conv[0]，保持默认模型的权重键名和初始化顺序。
+        if stem_type == "asymmetric":
+            stem = _AsymmetricStem(in_channels)
+        else:
+            stride = 2 if stem_type == "standard" else 1
+            stem = nn.Sequential(
+                nn.Conv2d(in_channels, 32, kernel_size=3, stride=stride, padding=1, bias=False),
+                nn.BatchNorm2d(32),
                 nn.ReLU(inplace=True),
             )
-            # channels[:-1] -> (1, 32, 64, 128, 256)
-            # channels[1:] -> (32, 64, 128, 256, 256)
-            for in_channels, out_channels in zip(channels[:-1], channels[1:])
-        ))
+            if stem_type == "standard_maxpool":
+                stem.append(nn.MaxPool2d(2, stride=2))
 
-        # 256×256 输入经五次下采样得到 256×8×8，全局汇聚后投影为有符号特征。
-        self.encoder_pool = nn.AdaptiveAvgPool2d(1)     # (B, 256, 8, 8) -> (B, 256, 1, 1)
-        self.encoder_fc = nn.Linear(256, latent_dim)    # (B, 256) -> (B, latent_dim)
+        channels = (32, 64, 128, 256, 256)
+        self.encoder_conv = nn.Sequential(stem)
+        for in_ch, out_channels in zip(channels[:-1], channels[1:]):
+            self.encoder_conv.append(nn.Sequential(
+                nn.Conv2d(in_ch, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
+                nn.BatchNorm2d(out_channels),
+                nn.ReLU(inplace=True),
+            ))
 
-        # 给 CNN 的五个卷积层设置训练前的初始权重
+        self.encoder_pool = nn.AdaptiveAvgPool2d(1)
+        if pool_type == "avgmax":
+            self.encoder_maxpool = nn.AdaptiveMaxPool2d(1)
+        self.encoder_fc = nn.Linear(512 if pool_type == "avgmax" else 256, latent_dim)
+
         for module in self.encoder_conv.modules():
             if isinstance(module, nn.Conv2d):
                 nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        """输入 (B, in_channels, 256, 256)，返回 (B, latent_dim) 特征。"""
-        return self.encoder_fc(self.encoder_pool(self.encoder_conv(inputs)).flatten(1))
+        """输入 (B, in_channels, F, T)，返回 (B, latent_dim) 有符号特征。"""
+        features = self.encoder_conv(inputs)
+        pooled = self.encoder_pool(features).flatten(1)
+        if self.pool_type == "avgmax":
+            pooled = torch.cat((pooled, self.encoder_maxpool(features).flatten(1)), dim=1)
+        return self.encoder_fc(pooled)

@@ -72,17 +72,23 @@ def validate_sample_review_row(row: Mapping[str, object], *, context: str = "") 
 def compute_dataset_fingerprint(
     samples: Sequence[H5Sample],
     logger: Logger | None = None,
+    *,
+    input_size: tuple[int, int] = (256, 256),
 ) -> tuple[str, dict[str, object]]:
-    """计算源文件内容与有序样本身份的联合 SHA-256 指纹。"""
+    """计算源文件内容、有序样本身份与预处理配置的联合 SHA-256 指纹。"""
     files = []
     for filename in sorted({sample.path for sample in samples}):
         if logger is not None:
             logger.info("Fingerprinting source H5: %s", filename)
         files.append({"source_file": Path(filename).name, "sha256": compute_file_sha256(filename)})
+    # 历史 256×256 指纹使用整数 256，只有其他尺寸写入 [频率, 时间]。
+    preprocessing = PREPROCESSING.copy()
+    if input_size != (256, 256):
+        preprocessing["input_size"] = list(input_size)
     payload = {
         "files": files,
         "samples": [stft_sample_to_identity(sample) for sample in samples],
-        "preprocessing": PREPROCESSING,
+        "preprocessing": preprocessing,
     }
     return hash_json_payload(payload), payload
 
@@ -133,17 +139,24 @@ def save_cluster_review_sheet(
         plt.close(fig)
 
 
-def _load_previous_reviews(work_dir: Path, fingerprint: str, *, required: bool = False) -> list[dict[str, str]]:
-    """按数据指纹读取可复用的历史开发样本审核记录。"""
+def validate_review_fingerprint(work_dir: Path, fingerprint: str, *, required: bool = True) -> bool:
+    """显式复用时要求指纹一致，同目录自动复用时允许跳过缺失或不匹配的报告。"""
     report_path = work_dir / "training_report.json"
     if not report_path.exists():
         if required:
             raise FileNotFoundError(f"Missing review training report: {report_path}")
-        return []
+        return False
     report = json.loads(report_path.read_text(encoding="utf-8"))
     if report.get("dataset_fingerprint") != fingerprint:
         if required:
             raise ValueError("Cannot reuse reviews from a different dataset fingerprint")
+        return False
+    return True
+
+
+def _load_previous_reviews(work_dir: Path, fingerprint: str, *, required: bool = False) -> list[dict[str, str]]:
+    """按数据指纹读取可复用的历史开发样本审核记录。"""
+    if not validate_review_fingerprint(work_dir, fingerprint, required=required):
         return []
     return read_csv_records(work_dir / "sample_review.csv", optional=True)
 

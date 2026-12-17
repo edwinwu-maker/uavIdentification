@@ -261,8 +261,23 @@ python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.c
 `train_stft_deepcluster.py` 使用轻量 CNN（`src.models.StftCNN`）进行无监督 L2 归一化 KMeans 交替训练（默认 `K=32`、`--epochs 20`、`--inner-epochs 3`），支持以下常用选项：
 
 - `--input-mode stft|rgb`：默认 `stft` 单通道矩阵，可选 `rgb`（`jet` 查表三通道）；两种模式权重不可互换。
-- `--reuse-review-dir <参考目录>`：对照实验复用同一盲审样本集及已有逐样本审核（要求输入指纹一致；簇处置仍须重新确认）。
+- `--input-size FREQ TIME` 指定池化后的频率和时间格数，每轴可选 256 或 512，默认 `256 256`。H5 及审核图仍使用原始 1024×1024 矩阵。
+- `--stem-type standard|standard_maxpool|asymmetric` 默认使用原始步长 2 的 3×3 卷积。后两种使用步长 1 的 3×3 或双分支 7×3、3×7 卷积，激活后做 2×2 最大池化。
+- `--pool-type avg|avgmax` 默认全局平均池化，可选拼接全局平均与最大响应。恢复模型时读取 checkpoint 的 `stem_type` 和 `pool_type`，旧文件缺字段时使用 `standard` 和 `avg`。两种标准 Stem 的权重形状相同，无法从权重判断步长。
+- `--encode-batch-size N` 独立控制每轮及最终全量编码批量。省略时沿用 `max(4 × batch_size, 256)`，高分辨率实验建议显式设置并先试跑一轮。
+- `--reuse-review-dir <参考目录>` 要求输入指纹一致。改变池化尺寸后不能直接复用。改变 Stem 或汇聚方式可保留已标注样本，代表样本按新簇重选，簇处置须重新确认。
 - 历史单路 `normal`/`reverse` 基线默认清洗 11 个低质量类（`1,4,6,8,10,11,12,13,14,15,16`），导出时可通过 `--passthrough-labels` 透传其余无人机类。
+
+高分辨率消融示例（每组使用独立输出目录，统一训练批量和 AMP 设置后重跑基线）
+
+```bash
+python scripts/train_stft_deepcluster.py --data-dir "$STFT_H5" \
+  --device cuda:0 --amp --batch-size 16 --encode-batch-size 16 \
+  --labels 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --rf-channels 0 \
+  --n-clusters 60 --epochs 30 --inner-epochs 3 --augment-noise-std 0 \
+  --input-size 512 256 --stem-type asymmetric --pool-type avgmax \
+  --work-dir outputs/stft_ch0_k60_f512_t256_asym_avgmax
+```
 
 **审核文件填写规则**：
 

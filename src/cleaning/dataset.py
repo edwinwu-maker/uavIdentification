@@ -58,14 +58,15 @@ def _read_h5_rows(dataset: h5py.Dataset, row_indices: list[int]) -> np.ndarray:
 def preload_pooled_stft(
     samples: Sequence[H5Sample],
     *,
-    output_size: int = 256,
+    output_size: int | tuple[int, int] = 256,
     device: torch.device | str | None = None,
     batch_size: int = 64,
 ) -> torch.Tensor:
-    """按 H5 文件顺序一次性预加载并池化全部 STFT 到内存，返回 (N, 1, output_size, output_size) float32 张量。"""
+    """按 H5 文件顺序预加载并池化全部 STFT 到内存，返回 (N, 1, 频率, 时间) float32 张量。"""
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
-    cached = torch.empty((len(samples), 1, output_size, output_size), dtype=torch.float32)
+    out_f, out_t = (output_size, output_size) if isinstance(output_size, int) else output_size
+    cached = torch.empty((len(samples), 1, out_f, out_t), dtype=torch.float32)
     if not samples:
         return cached
 
@@ -83,7 +84,7 @@ def preload_pooled_stft(
                 # MPS 的 adaptive_avg_pool2d 仅支持整除尺寸，非整除时回退 CPU 池化。
                 use_device = (
                     torch.device("cpu")
-                    if pool_device.type == "mps" and (src_h % output_size != 0 or src_w % output_size != 0)
+                    if pool_device.type == "mps" and (src_h % out_f != 0 or src_w % out_t != 0)
                     else pool_device
                 )
                 for start in range(0, len(entries), batch_size):
@@ -94,7 +95,7 @@ def preload_pooled_stft(
                         batch = torch.from_numpy(np.asarray(raw_np))
                         if use_device.type != "cpu":
                             batch = batch.to(device=use_device)
-                        pooled = clip_scale_and_pool_stft(batch, output_size)
+                        pooled = clip_scale_and_pool_stft(batch, (out_f, out_t))
                         if pooled.device.type != "cpu":
                             pooled = pooled.cpu()
                     if _is_contiguous_range(sample_indices):

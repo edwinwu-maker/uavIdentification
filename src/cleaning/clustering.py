@@ -119,12 +119,10 @@ def _extract_embeddings(
     sample_count = stft_tensors.shape[0]
     embeddings = torch.empty((sample_count, model.latent_dim), device=device, dtype=torch.float32)
     autocast_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if amp_dtype is not None else nullcontext()
-    # 推理无梯度，放大 batch size 提升 GPU 利用率，不影响数值语义。
-    infer_bs = max(batch_size * 4, 256)
-    staging = _PinnedStagingQueue(min(infer_bs, sample_count), stft_tensors.shape[1:], stft_tensors.dtype, device)
+    staging = _PinnedStagingQueue(min(batch_size, sample_count), stft_tensors.shape[1:], stft_tensors.dtype, device)
 
-    for start in tqdm(range(0, sample_count, infer_bs), desc="Encoding STFT", leave=False):
-        end = min(start + infer_bs, sample_count)
+    for start in tqdm(range(0, sample_count, batch_size), desc="Encoding STFT", leave=False):
+        end = min(start + batch_size, sample_count)
         inputs = staging.transfer(stft_tensors[start:end])
         if rgb_lut is not None:
             inputs = apply_rgb_lut(inputs, rgb_lut)
@@ -326,6 +324,7 @@ def train_deepcluster(
     *,
     device: torch.device,
     batch_size: int = 32,
+    encode_batch_size: int | None = None,
     rgb_lut: torch.Tensor | None = None,
     epochs: int = 20,
     n_clusters: int = 32,
@@ -351,7 +350,18 @@ def train_deepcluster(
     if not np.isfinite(augment_noise_std) or augment_noise_std < 0:
         raise ValueError("DeepCluster augment_noise_std must be non-negative")
 
+    # 仅在未指定时沿用原有放大规则，允许高分辨率编码使用更小的批量。
+    if encode_batch_size is None:
+        encode_batch_size = max(batch_size * 4, 256)
+    elif not isinstance(encode_batch_size, int) or encode_batch_size <= 0:
+        raise ValueError("DeepCluster encode_batch_size must be a positive integer")
+
     amp_dtype = _resolve_amp_dtype(device, use_amp)
+    if logger is not None:
+        logger.info(
+            "DeepCluster batch_size=%d, encode_batch_size=%d, amp_dtype=%s",
+            batch_size, encode_batch_size, amp_dtype,
+        )
     # 实测 cuDNN 在单通道轻量 CNN 上仅 bfloat16 受益于 channels_last；fp32/fp16 会退化。
     use_channels_last = device.type == "cuda" and amp_dtype == torch.bfloat16
     if device.type == "cuda":
@@ -365,19 +375,19 @@ def train_deepcluster(
     previous_assignments: np.ndarray | None = None
     sample_count = stft_tensors.shape[0]
     runtime_kwargs = dict(
-        batch_size=batch_size, device=device, amp_dtype=amp_dtype,
+        device=device, amp_dtype=amp_dtype,
         use_channels_last=use_channels_last, rgb_lut=device_lut,
     )
 
     for epoch in range(1, epochs + 1):
-        embeddings = _extract_embeddings(model, stft_tensors, **runtime_kwargs)
+        embeddings = _extract_embeddings(model, stft_tensors, batch_size=encode_batch_size, **runtime_kwargs)
         kmeans, features, assignments, _ = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epoch - 1)
         cluster_counts = np.bincount(assignments, minlength=n_clusters)
         prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
 
         inner_loss_start, epoch_loss = _train_deepcluster_epoch(
             model, stft_tensors, assignments, cluster_counts, prototypes, encoder_optimizer,
-            learning_rate=learning_rate, epoch=epoch, epoch_seed=seed + epoch,
+            batch_size=batch_size, learning_rate=learning_rate, epoch=epoch, epoch_seed=seed + epoch,
             inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
             augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std, **runtime_kwargs,
         )
@@ -406,7 +416,7 @@ def train_deepcluster(
             )
 
     # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
-    embeddings = _extract_embeddings(model, stft_tensors, **runtime_kwargs)
+    embeddings = _extract_embeddings(model, stft_tensors, batch_size=encode_batch_size, **runtime_kwargs)
     kmeans, features, assignments, distances = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epochs)
     if use_channels_last:
         model.to(memory_format=torch.contiguous_format)
