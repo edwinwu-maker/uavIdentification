@@ -1,3 +1,4 @@
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -636,6 +637,172 @@ class StftReviewPlotter(_FeatureImagePlotter):
             vmax=3.0,
             margins=(0.08, 0.95, 0.92, 0.12),
         )
+
+
+@dataclass(frozen=True)
+class _SheetPanel:
+    """热力图内框、包含刻度及轴标签的擦除范围和标题锚点。"""
+
+    x0: int
+    y0: int
+    bw: int
+    bh: int
+    erase_box: tuple[int, int, int, int]
+    title_xy: tuple[float, float]
+
+
+class ClusterReviewSheetPlotter(_ReusableFigurePlotter):
+    """按真实 STFT 尺寸复用静态底图，生成 3×4 簇审核拼图。"""
+
+    ROLES = ("center", "boundary", "random")
+    COLS = 4
+
+    def __init__(self, *, dpi: int = 120) -> None:
+        super().__init__(dpi=dpi)
+        self._jet_rgb, self._palette_bytes = _get_jet_gray_palette(self._plt)
+        font_path = str(_get_dejavu_font_path())
+        self._title_font = ImageFont.truetype(font_path, max(1, round(9 * dpi / 72)))
+        self._suptitle_font = ImageFont.truetype(font_path, max(1, round(12 * dpi / 72)))
+        self._shapes: tuple[tuple[int, int], ...] = ()
+        self._base_idx: np.ndarray | None = None
+        self._panels: list[_SheetPanel] = []
+
+    def _build_layout(self, shapes: tuple[tuple[int, int], ...]) -> None:
+        fig, axes = self._plt.subplots(
+            len(self.ROLES), self.COLS, figsize=(16, 9), dpi=self._dpi, constrained_layout=True,
+        )
+        try:
+            images = []
+            for i, (ax, (freq, time)) in enumerate(zip(axes.flat, shapes)):
+                row, col = divmod(i, self.COLS)
+                # 占位图只控制坐标范围，保留原 imshow 的半 bin 边界。
+                images.append(ax.imshow(
+                    np.zeros((2, 2)), extent=(-0.5, freq - 0.5, -0.5, time - 0.5),
+                    origin="lower", aspect="auto", cmap="jet", vmin=-3.0, vmax=3.0,
+                ))
+                ax.set_title("Sample | role | d=0.000", fontsize=9)
+                if col == 0:
+                    ax.set_ylabel(f"{self.ROLES[row]}\nTime bin", fontsize=9)
+                else:
+                    ax.tick_params(labelleft=False)
+                if row == len(self.ROLES) - 1:
+                    ax.set_xlabel("Frequency bin", fontsize=9)
+                else:
+                    ax.tick_params(labelbottom=False)
+            fig.colorbar(images[-1], ax=axes, shrink=0.85, pad=0.01, label="Normalized power (z-score)")
+            suptitle = fig.suptitle("cluster_id=0", fontsize=12)
+            fig.canvas.draw()
+            width, height = fig.canvas.get_width_height()
+
+            def anchor_xy(artist):
+                x, y = artist.get_transform().transform(artist.get_position())
+                return float(x), float(height - y)
+
+            self._suptitle_xy = anchor_xy(suptitle)
+            title_xy = [anchor_xy(ax.title) for ax in axes.flat]
+            # 先冻结布局，避免隐藏标题后第二遍渲染改变子图位置。
+            fig.set_layout_engine("none")
+            suptitle.set_visible(False)
+            for ax, image in zip(axes.flat, images):
+                ax.title.set_visible(False)
+                image.set_visible(False)
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            rgb = np.asarray(fig.canvas.buffer_rgba())[:, :, :3]
+            panels = []
+            for ax, xy in zip(axes.flat, title_xy):
+                box = ax.get_tightbbox(renderer)
+                pad = max(2, round(self._dpi / 60))
+                erase_box = (
+                    max(0, int(np.floor(box.x0)) - pad),
+                    max(0, int(np.floor(height - box.y1)) - pad),
+                    min(width, int(np.ceil(box.x1)) + pad),
+                    min(height, int(np.ceil(height - box.y0)) + pad),
+                )
+                panels.append(_SheetPanel(*_inner_axes_box(rgb, ax.bbox, height, width), erase_box, xy))
+            self._base_idx = _quantize_rgb_to_palette(rgb, self._jet_rgb)
+            self._panels = panels
+            self._shapes = shapes
+        finally:
+            self._plt.close(fig)
+
+    @staticmethod
+    def _draw_text(
+        frame: np.ndarray,
+        text: str,
+        position: tuple[float, float],
+        font: ImageFont.FreeTypeFont,
+        anchor: str,
+    ) -> None:
+        x, y = position
+        left, top, right, bottom = font.getbbox(text, anchor=anchor)
+        x0, y0 = max(0, round(x + left) - 2), max(0, round(y + top) - 2)
+        x1 = min(frame.shape[1], round(x + right) + 2)
+        y1 = min(frame.shape[0], round(y + bottom) + 2)
+        strip = Image.new("L", (x1 - x0, y1 - y0), 255)
+        ImageDraw.Draw(strip).text((x - x0, y - y0), text, fill=0, font=font, anchor=anchor)
+        _composite_gray_strip(frame, strip, x0, y0)
+
+    def save(
+        self,
+        cluster_id: int,
+        cluster_size: int,
+        cluster_distances: np.ndarray,
+        role_samples: Mapping[str, Sequence[tuple[np.ndarray, str, float]]],
+        output_path: str | Path,
+    ) -> None:
+        """按角色取前四个样本，整簇距离用于总标题统计。"""
+        self._ensure_open()
+        slots = []
+        for role in self.ROLES:
+            items = role_samples.get(role, ())[:self.COLS]
+            slots.extend(items)
+            slots.extend([None] * (self.COLS - len(items)))
+
+        # 空槽沿用首个样本的尺寸，使同尺寸拼图不因样本数变化而重建底图。
+        first_shape = next((item[0].shape for item in slots if item is not None), None)
+        if first_shape is not None:
+            shapes = tuple(item[0].shape if item is not None else first_shape for item in slots)
+            if shapes != self._shapes:
+                self._build_layout(shapes)
+        elif self._base_idx is None:
+            self._build_layout(((1, 1),) * len(slots))
+
+        frame = self._base_idx.copy()
+        if first_shape is None:
+            frame.fill(255)
+        for i, (panel, item) in enumerate(zip(self._panels, slots)):
+            if item is None:
+                left, top, right, bottom = panel.erase_box
+                frame[top:bottom, left:right] = 255
+                continue
+
+            stft, display_id, distance = item
+            # 频率向右、时间向上，缩放时使用 L 模式以便对索引做双线性插值。
+            idx, _, _ = _map_to_jet_indices(np.asarray(stft.T[::-1], dtype=np.float32), -3.0, 3.0)
+            resized = Image.fromarray(idx, mode="L").resize((panel.bw, panel.bh), Image.Resampling.BILINEAR)
+            x, y = panel.x0, panel.y0
+            frame[y:y + panel.bh, x:x + panel.bw] = np.asarray(resized)
+            title = f"{display_id} | {self.ROLES[i // self.COLS]} | d={distance:.3f}"
+            self._draw_text(frame, title, panel.title_xy, self._title_font, "ms")
+
+        p50, p90 = np.percentile(cluster_distances, [50, 90])
+        title = (
+            f"cluster_id={cluster_id} | size={cluster_size} | "
+            f"dist p50={p50:.3f}, p90={p90:.3f}, max={float(np.max(cluster_distances)):.3f}"
+        )
+        self._draw_text(frame, title, self._suptitle_xy, self._suptitle_font, "ma")
+        self._ensure_parent_dir(output_path)
+        image = Image.fromarray(frame, mode="P")
+        image.putpalette(self._palette_bytes)
+        # 高噪声拼图在等级 1 下压缩率较低，等级 6 保持相同的调色板像素。
+        image.save(output_path, format="PNG", compress_level=6)
+
+    def close(self) -> None:
+        self._base_idx = None
+        self._panels.clear()
+        self._shapes = ()
+        super().close()
 
 
 class StftSamplePlotter(_FeatureImagePlotter):

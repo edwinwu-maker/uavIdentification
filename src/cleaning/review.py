@@ -18,7 +18,7 @@ from src.cleaning.manifest import (
     parse_review_boolean,
 )
 from src.utils.files import H5FileHandleCache, compute_file_sha256, read_csv_records, write_csv
-from src.utils.plot import StftReviewPlotter, import_pyplot
+from src.utils.plot import ClusterReviewSheetPlotter, StftReviewPlotter
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -27,8 +27,8 @@ if TYPE_CHECKING:
     from src.cleaning.clustering import DeepClusterResult
 
 PREPROCESSING = {"input_size": 256, "clip_range": [-5.0, 5.0], "scale_divisor": 5.0}
-SHEET_ROLES = ("center", "boundary", "random")
-SHEET_COLS = 4
+SHEET_ROLES = ClusterReviewSheetPlotter.ROLES
+SHEET_COLS = ClusterReviewSheetPlotter.COLS
 
 
 def stft_sample_to_identity(sample: H5Sample) -> dict[str, str | int]:
@@ -101,42 +101,8 @@ def save_cluster_review_sheet(
     output_path: Path,
 ) -> None:
     """将单个簇的 center/boundary/random 代表样本拼为 3x4 盲审总览图。"""
-    plt = import_pyplot(show=False)
-    nrows = len(SHEET_ROLES)
-    fig, axes = plt.subplots(nrows, SHEET_COLS, figsize=(16, 9), constrained_layout=True)
-    try:
-        last_image = None
-        for row_idx, role in enumerate(SHEET_ROLES):
-            items = role_samples.get(role, ())[:SHEET_COLS]
-            for col_idx in range(SHEET_COLS):
-                ax = axes[row_idx, col_idx]
-                if col_idx >= len(items):
-                    ax.axis("off")
-                    continue
-                stft, display_id, distance = items[col_idx]
-                last_image = ax.imshow(
-                    stft.T, origin="lower", aspect="auto", cmap="jet", vmin=-3.0, vmax=3.0,
-                )
-                ax.set_title(f"{display_id} | {role} | d={distance:.3f}", fontsize=9)
-                if col_idx == 0:
-                    ax.set_ylabel(f"{role}\nTime bin", fontsize=9)
-                else:
-                    ax.set_yticklabels([])
-                if row_idx == nrows - 1:
-                    ax.set_xlabel("Frequency bin", fontsize=9)
-                else:
-                    ax.set_xticklabels([])
-        if last_image is not None:
-            fig.colorbar(last_image, ax=axes, shrink=0.85, pad=0.01, label="Normalized power (z-score)")
-        p50, p90 = np.percentile(cluster_distances, [50, 90])
-        fig.suptitle(
-            f"cluster_id={cluster_id} | size={cluster_size} | "
-            f"dist p50={p50:.3f}, p90={p90:.3f}, max={float(np.max(cluster_distances)):.3f}",
-            fontsize=12,
-        )
-        fig.savefig(output_path, dpi=120)
-    finally:
-        plt.close(fig)
+    with ClusterReviewSheetPlotter() as plotter:
+        plotter.save(cluster_id, cluster_size, cluster_distances, role_samples, output_path)
 
 
 def validate_review_fingerprint(work_dir: Path, fingerprint: str, *, required: bool = True) -> bool:
@@ -179,10 +145,10 @@ def _select_review_samples(
             ("center", candidates[np.argsort(distances[candidates], kind="stable")]),
             ("boundary", candidates[np.argsort(-distances[candidates], kind="stable")]),
         ):
-            chosen = [int(idx) for idx in order if int(idx) in available][:4]
+            chosen = [int(idx) for idx in order if int(idx) in available][:SHEET_COLS]
             selections.extend((idx, role) for idx in chosen)
             available.difference_update(chosen)
-        selections.extend((int(idx), "random") for idx in rng.permutation(sorted(available))[:4])
+        selections.extend((int(idx), "random") for idx in rng.permutation(sorted(available))[:SHEET_COLS])
     development = {idx for idx, _ in selections}
     # 跨目录对照也重新生成旧样本图片，避免复用路径失效。
     for key, previous in old_samples.items():
@@ -243,7 +209,11 @@ def write_deepcluster_review(
         cid: defaultdict(list) for cid in sorted(counts)
     }
     sheet_paths: dict[int, str] = {}
-    with H5FileHandleCache() as h5_cache, StftReviewPlotter() as plotter:
+    with (
+        H5FileHandleCache() as h5_cache,
+        StftReviewPlotter() as plotter,
+        ClusterReviewSheetPlotter() as sheet_plotter,
+    ):
         for number, (idx, role) in enumerate(selections, start=1):
             assignment = assignments[idx]
             key = source_identity_to_key(assignment)
@@ -278,7 +248,7 @@ def write_deepcluster_review(
                 ]
                 for role in SHEET_ROLES
             }
-            save_cluster_review_sheet(
+            sheet_plotter.save(
                 cluster_id, cluster_size, distances[labels == cluster_id], role_samples, work_dir / sheet_rel
             )
             sheet_paths[cluster_id] = sheet_rel.as_posix()
