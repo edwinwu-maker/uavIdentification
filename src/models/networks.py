@@ -194,9 +194,9 @@ class StftCNN(nn.Module):
     input_size = (512, 512)
 
     def __init__(
-        self, latent_dim: int = 128, *, mod_tau: float = 0.15,
+        self, latent_dim: int | None = None, *, mod_tau: float = 0.15,
         stft_time_topk: int = 1, periodicity_alpha: float = 0.0,
-        periodicity_target: str = "fused",
+        periodicity_target: str = "fused", mod_embedding_beta: float = 0.0,
     ) -> None:
         super().__init__()
         if not math.isfinite(mod_tau) or mod_tau <= 0:
@@ -205,7 +205,15 @@ class StftCNN(nn.Module):
             raise ValueError("periodicity_alpha must be finite and non-negative")
         if periodicity_target not in ("fused", "modulation"):
             raise ValueError("periodicity_target must be fused or modulation")
-        self.latent_dim = latent_dim
+        if not math.isfinite(mod_embedding_beta) or mod_embedding_beta < 0:
+            raise ValueError("mod_embedding_beta must be finite and non-negative")
+        self.mod_embedding_beta = mod_embedding_beta
+        self.mod_embedding_dim = 256 if mod_embedding_beta > 0 else 0
+        # latent_dim 始终为聚类和余弦分类头使用的总维度。
+        self.latent_dim = 128 + self.mod_embedding_dim if latent_dim is None else latent_dim
+        self.fused_embedding_dim = self.latent_dim - self.mod_embedding_dim
+        if self.fused_embedding_dim <= 0:
+            raise ValueError("latent_dim must exceed the independent modulation dimension")
         self.mod_tau = mod_tau
         self.stft_time_topk = stft_time_topk
         self.periodicity_alpha = periodicity_alpha
@@ -227,7 +235,7 @@ class StftCNN(nn.Module):
                 nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
 
         self.subbands = _SubbandProjection(256, time_topk=stft_time_topk)
-        self.encoder_fc = nn.Linear(128 + 128 + 16 * 4, latent_dim)
+        self.encoder_fc = nn.Linear(128 + 128 + 16 * 4, self.fused_embedding_dim)
         self.mil_head = _SubbandMILHead(256)
         self.modulation = _ModulationEncoder(mod_tau)
 
@@ -256,4 +264,12 @@ class StftCNN(nn.Module):
             mod_bands = mod_bands * gain.to(mod_bands.dtype)
             gain = None
         bands = torch.cat((bands, mod_bands), dim=1)
-        return self.encoder_fc(self.mil_head(bands, gain))
+        fused = self.encoder_fc(self.mil_head(bands, gain))
+        if self.mod_embedding_beta == 0:
+            return fused
+
+        # 复用进入融合层的调制子带，独立路径不再经过投影或重复增强。
+        mod = torch.cat((mod_bands.amax(dim=-1), mod_bands.mean(dim=-1)), dim=1)
+        fused = F.normalize(fused.float(), dim=1, eps=1e-6)
+        mod = F.normalize(mod.float(), dim=1, eps=1e-6)
+        return torch.cat((fused, self.mod_embedding_beta * mod), dim=1)

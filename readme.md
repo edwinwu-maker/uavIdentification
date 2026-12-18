@@ -266,6 +266,8 @@ python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.c
 - `--stft-time-topk` 默认 1，保留原始最大值。取 2 或 4 时，仅 STFT 主干的峰值分支在子带内先沿频率取最大值，再对 16 个时间位置中最大的 K 个值求均值。调制分支不变。
 - `--periodicity-alpha` 为有限非负数，默认 0，关闭周期增强。启用时复用调制谱计算每个子带的周期性评分，按 `1 + alpha × 评分` 缩放。周期性也可能来自干扰，仍需审核共存样本。
 - `--periodicity-target fused`（默认）在融合层 BN 和 ReLU 后进行缩放，兼容 Round 6。`--periodicity-target modulation` 仅在调制分支 GroupNorm 后、拼接前缩放，STFT 分支保持原值。α 为 0 时两者均跳过评分。
+- `--mod-embedding-beta` 为有限非负数，默认 0，保留原 128 维输出。β > 0 时，对进入融合层的调制子带分别取跨带最大值和均值，拼成 256 维。将原融合特征和独立调制特征分别做 FP32 L2 归一化，后者乘 β，再拼成 384 维供余弦分类头与 KMeans 使用。两路均非零时，整体归一化前的 `feat_norm` 约为 `sqrt(1 + β²)`。
+- 两路为单位向量时，整体归一化后的平方距离中，独立调制项系数为 `β² / (1 + β²)`。报告和权重中的 `training_summary.mod_distance_share` 记录最终聚类特征中调制部分的方差和占总方差和的比例，即全体样本两两平方距离中该部分的实际占比。
 - 默认训练全部 16 类无人机，K=60，30 轮，每轮训练 3 个内层 epoch。训练和全量编码批量均为 64，可分别用 `--batch-size`、`--encode-batch-size` 调小。默认使用时间循环平移、零附加噪声、seed 42，CUDA 默认开启 AMP，可用 `--no-amp` 关闭。
 - 已有训练或审核产物的工作目录会被拒绝。重跑时用 `--work-dir` 指定新目录。可用 `--reuse-review-dir` 复用数据指纹一致的逐样本审核，簇决定须重新确认。
 
@@ -278,7 +280,9 @@ python scripts/train_stft_deepcluster.py --data-dir "$STFT_H5" --rf-channels 0 \
 
 执行 `bash scripts/run_round7.sh` 可用相同的服务器路径、训练参数和日志规则运行 Round 7，输出到 `outputs/D2_D3_v1_ch0_f512_t512_ep30_round7_时间戳/`。五组均显式选择 `modulation`，依次为 AC (1, 0.5)、AD (1, 1)、AE (2, 0.5)、AF (4, 0.5)、AG (4, 1)。前三组分别与 Z、AA、AB 对照增强位置，后两组与 Y 对照增强强度。
 
-旧命令需移除 `--input-mode`、`--input-size`、`--stem-type`、`--pool-type` 和 `--[no-]use-modulation`。新权重和报告标记 `model_variant=d2_d3_v1`，同时记录 `stft_time_topk`、`periodicity_alpha` 和 `periodicity_target`。这三个参数会改变前向计算，无法从权重形状推断。确认属于此系列后，按下例恢复，原始 v1 权重缺少新字段时沿用默认值。
+执行 `bash scripts/run_round8.sh` 可后台串行运行 Round 8，沿用 Round 7 的服务器路径、日志规则和训练参数，固定 ch0、Top-K=4、`modulation`。按 (α, β) 依次运行 AH (0, 0.25)、AI (0, 0.50)、AJ (0, 1.00)、AK (1, 0.25)、AL (1, 0.50)，前三组与 Y 对照，后两组与 AG 对照。结果写入 `outputs/D2_D3_v1_ch0_f512_t512_ep30_round8_时间戳/`。
+
+旧命令需移除 `--input-mode`、`--input-size`、`--stem-type`、`--pool-type` 和 `--[no-]use-modulation`。新权重和报告标记 `model_variant=d2_d3_v1`，同时记录 `stft_time_topk`、`periodicity_alpha`、`periodicity_target` 和 `mod_embedding_beta`。这四个参数会改变前向计算，无法从权重形状推断。确认属于此系列后，按下例恢复，原始 v1 权重缺少新字段时沿用默认值。
 
 ```python
 model = StftCNN(
@@ -286,6 +290,7 @@ model = StftCNN(
     stft_time_topk=ckpt.get("stft_time_topk", 1),
     periodicity_alpha=ckpt.get("periodicity_alpha", 0.0),
     periodicity_target=ckpt.get("periodicity_target", "fused"),
+    mod_embedding_beta=ckpt.get("mod_embedding_beta", 0.0),
 )
 model.load_state_dict(ckpt["model_state_dict"], strict=True)
 ```

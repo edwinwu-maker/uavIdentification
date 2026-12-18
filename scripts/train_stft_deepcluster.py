@@ -4,7 +4,7 @@ Usage:
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 1 --device cuda:0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_new --reuse-review-dir outputs/D2_D3_rf0
-  python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_ae --periodicity-target modulation --stft-time-topk 2 --periodicity-alpha 0.5 --augment-noise-std 0.01 --seed 43
+  python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_al --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
 """
 
 from __future__ import annotations
@@ -43,6 +43,8 @@ def parse_args(argv: list[str] | None = None):
                         help="Non-negative periodicity gain on subbands (default: 0, disabled)")
     parser.add_argument("--periodicity-target", choices=("fused", "modulation"), default="fused",
                         help="Apply gain after fusion or only to modulation features before fusion")
+    parser.add_argument("--mod-embedding-beta", type=float, default=0.0,
+                        help="Weight of the independent modulation embedding (default: 0, disabled)")
     parser.add_argument("--labels", nargs="+", type=int, default=list(UAV_LABELS))
     parser.add_argument("--rf-channels", action="append", type=int, choices=(0, 1), required=True,
                         help="Select exactly one RF channel per run")
@@ -69,6 +71,8 @@ def parse_args(argv: list[str] | None = None):
         parser.error("specify --rf-channels exactly once")
     if not math.isfinite(args.periodicity_alpha) or args.periodicity_alpha < 0:
         parser.error("--periodicity-alpha must be finite and non-negative")
+    if not math.isfinite(args.mod_embedding_beta) or args.mod_embedding_beta < 0:
+        parser.error("--mod-embedding-beta must be finite and non-negative")
     if args.work_dir is None:
         args.work_dir = f"outputs/D2_D3_rf{args.rf_channels[0]}"
     return args
@@ -127,13 +131,15 @@ def main():
 
     model = StftCNN(
         mod_tau=args.mod_tau, stft_time_topk=args.stft_time_topk, periodicity_alpha=args.periodicity_alpha,
-        periodicity_target=args.periodicity_target,
+        periodicity_target=args.periodicity_target, mod_embedding_beta=args.mod_embedding_beta,
     )
     architecture = {
         "input_mode": "stft", "input_size": list(input_size), "stem_type": "asymmetric",
         "pool_type": "subband_mil", "use_modulation": True, "mod_tau": args.mod_tau,
         "stft_time_topk": args.stft_time_topk, "periodicity_alpha": args.periodicity_alpha,
-        "periodicity_target": args.periodicity_target,
+        "periodicity_target": args.periodicity_target, "mod_embedding_beta": args.mod_embedding_beta,
+        "latent_dim": model.latent_dim, "fused_embedding_dim": model.fused_embedding_dim,
+        "mod_embedding_dim": model.mod_embedding_dim,
     }
     model_config = {
         **architecture, "model_variant": "d2_d3_v1", "in_channels": 1,
@@ -142,9 +148,9 @@ def main():
     }
     logger.info(
         "DeepCluster D2_D3 v1 input=%s mod_tau=%g stft_time_topk=%d periodicity_alpha=%g "
-        "periodicity_target=%s latent_dim=%d parameters=%d",
+        "periodicity_target=%s mod_embedding_beta=%g latent_dim=%d parameters=%d",
         input_size, args.mod_tau, args.stft_time_topk, args.periodicity_alpha,
-        args.periodicity_target, model.latent_dim, sum(p.numel() for p in model.parameters()),
+        args.periodicity_target, args.mod_embedding_beta, model.latent_dim, sum(p.numel() for p in model.parameters()),
     )
 
     result = train_deepcluster(
@@ -167,12 +173,19 @@ def main():
         "reuse_review_dir": str(args.reuse_review_dir) if args.reuse_review_dir else None,
     }
     training_summary = {"epochs_requested": args.epochs, "epochs_completed": len(result.history)}
+    # 各维方差之和与全体样本两两平方距离之和成正比，无需构建距离矩阵。
+    mod_distance_share = 0.0
+    if model.mod_embedding_dim:
+        variance = result.features.var(axis=0, dtype="float64")
+        mod_distance_share = float(variance[model.fused_embedding_dim:].sum() / variance.sum())
+    training_summary["mod_distance_share"] = mod_distance_share
+    logger.info("Final mod_distance_share=%.6f", mod_distance_share)
     logger.info("DeepCluster completed %d/%d epochs", len(result.history), args.epochs)
 
     torch.save({
         **model_config,
         "colormap": None,
-        "model_state_dict": result.model.state_dict(), "latent_dim": model.latent_dim,
+        "model_state_dict": result.model.state_dict(),
         "clip_range": (-5.0, 5.0), "scale_divisor": 5.0,
         "dataset_fingerprint": fingerprint, "fingerprint_payload": fingerprint_payload,
         "cluster_centers": torch.from_numpy(result.kmeans.cluster_centers_),
