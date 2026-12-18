@@ -19,6 +19,8 @@ from src.utils.files import list_files_by_suffix
 # 仅在超千级小文件目录才启用 spawn 进程池，避免 ~500 文件时被进程启动耗时反超（尤其 Windows）。
 _PARALLEL_SCAN_THRESHOLD = 1024
 _MAX_SCAN_WORKERS = 8
+# 聚类模型使用 512×512 输入，较大尺寸经 2×2 平均池化。
+_CLUSTERING_STFT_SHAPES = ((512, 512), (1024, 1024))
 
 
 @dataclass(frozen=True)
@@ -48,8 +50,10 @@ def _scan_h5_file(path: Path, feature: str, clustering: bool) -> tuple[Path, dic
                 raise ValueError(f"Expected independent candidates for clustering and cleaned data for training: {path}")
             if cleaned:
                 settings["cleaning_manifest_sha256"] = h5f.attrs["cleaning_manifest_sha256"]
-    if clustering and settings["spatial_shape"] != (1024, 1024):
-        raise ValueError(f"Expected 1024x1024 STFT in {path}")
+    if clustering and settings["spatial_shape"] not in _CLUSTERING_STFT_SHAPES:
+        h, w = settings["spatial_shape"]
+        allowed = ", ".join(f"{f}x{t}" for f, t in _CLUSTERING_STFT_SHAPES)
+        raise ValueError(f"Expected {allowed} STFT in {path}, got {h}x{w}")
     if meta.rf_mode is not None:
         settings["rf_mode"] = meta.rf_mode
 
