@@ -4,6 +4,7 @@ Usage:
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 1 --device cuda:0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_new --reuse-review-dir outputs/D2_D3_rf0
+  python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_ab --stft-time-topk 2 --periodicity-alpha 0.5 --augment-noise-std 0.01 --seed 43
 """
 
 from __future__ import annotations
@@ -36,6 +37,10 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--work-dir", help="New output directory (default: outputs/D2_D3_rf0 or outputs/D2_D3_rf1)")
     parser.add_argument("--mod-tau", type=float, default=0.15,
                         help="Positive stabilizer for modulation RMS normalization (default: 0.15)")
+    parser.add_argument("--stft-time-topk", type=int, choices=(1, 2, 4), default=1,
+                        help="Average the top K temporal peaks per STFT subband (default: 1, original max)")
+    parser.add_argument("--periodicity-alpha", type=float, default=0.0,
+                        help="Non-negative periodicity gain on fused subbands (default: 0, disabled)")
     parser.add_argument("--labels", nargs="+", type=int, default=list(UAV_LABELS))
     parser.add_argument("--rf-channels", action="append", type=int, choices=(0, 1), required=True,
                         help="Select exactly one RF channel per run")
@@ -60,6 +65,8 @@ def parse_args(argv: list[str] | None = None):
     args = parser.parse_args(argv)
     if len(args.rf_channels) != 1:
         parser.error("specify --rf-channels exactly once")
+    if not math.isfinite(args.periodicity_alpha) or args.periodicity_alpha < 0:
+        parser.error("--periodicity-alpha must be finite and non-negative")
     if args.work_dir is None:
         args.work_dir = f"outputs/D2_D3_rf{args.rf_channels[0]}"
     return args
@@ -116,18 +123,24 @@ def main():
         len(samples), stft_tensors.nbytes / (1024 * 1024), time.perf_counter() - preload_start,
     )
 
-    model = StftCNN(mod_tau=args.mod_tau)
+    model = StftCNN(
+        mod_tau=args.mod_tau, stft_time_topk=args.stft_time_topk, periodicity_alpha=args.periodicity_alpha,
+    )
     architecture = {
         "input_mode": "stft", "input_size": list(input_size), "stem_type": "asymmetric",
         "pool_type": "subband_mil", "use_modulation": True, "mod_tau": args.mod_tau,
+        "stft_time_topk": args.stft_time_topk, "periodicity_alpha": args.periodicity_alpha,
     }
     model_config = {
         **architecture, "model_variant": "d2_d3_v1", "in_channels": 1,
         "model_type": "stft_light_cnn", "algorithm": "deepcluster_v1", "feature_transform": "l2",
         "encode_batch_size": args.encode_batch_size,
     }
-    logger.info("DeepCluster D2_D3 v1 input=%s mod_tau=%g latent_dim=%d parameters=%d",
-                input_size, args.mod_tau, model.latent_dim, sum(p.numel() for p in model.parameters()))
+    logger.info(
+        "DeepCluster D2_D3 v1 input=%s mod_tau=%g stft_time_topk=%d periodicity_alpha=%g latent_dim=%d parameters=%d",
+        input_size, args.mod_tau, args.stft_time_topk, args.periodicity_alpha,
+        model.latent_dim, sum(p.numel() for p in model.parameters()),
+    )
 
     result = train_deepcluster(
         model, stft_tensors, device=device, batch_size=args.batch_size,

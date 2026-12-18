@@ -88,18 +88,46 @@ class _AsymmetricStem(nn.Module):
 
 
 class _SubbandProjection(nn.Module):
-    """按频率划分 8 个子带，每带汇聚均值和最大值，输出 (B, 128, 8)。"""
+    """按频率划分 8 个子带，每带汇聚均值和峰值，输出 (B, 128, 8)。"""
 
-    def __init__(self, channels: int) -> None:
+    def __init__(self, channels: int, *, time_topk: int = 1) -> None:
         super().__init__()
+        if type(time_topk) is not int or time_topk not in (1, 2, 4):
+            raise ValueError("time_topk must be 1, 2 or 4")
+        self.time_topk = time_topk
         self.projection = nn.Conv1d(2 * channels, 128, kernel_size=1, bias=False)
         self.norm = nn.GroupNorm(1, 128)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         avg = F.adaptive_avg_pool2d(features, (8, 1))
-        peak = F.adaptive_max_pool2d(features, (8, 1))
+        if self.time_topk == 1:
+            # 沿用 v1 的联合最大池化，保留并列峰值的梯度分配。
+            peak = F.adaptive_max_pool2d(features, (8, 1))
+        else:
+            # STFT 主干的 16 行每两行组成一带，同一时刻的峰值只计一次。
+            per_time = F.max_pool2d(features, (2, 1))
+            peak = per_time.topk(self.time_topk, dim=-1).values.mean(dim=-1, keepdim=True)
         bands = torch.cat((avg, peak), dim=1).squeeze(-1)
         return self.norm(self.projection(bands))
+
+
+def _periodicity_score(spectrum: torch.Tensor) -> torch.Tensor:
+    """由调制谱的相对幅度通道计算 8 个子带的周期性评分，返回 (B, 1, 8)。"""
+    with torch.autocast(device_type=spectrum.device.type, enabled=False):
+        relative = torch.expm1(spectrum[:, 1:2].float())
+        floor = F.avg_pool2d(relative, (1, 9), stride=1, padding=(0, 4), count_include_pad=False)
+        contrast = F.relu(relative - floor) / (1 + relative)
+
+        # 分带前取连续三行频率的共同响应，先求最小值再补零，避免边缘毛刺被增强。
+        supported = F.pad(-F.max_pool2d(-contrast, (3, 1), stride=1), (0, 0, 1, 1))
+        nearby = F.max_pool2d(supported, (1, 3), stride=1, padding=(0, 1))
+        # 谱已去除直流，基频 k=3..64 对应下标 2..63。二、三次谐波容许 ±1 bin。
+        fundamental = supported[..., 2:64]
+        second = nearby[..., 5::2]
+        third = nearby[..., 8::3]
+        third = F.pad(third, (0, second.size(-1) - third.size(-1)))
+        matches = torch.minimum(fundamental, torch.maximum(second, third))
+        return matches.reshape(spectrum.size(0), 1, 8, -1).amax(dim=-1).square()
 
 
 class _ModulationEncoder(nn.Module):
@@ -150,8 +178,11 @@ class _SubbandMILHead(nn.Module):
             nn.ReLU(inplace=True),
         )
 
-    def forward(self, bands: torch.Tensor) -> torch.Tensor:
+    def forward(self, bands: torch.Tensor, gain: torch.Tensor | None = None) -> torch.Tensor:
         bands = self.fusion(bands)
+        # 在 BN 和 ReLU 后逐带增强，三个汇聚分支共享同一增益。
+        if gain is not None:
+            bands = bands * gain.to(bands.dtype)
         # 最大值与均值汇总各带响应，另保留 4 个粗频段的位置特征。
         coarse = self.coarse(bands).flatten(1)
         return torch.cat((bands.amax(dim=-1), bands.mean(dim=-1), coarse), dim=1)
@@ -162,12 +193,19 @@ class StftCNN(nn.Module):
 
     input_size = (512, 512)
 
-    def __init__(self, latent_dim: int = 128, *, mod_tau: float = 0.15) -> None:
+    def __init__(
+        self, latent_dim: int = 128, *, mod_tau: float = 0.15,
+        stft_time_topk: int = 1, periodicity_alpha: float = 0.0,
+    ) -> None:
         super().__init__()
         if not math.isfinite(mod_tau) or mod_tau <= 0:
             raise ValueError("mod_tau must be finite and positive")
+        if not math.isfinite(periodicity_alpha) or periodicity_alpha < 0:
+            raise ValueError("periodicity_alpha must be finite and non-negative")
         self.latent_dim = latent_dim
         self.mod_tau = mod_tau
+        self.stft_time_topk = stft_time_topk
+        self.periodicity_alpha = periodicity_alpha
 
         # 保持 v1 的构造和初始化顺序，确保相同种子产生相同权重。
         stem = _AsymmetricStem(1)
@@ -184,7 +222,7 @@ class StftCNN(nn.Module):
             if isinstance(module, nn.Conv2d):
                 nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
 
-        self.subbands = _SubbandProjection(256)
+        self.subbands = _SubbandProjection(256, time_topk=stft_time_topk)
         self.encoder_fc = nn.Linear(128 + 128 + 16 * 4, latent_dim)
         self.mil_head = _SubbandMILHead(256)
         self.modulation = _ModulationEncoder(mod_tau)
@@ -198,10 +236,16 @@ class StftCNN(nn.Module):
         if inputs.shape[1:] != (1, *self.input_size):
             raise ValueError(f"Expected STFT shape (B, 1, 512, 512), got {tuple(inputs.shape)}")
         bands = self.subbands(self.encoder_conv(inputs))
+        gain = None
+        if self.periodicity_alpha > 0:
+            # 评分和调制 CNN 复用同一份谱，包括带噪训练时的实时 FFT。
+            if mod_spectrum is None:
+                mod_spectrum = self.modulation._modulation_spectrum(inputs)
+            gain = 1.0 + self.periodicity_alpha * _periodicity_score(mod_spectrum)
         mod_bands = (
             self.modulation(inputs)
             if mod_spectrum is None
             else self.modulation.forward_spectrum(mod_spectrum)
         )
         bands = torch.cat((bands, mod_bands), dim=1)
-        return self.encoder_fc(self.mil_head(bands))
+        return self.encoder_fc(self.mil_head(bands, gain))
