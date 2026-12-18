@@ -16,6 +16,7 @@ __all__ = [
     "DEFAULT_HOP_LENGTH",
     "DEFAULT_OUTPUT_FREQ_BINS",
     "DEFAULT_OUTPUT_TIME_BINS",
+    "stft_source_time_bins",
     "compute_stft",
     "clip_scale_and_pool_stft",
 ]
@@ -41,6 +42,14 @@ def _get_window(device: str, win_length: int) -> torch.Tensor:
         )
         _WINDOW_DEVICE = device
     return _WINDOW
+
+
+def stft_source_time_bins(
+    sample_length: int, n_fft: int = DEFAULT_N_FFT, hop_length: int = DEFAULT_HOP_LENGTH,
+) -> int:
+    """torch.stft 使用 center=True 时，两端各填充 n_fft // 2 个点。"""
+    return (sample_length + 2 * (n_fft // 2) - n_fft) // hop_length + 1
+
 
 def compute_stft(
     iq_batch: torch.Tensor,
@@ -70,8 +79,9 @@ def compute_stft(
     if hop_length is not None and hop_length <= 0:
         raise ValueError("hop_length must be positive")
     hop_length = hop_length or win_length // 2
-    out_f = output_freq_bins or n_fft
-    out_t = output_time_bins
+    out_f = n_fft if output_freq_bins is None else output_freq_bins
+    if not 1 <= out_f <= n_fft:
+        raise ValueError(f"output_freq_bins must be in [1, {n_fft}], got {out_f}")
     window = _get_window(device, win_length)
     with torch.no_grad():
         sig = iq_batch.reshape(B * C, L).to(device=device, dtype=torch.complex64)
@@ -100,7 +110,10 @@ def compute_stft(
             edge = n_fft // 2 if late_shift else 0
             Zxx_db[:, edge:edge + 2, :] = Zxx_db[:, edge + 2:edge + 3, :]
             Zxx_db[:, edge - 1, :] = Zxx_db[:, edge - 2, :]
-        target_time_bins = out_t or Zxx_db.shape[-1]
+        source_time_bins = Zxx_db.shape[-1]
+        target_time_bins = source_time_bins if output_time_bins is None else output_time_bins
+        if not 1 <= target_time_bins <= source_time_bins:
+            raise ValueError(f"output_time_bins must be in [1, {source_time_bins}], got {target_time_bins}")
         if out_f != n_fft or target_time_bins != Zxx_db.shape[-1]:
             # MPS 不支持非整除的自适应池化，保留 CPU 原始分桶规则。
             if Zxx_db.device.type == "mps" and (n_fft % out_f or Zxx_db.shape[-1] % target_time_bins):

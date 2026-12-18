@@ -1,6 +1,7 @@
 """将 DroneRFa 原始 .mat IQ 文件预计算为单通道 STFT 或 SCF/FAM .h5 文件。
 
 Usage:
+  python scripts/precompute_h5.py --feature stft --stft-freq-bins 256 --stft-time-bins 512
   python scripts/precompute_h5.py --feature stft --rf-mode independent --iq-reader auto --reader-workers 3 --batch-size 1
   python scripts/precompute_h5.py --feature scf --rf-mode independent --iq-reader auto --reader-workers 1 --device mps
   python scripts/precompute_h5.py --feature scf --rf-mode independent --cleaning-manifest .../deepcluster_cleaning_manifest.csv
@@ -35,7 +36,7 @@ from src.preprocess.scf import (
     DEFAULT_SCF_ALPHA_MAX,
     DEFAULT_SCF_F_BINS,
 )
-from src.preprocess.stft import DEFAULT_SAMPLE_LENGTH
+from src.preprocess.stft import DEFAULT_OUTPUT_FREQ_BINS, DEFAULT_OUTPUT_TIME_BINS, DEFAULT_SAMPLE_LENGTH
 from src.utils.device import default_device
 from src.utils.logger import log_current_command, logger
 from src.utils.paths import default_raw_data_dir
@@ -52,7 +53,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output-dir",
         type=str,
         default=None,
-        help="Output .h5 directory (default: <data-dir-parent>/DroneRFa_<feature>_16class[_reverse|_independent][_cleaned][_smooth]_h5)",
+        help="Output .h5 directory (default: <data-dir-parent>/DroneRFa_<feature>_16class[_reverse|_independent][_cleaned][_smooth][_<F>x<T>]_h5)",
     )
     parser.add_argument("--sample-length", type=int, default=DEFAULT_SAMPLE_LENGTH,
                         help="IQ points per sample (default: %(default)s, 100 ms at 100 MHz)")
@@ -66,6 +67,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="MAT IQ reader (auto tries direct gzip chunks, default: h5py)")
     # STFT 专用参数
     parser.add_argument("--batch-size", type=int, default=1, help="STFT batch size (stft only)")
+    parser.add_argument("--stft-freq-bins", type=int, default=DEFAULT_OUTPUT_FREQ_BINS,
+                        help="STFT output frequency bins (stft only, 1 to 2048, default: %(default)s)")
+    parser.add_argument("--stft-time-bins", type=int, default=DEFAULT_OUTPUT_TIME_BINS,
+                        help="STFT output time bins (stft only, 1 to source frame count, default: %(default)s)")
     # SCF/FAM 专用参数
     parser.add_argument("--segment-samples", type=int, default=None,
                         help="IQ points per FAM segment (scf only; default: full --sample-length)")
@@ -106,7 +111,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 f_bins=args.f_bins, alpha_bins=args.alpha_bins, pair_chunk_size=args.pair_chunk_size,
             )
         else:
-            args.config = StftConfig(**common, batch_size=args.batch_size)
+            args.config = StftConfig(
+                **common, batch_size=args.batch_size,
+                output_freq_bins=args.stft_freq_bins, output_time_bins=args.stft_time_bins,
+            )
     except ValueError as exc:
         parser.error(str(exc))
     return args

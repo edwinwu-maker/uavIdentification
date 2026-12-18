@@ -3,6 +3,13 @@
 from dataclasses import dataclass
 from typing import ClassVar
 
+from src.preprocess.stft import (
+    DEFAULT_N_FFT,
+    DEFAULT_OUTPUT_FREQ_BINS,
+    DEFAULT_OUTPUT_TIME_BINS,
+    stft_source_time_bins,
+)
+
 
 def _validate_reader(reader_workers: int, iq_reader: str) -> None:
     if reader_workers < 0:
@@ -24,9 +31,18 @@ class StftConfig(PrecomputeConfig):
     batch_size: int
     reader_workers: int = 0
     iq_reader: str = "h5py"
+    output_freq_bins: int = DEFAULT_OUTPUT_FREQ_BINS
+    output_time_bins: int = DEFAULT_OUTPUT_TIME_BINS
 
     def __post_init__(self):
         _validate_reader(self.reader_workers, self.iq_reader)
+        if self.sample_length <= 0:
+            raise ValueError("--sample-length must be positive")
+        if not 1 <= self.output_freq_bins <= DEFAULT_N_FFT:
+            raise ValueError(f"--stft-freq-bins must be in [1, {DEFAULT_N_FFT}], got {self.output_freq_bins}")
+        source_time_bins = stft_source_time_bins(self.sample_length)
+        if not 1 <= self.output_time_bins <= source_time_bins:
+            raise ValueError(f"--stft-time-bins must be in [1, {source_time_bins}], got {self.output_time_bins}")
         if self.batch_size <= 0:
             raise ValueError("--batch-size must be positive")
 

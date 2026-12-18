@@ -9,9 +9,8 @@ from src.preprocess.fam import resolve_fam_frame_count
 from src.preprocess.stft import (
     DEFAULT_HOP_LENGTH,
     DEFAULT_N_FFT,
-    DEFAULT_OUTPUT_FREQ_BINS,
-    DEFAULT_OUTPUT_TIME_BINS,
     DEFAULT_WIN_LENGTH,
+    stft_source_time_bins,
 )
 
 
@@ -21,7 +20,7 @@ def initialize_h5(
     feature = config.feature
     sample_length = config.sample_length
     height, width = (
-        (DEFAULT_OUTPUT_FREQ_BINS, DEFAULT_OUTPUT_TIME_BINS)
+        (config.output_freq_bins, config.output_time_bins)
         if isinstance(config, StftConfig)
         else (config.alpha_bins, config.f_bins)
     )
@@ -40,9 +39,9 @@ def initialize_h5(
         h5f.attrs["win_length"] = DEFAULT_WIN_LENGTH
         h5f.attrs["hop_length"] = DEFAULT_HOP_LENGTH
         h5f.attrs["source_freq_bins"] = DEFAULT_N_FFT
-        h5f.attrs["source_time_bins"] = sample_length // DEFAULT_HOP_LENGTH + 1
-        h5f.attrs["output_freq_bins"] = DEFAULT_OUTPUT_FREQ_BINS
-        h5f.attrs["output_time_bins"] = DEFAULT_OUTPUT_TIME_BINS
+        h5f.attrs["source_time_bins"] = stft_source_time_bins(sample_length)
+        h5f.attrs["output_freq_bins"] = config.output_freq_bins
+        h5f.attrs["output_time_bins"] = config.output_time_bins
     else:
         h5f.attrs["segment_samples"] = int(config.segment_samples)
         h5f.attrs["segment_hop_samples"] = int(config.segment_hop_samples)

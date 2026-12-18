@@ -27,8 +27,6 @@ from src.preprocess.scf import compute_scf
 from src.preprocess.stft import (
     DEFAULT_HOP_LENGTH,
     DEFAULT_N_FFT,
-    DEFAULT_OUTPUT_FREQ_BINS,
-    DEFAULT_OUTPUT_TIME_BINS,
     DEFAULT_WIN_LENGTH,
     compute_stft,
 )
@@ -134,6 +132,14 @@ def process_one_mat(
                         f"Refusing to overwrite {out_path}: fam_frame_policy={policy}, "
                         f"requested {config.fam_frame_policy}. Use a separate --output-dir."
                     )
+        elif isinstance(config, StftConfig) and os.path.isfile(out_path):
+            with h5py.File(out_path, "r") as existing:
+                requested = (config.output_freq_bins, config.output_time_bins)
+                if "stft" in existing and existing["stft"].shape[-2:] != requested:
+                    raise ValueError(
+                        f"Refusing to overwrite {out_path}: STFT shape={existing['stft'].shape[-2:]}, "
+                        f"requested {requested}. Use a separate --output-dir."
+                    )
         with _atomic_h5_output(out_path) as h5f:
             initialize_h5(h5f, config, num_samples, cleaning_manifest)
             with reader_pool(config) if readers is None else nullcontext(readers) as active:
@@ -164,7 +170,7 @@ def _write_stft_samples(src, h5f, mat_name, label, channel_selected, config: Stf
             values = compute_stft(
                 torch.from_numpy(iq), config.device,
                 n_fft=DEFAULT_N_FFT, win_length=DEFAULT_WIN_LENGTH, hop_length=DEFAULT_HOP_LENGTH,
-                output_freq_bins=DEFAULT_OUTPUT_FREQ_BINS, output_time_bins=DEFAULT_OUTPUT_TIME_BINS,
+                output_freq_bins=config.output_freq_bins, output_time_bins=config.output_time_bins,
                 cpu_output=True,
             ).numpy()
             computed = perf_counter()
@@ -240,8 +246,13 @@ def precompute(
         load_cleaning_manifest(manifest_path, rf_mode=config.rf_mode, sample_length=config.sample_length)
         if manifest_path else None
     )
+    stft_shape = None
+    if isinstance(config, StftConfig):
+        stft_shape = (config.output_freq_bins, config.output_time_bins)
+        logger.info("STFT output: %dx%d", *stft_shape)
     output_dir = os.path.expanduser(output_dir) if output_dir else default_h5_dir(
         config.feature, data_dir, rf_mode=config.rf_mode, cleaned=cleaning_manifest is not None,
+        stft_shape=stft_shape,
         fam_frame_policy=config.fam_frame_policy if isinstance(config, ScfConfig) else "aligned",
     )
     logger.info("Feature: %s | RF mode: %s | Device: %s | Output directory: %s",
