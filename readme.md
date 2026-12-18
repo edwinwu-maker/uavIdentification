@@ -264,7 +264,8 @@ python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.c
 - 调制分支将频率压缩到 64 行，沿时间去均值后以 FP32 计算实数 FFT。取前 128 个非零频点的幅度及其相对幅度，分别做 `log1p`。相对幅度的分母为 `sqrt(mean(magnitude²) + tau²)`，默认 `--mod-tau 0.15`。
 - 两个分支默认各按 8 个频率子带取均值和最大值，逐带融合后拼接跨带最大值、均值和 4 个粗频段的位置特征，投影到 128 维。
 - `--stft-time-topk` 默认 1，保留原始最大值。取 2 或 4 时，仅 STFT 主干的峰值分支在子带内先沿频率取最大值，再对 16 个时间位置中最大的 K 个值求均值。调制分支不变。
-- `--periodicity-alpha` 为有限非负数，默认 0，关闭周期增强。启用时复用调制谱计算每个子带的周期性评分，融合后、跨带汇聚前按 `1 + alpha × 评分` 缩放。周期性也可能来自干扰，仍需审核共存样本。
+- `--periodicity-alpha` 为有限非负数，默认 0，关闭周期增强。启用时复用调制谱计算每个子带的周期性评分，按 `1 + alpha × 评分` 缩放。周期性也可能来自干扰，仍需审核共存样本。
+- `--periodicity-target fused`（默认）在融合层 BN 和 ReLU 后进行缩放，兼容 Round 6。`--periodicity-target modulation` 仅在调制分支 GroupNorm 后、拼接前缩放，STFT 分支保持原值。α 为 0 时两者均跳过评分。
 - 默认训练全部 16 类无人机，K=60，30 轮，每轮训练 3 个内层 epoch。训练和全量编码批量均为 64，可分别用 `--batch-size`、`--encode-batch-size` 调小。默认使用时间循环平移、零附加噪声、seed 42，CUDA 默认开启 AMP，可用 `--no-amp` 关闭。
 - 已有训练或审核产物的工作目录会被拒绝。重跑时用 `--work-dir` 指定新目录。可用 `--reuse-review-dir` 复用数据指纹一致的逐样本审核，簇决定须重新确认。
 
@@ -275,13 +276,16 @@ python scripts/train_stft_deepcluster.py --data-dir "$STFT_H5" --rf-channels 0 \
 
 在服务器仓库根目录执行 `bash scripts/run_round6.sh` 可后台串行运行 ch0 的五组实验。默认使用 `/home/wurixin/venv-3.10/bin/python` 和 `/mnt/ssd/wurixin/DroneRFa_stft`，可通过环境变量 `PY` 和 `DATA_DIR` 指定其他路径。固定 K=60、噪声 0.010、τ=0.15、seed=43，沿用 M 的其他训练参数。按 (Top-K, α) 依次执行 X (2, 0)、Y (4, 0)、Z (1, 0.5)、AA (1, 1)、AB (2, 0.5)。在新建的 `outputs/D2_D3_v1_ch0_f512_t512_ep30_round6_时间戳/` 查看 `all.log`、`summary.txt` 和各组的 `train.log`，全部成功后标记 `DONE`，有失败则标记 `FAILED`。
 
-旧命令需移除 `--input-mode`、`--input-size`、`--stem-type`、`--pool-type` 和 `--[no-]use-modulation`。新权重和报告标记 `model_variant=d2_d3_v1`，同时记录 `stft_time_topk` 和 `periodicity_alpha`。这两个参数会改变前向计算，无法从权重形状推断。确认属于此系列后，按下例恢复，原始 v1 权重缺少新字段时沿用默认值。
+执行 `bash scripts/run_round7.sh` 可用相同的服务器路径、训练参数和日志规则运行 Round 7，输出到 `outputs/D2_D3_v1_ch0_f512_t512_ep30_round7_时间戳/`。五组均显式选择 `modulation`，依次为 AC (1, 0.5)、AD (1, 1)、AE (2, 0.5)、AF (4, 0.5)、AG (4, 1)。前三组分别与 Z、AA、AB 对照增强位置，后两组与 Y 对照增强强度。
+
+旧命令需移除 `--input-mode`、`--input-size`、`--stem-type`、`--pool-type` 和 `--[no-]use-modulation`。新权重和报告标记 `model_variant=d2_d3_v1`，同时记录 `stft_time_topk`、`periodicity_alpha` 和 `periodicity_target`。这三个参数会改变前向计算，无法从权重形状推断。确认属于此系列后，按下例恢复，原始 v1 权重缺少新字段时沿用默认值。
 
 ```python
 model = StftCNN(
     latent_dim=ckpt["latent_dim"], mod_tau=ckpt["mod_tau"],
     stft_time_topk=ckpt.get("stft_time_topk", 1),
     periodicity_alpha=ckpt.get("periodicity_alpha", 0.0),
+    periodicity_target=ckpt.get("periodicity_target", "fused"),
 )
 model.load_state_dict(ckpt["model_state_dict"], strict=True)
 ```

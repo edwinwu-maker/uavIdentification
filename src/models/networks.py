@@ -196,16 +196,20 @@ class StftCNN(nn.Module):
     def __init__(
         self, latent_dim: int = 128, *, mod_tau: float = 0.15,
         stft_time_topk: int = 1, periodicity_alpha: float = 0.0,
+        periodicity_target: str = "fused",
     ) -> None:
         super().__init__()
         if not math.isfinite(mod_tau) or mod_tau <= 0:
             raise ValueError("mod_tau must be finite and positive")
         if not math.isfinite(periodicity_alpha) or periodicity_alpha < 0:
             raise ValueError("periodicity_alpha must be finite and non-negative")
+        if periodicity_target not in ("fused", "modulation"):
+            raise ValueError("periodicity_target must be fused or modulation")
         self.latent_dim = latent_dim
         self.mod_tau = mod_tau
         self.stft_time_topk = stft_time_topk
         self.periodicity_alpha = periodicity_alpha
+        self.periodicity_target = periodicity_target
 
         # 保持 v1 的构造和初始化顺序，确保相同种子产生相同权重。
         stem = _AsymmetricStem(1)
@@ -247,5 +251,9 @@ class StftCNN(nn.Module):
             if mod_spectrum is None
             else self.modulation.forward_spectrum(mod_spectrum)
         )
+        if gain is not None and self.periodicity_target == "modulation":
+            # 在调制分支 GroupNorm 后逐带增强，融合后不再重复缩放。
+            mod_bands = mod_bands * gain.to(mod_bands.dtype)
+            gain = None
         bands = torch.cat((bands, mod_bands), dim=1)
         return self.encoder_fc(self.mil_head(bands, gain))
