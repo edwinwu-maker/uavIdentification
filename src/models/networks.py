@@ -52,8 +52,39 @@ class _AsymmetricStem(nn.Module):
             nn.MaxPool2d(2, stride=2),
         )
 
+    def _branch_fuse(
+        self,
+        feat: torch.Tensor,
+        bn: nn.BatchNorm2d,
+        ch_slice: slice,
+        bn_training: bool,
+        exp_avg: float,
+    ) -> torch.Tensor:
+        running_mean = None if bn.running_mean is None or (bn.training and not bn.track_running_stats) else bn.running_mean[ch_slice]
+        running_var = None if bn.running_var is None or (bn.training and not bn.track_running_stats) else bn.running_var[ch_slice]
+        weight = None if bn.weight is None else bn.weight[ch_slice]
+        bias = None if bn.bias is None else bn.bias[ch_slice]
+        normed = F.batch_norm(feat, running_mean, running_var, weight, bias, bn_training, exp_avg, bn.eps)
+        # ReLU 与 MaxPool2d 严格可交换且 BN 通道独立：先在单分支降采样后再 ReLU 与拼接，
+        # 可消除 512x512 全分辨率 cat 拷贝并把 ReLU 流量降为 1/4，同时保持前反向数值与 state_dict 完全一致。
+        return F.relu_(F.max_pool2d(normed, 2, stride=2))
+
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return self.fuse(torch.cat((self.freq_conv(inputs), self.time_conv(inputs)), dim=1))
+        bn = self.fuse[0]
+        assert isinstance(bn, nn.BatchNorm2d)
+        if bn.training and bn.track_running_stats:
+            if bn.num_batches_tracked is not None:
+                bn.num_batches_tracked.add_(1)
+                exp_avg = 1.0 / float(bn.num_batches_tracked) if bn.momentum is None else bn.momentum
+            else:
+                exp_avg = 0.0 if bn.momentum is None else bn.momentum
+        else:
+            exp_avg = 0.0 if bn.momentum is None else bn.momentum
+        bn_training = bn.training or (bn.running_mean is None and bn.running_var is None)
+
+        freq = self._branch_fuse(self.freq_conv(inputs), bn, slice(0, 16), bn_training, exp_avg)
+        time = self._branch_fuse(self.time_conv(inputs), bn, slice(16, 32), bn_training, exp_avg)
+        return torch.cat((freq, time), dim=1)
 
 
 class _SubbandProjection(nn.Module):
@@ -100,8 +131,11 @@ class _ModulationEncoder(nn.Module):
             scale = torch.sqrt(magnitude.square().mean(dim=-1, keepdim=True) + self.tau ** 2)
             return torch.cat((torch.log1p(magnitude), torch.log1p(magnitude / scale)), dim=1)
 
+    def forward_spectrum(self, spectrum: torch.Tensor) -> torch.Tensor:
+        return self.subbands(self.encoder(spectrum))
+
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return self.subbands(self.encoder(self._modulation_spectrum(inputs)))
+        return self.forward_spectrum(self._modulation_spectrum(inputs))
 
 
 class _SubbandMILHead(nn.Module):
@@ -155,9 +189,19 @@ class StftCNN(nn.Module):
         self.mil_head = _SubbandMILHead(256)
         self.modulation = _ModulationEncoder(mod_tau)
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        inputs: torch.Tensor,
+        *,
+        mod_spectrum: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if inputs.shape[1:] != (1, *self.input_size):
             raise ValueError(f"Expected STFT shape (B, 1, 512, 512), got {tuple(inputs.shape)}")
         bands = self.subbands(self.encoder_conv(inputs))
-        bands = torch.cat((bands, self.modulation(inputs)), dim=1)
+        mod_bands = (
+            self.modulation(inputs)
+            if mod_spectrum is None
+            else self.modulation.forward_spectrum(mod_spectrum)
+        )
+        bands = torch.cat((bands, mod_bands), dim=1)
         return self.encoder_fc(self.mil_head(bands))

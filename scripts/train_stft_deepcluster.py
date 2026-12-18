@@ -96,7 +96,7 @@ def main():
     set_random_seed(args.seed)
     device = setup_device(args.device, logger)
     samples = [
-        sample for sample in scan_clean_stft_h5(args.data_dir)
+        sample for sample in scan_clean_stft_h5(args.data_dir, labels=args.labels)
         if sample.label in args.labels and sample.rf_channel in rf_channels
     ]
     if len(samples) < args.n_clusters:
@@ -137,6 +137,8 @@ def main():
         augment_time_roll=args.augment_time_roll, augment_noise_std=args.augment_noise_std,
         use_amp=args.amp, seed=args.seed, logger=logger,
     )
+    # 训练结束后立即释放预加载张量，避免审核图与 t-SNE 阶段背负额外数 GiB 内存。
+    del stft_tensors
 
     _check_work_dir(work_dir)
     logger.info("Writing new clustering results with unconfirmed cluster decisions")

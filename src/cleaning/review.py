@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict, deque
+from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
-from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+import os
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -18,7 +21,7 @@ from src.cleaning.manifest import (
     parse_review_boolean,
 )
 from src.utils.files import H5FileHandleCache, compute_file_sha256, read_csv_records, write_csv
-from src.utils.plot import ClusterReviewSheetPlotter, StftReviewPlotter
+from src.utils.plot import ClusterReviewSheetPlotter, StftReviewPlotter, quantize_stft_review_indices
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
 PREPROCESSING = {"input_size": 256, "clip_range": [-5.0, 5.0], "scale_divisor": 5.0}
 SHEET_ROLES = ClusterReviewSheetPlotter.ROLES
 SHEET_COLS = ClusterReviewSheetPlotter.COLS
+_MAX_IO_WORKERS = 8
 
 
 def stft_sample_to_identity(sample: H5Sample) -> dict[str, str | int]:
@@ -76,11 +80,25 @@ def compute_dataset_fingerprint(
     input_size: tuple[int, int] = (256, 256),
 ) -> tuple[str, dict[str, object]]:
     """计算源文件内容、有序样本身份与预处理配置的联合 SHA-256 指纹。"""
-    files = []
-    for filename in sorted({sample.path for sample in samples}):
-        if logger is not None:
-            logger.info("Fingerprinting source H5: %s", filename)
-        files.append({"source_file": Path(filename).name, "sha256": compute_file_sha256(filename)})
+    unique_paths = sorted({sample.path for sample in samples})
+    start = time.perf_counter()
+    if logger is not None:
+        logger.info("Fingerprinting %d source H5 files...", len(unique_paths))
+
+    workers = min(_MAX_IO_WORKERS, max(1, os.cpu_count() or 1), max(1, len(unique_paths)))
+    if workers > 1 and len(unique_paths) > 1:
+        # file_digest 在 C 层释放 GIL，多线程可同时并行 SHA-256 与磁盘 I/O。
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            digests = list(pool.map(compute_file_sha256, unique_paths))
+    else:
+        digests = [compute_file_sha256(path) for path in unique_paths]
+
+    files = [
+        {"source_file": Path(filename).name, "sha256": digest}
+        for filename, digest in zip(unique_paths, digests)
+    ]
+    if logger is not None:
+        logger.info("Fingerprinted %d source H5 files in %.2fs", len(unique_paths), time.perf_counter() - start)
     # 历史 256×256 指纹使用整数 256，只有其他尺寸写入 [频率, 时间]。
     preprocessing = PREPROCESSING.copy()
     if input_size != (256, 256):
@@ -127,6 +145,15 @@ def _load_previous_reviews(work_dir: Path, fingerprint: str, *, required: bool =
     return read_csv_records(work_dir / "sample_review.csv", optional=True)
 
 
+def _group_indices_by_cluster(labels: np.ndarray) -> dict[int, np.ndarray]:
+    """单次遍历按簇号分组样本下标，保持每簇内原下标升序。"""
+    order = np.argsort(labels, kind="stable")
+    sorted_labels = labels[order]
+    unique_clusters, split_idx = np.unique(sorted_labels, return_index=True)
+    groups = np.split(order.astype(np.int64, copy=False), split_idx[1:])
+    return {int(cid): group for cid, group in zip(unique_clusters, groups)}
+
+
 def _select_review_samples(
     labels: np.ndarray,
     distances: np.ndarray,
@@ -134,12 +161,14 @@ def _select_review_samples(
     old_samples: Mapping[tuple[str, ...], Mapping[str, str]],
     *,
     seed: int,
+    cluster_indices: Mapping[int, np.ndarray] | None = None,
 ) -> list[tuple[int, str]]:
     """选择每簇 center/boundary/random 代表样本，并保留已标注的历史审核样本。"""
     rng = np.random.default_rng(seed)
     selections: list[tuple[int, str]] = []
-    for cluster_id in sorted(set(labels.tolist())):
-        candidates = np.flatnonzero(labels == cluster_id).astype(np.int64, copy=False)
+    by_cluster = _group_indices_by_cluster(labels) if cluster_indices is None else cluster_indices
+    for cluster_id in sorted(by_cluster):
+        candidates = by_cluster[cluster_id]
         available = set(candidates.tolist())
         for role, order in (
             ("center", candidates[np.argsort(distances[candidates], kind="stable")]),
@@ -156,6 +185,18 @@ def _select_review_samples(
         if idx not in development and previous.get("manual_label", ""):
             selections.append((idx, "previous_review"))
     return selections
+
+
+def _quantize_and_save_single_review(
+    plotter: StftReviewPlotter,
+    raw_stft: np.ndarray,
+    save_path: Path,
+    display_id: str,
+) -> tuple[np.ndarray, tuple[int, int]]:
+    """在工作线程完成单图量化与保存，并返回复用的 uint8 索引与原始 STFT 形状。"""
+    idx = quantize_stft_review_indices(raw_stft)
+    plotter.save_indices(idx, save_path, title=display_id)
+    return idx, (int(raw_stft.shape[0]), int(raw_stft.shape[1]))
 
 
 def write_deepcluster_review(
@@ -193,7 +234,10 @@ def write_deepcluster_review(
         }
         for idx, sample in enumerate(samples)
     ]
-    selections = _select_review_samples(labels, distances, identities, old_samples, seed=seed)
+    cluster_indices = _group_indices_by_cluster(labels)
+    selections = _select_review_samples(
+        labels, distances, identities, old_samples, seed=seed, cluster_indices=cluster_indices,
+    )
 
     review_fields = ("display_id", "review_id", "image_path", "review_role", *assignments[0], "manual_label")
     development_rows = []
@@ -205,53 +249,103 @@ def write_deepcluster_review(
     for stale_sheet in sheet_dir.glob("cluster_*.png"):
         stale_sheet.unlink()
 
-    sheet_entries: dict[int, dict[str, list[tuple[H5Sample, str, float]]]] = {
+    # 先按原顺序确定所有审核编号与 CSV 记录，再按簇单次读盘并行渲染单图和拼图。
+    cluster_tasks: dict[int, dict[str, list[tuple[H5Sample, Path, str, float]]]] = {
         cid: defaultdict(list) for cid in sorted(counts)
     }
+    extra_tasks: list[tuple[H5Sample, Path, str]] = []
+    for number, (idx, role) in enumerate(selections, start=1):
+        assignment = assignments[idx]
+        key = source_identity_to_key(assignment)
+        review_id = make_review_id("D", key)
+        display_id = f"S{number:06d}"
+        image_path = Path("deepcluster_review_images") / f"{display_id}_{review_id}.png"
+        sample = samples[idx]
+        if role in SHEET_ROLES:
+            cluster_tasks[int(assignment["cluster_id"])][role].append(
+                (sample, work_dir / image_path, display_id, float(assignment["centroid_distance"]))
+            )
+        else:
+            extra_tasks.append((sample, work_dir / image_path, display_id))
+        previous = old_samples.get(key, {})
+        development_rows.append({
+            "display_id": display_id,
+            "review_id": review_id,
+            "image_path": image_path.as_posix(),
+            "review_role": role,
+            **assignment,
+            "manual_label": previous.get("manual_label", ""),
+            "confirmed": previous.get("confirmed", "false"),
+        })
+
     sheet_paths: dict[int, str] = {}
+    render_workers = min(_MAX_IO_WORKERS, max(1, os.cpu_count() or 1))
+    max_pending_sheets = render_workers * 2
+    pending_sheets: deque[Future[None]] = deque()
+    # 主线程统一读 H5（避免 h5py 并发锁争用且限制句柄上限防 EMFILE），
+    # 线程池并行执行 NumPy 量化 + PIL 缩放 + PNG 压缩（均释放 GIL）。
     with (
-        H5FileHandleCache() as h5_cache,
+        H5FileHandleCache(rdcc_nbytes=0, max_files=64) as h5_cache,
         StftReviewPlotter() as plotter,
         ClusterReviewSheetPlotter() as sheet_plotter,
+        ThreadPoolExecutor(max_workers=render_workers) as pool,
     ):
-        for number, (idx, role) in enumerate(selections, start=1):
-            assignment = assignments[idx]
-            key = source_identity_to_key(assignment)
-            review_id = make_review_id("D", key)
-            display_id = f"S{number:06d}"
-            image_path = Path("deepcluster_review_images") / f"{display_id}_{review_id}.png"
-            sample = samples[idx]
-            plotter.save(h5_cache.get(sample.path)["stft"][sample.row_idx, 0], work_dir / image_path, title=display_id)
-            if role in SHEET_ROLES:
-                sheet_entries[int(assignment["cluster_id"])][role].append(
-                    (sample, display_id, float(assignment["centroid_distance"]))
-                )
-            previous = old_samples.get(key, {})
-            development_rows.append({
-                "display_id": display_id,
-                "review_id": review_id,
-                "image_path": image_path.as_posix(),
-                "review_role": role,
-                **assignment,
-                "manual_label": previous.get("manual_label", ""),
-                "confirmed": previous.get("confirmed", "false"),
-            })
-
-        # 按簇逐个读取 STFT 生成 3x4 拼图，保持单簇级峰值内存占用。
         for cluster_id in sorted(counts):
             cluster_size = counts[cluster_id]
             sheet_rel = Path("cluster_review_sheets") / f"cluster_{cluster_id:02d}_n{cluster_size}.png"
-            role_samples = {
-                role: [
-                    (h5_cache.get(sample.path)["stft"][sample.row_idx, 0], display_id, distance)
-                    for sample, display_id, distance in sheet_entries[cluster_id].get(role, ())
-                ]
-                for role in SHEET_ROLES
-            }
-            sheet_plotter.save(
-                cluster_id, cluster_size, distances[labels == cluster_id], role_samples, work_dir / sheet_rel
+            role_futures: dict[str, list[tuple[Future[tuple[np.ndarray, tuple[int, int]]], str, float]]] = {}
+            for role in SHEET_ROLES:
+                items = cluster_tasks[cluster_id].get(role, ())
+                futures_for_role = []
+                for sample, save_path, display_id, distance in items:
+                    raw = h5_cache.get(sample.path)["stft"][sample.row_idx, 0]
+                    fut = pool.submit(_quantize_and_save_single_review, plotter, raw, save_path, display_id)
+                    futures_for_role.append((fut, display_id, distance))
+                role_futures[role] = futures_for_role
+
+            # 等待本簇 <=12 张单图完成量化，直接复用其 uint8 索引拼装 3x4 簇总览图。
+            slots: list[tuple[np.ndarray, str, float] | None] = []
+            slot_shapes: list[tuple[int, int] | None] = []
+            for role in SHEET_ROLES:
+                role_items = role_futures[role][:SHEET_COLS]
+                for fut, display_id, distance in role_items:
+                    idx_arr, orig_shape = fut.result()
+                    slots.append((idx_arr, display_id, distance))
+                    slot_shapes.append(orig_shape)
+                for fut, _, _ in role_futures[role][SHEET_COLS:]:
+                    fut.result()
+                pad = SHEET_COLS - len(role_items)
+                slots.extend([None] * pad)
+                slot_shapes.extend([None] * pad)
+
+            # 若新簇尺寸变化需要重建静态底图，先排空在途拼图任务确保底图只读安全。
+            if sheet_plotter.needs_layout_rebuild(slot_shapes):
+                while pending_sheets:
+                    pending_sheets.popleft().result()
+            has_samples = sheet_plotter.ensure_layout(slot_shapes)
+            cluster_distances = distances[cluster_indices[cluster_id]]
+            pending_sheets.append(
+                pool.submit(
+                    sheet_plotter.save_prequantized,
+                    cluster_id, cluster_size, cluster_distances, slots, has_samples, work_dir / sheet_rel,
+                )
             )
+            while len(pending_sheets) >= max_pending_sheets:
+                pending_sheets.popleft().result()
             sheet_paths[cluster_id] = sheet_rel.as_posix()
+
+        # 复用历史样本的额外单图同样用有界队列并行渲染。
+        pending_extra: deque[Future[None]] = deque()
+        for sample, save_path, display_id in extra_tasks:
+            raw = h5_cache.get(sample.path)["stft"][sample.row_idx, 0]
+            pending_extra.append(pool.submit(plotter.save, raw, save_path, title=display_id))
+            while len(pending_extra) >= max_pending_sheets:
+                pending_extra.popleft().result()
+
+        while pending_sheets:
+            pending_sheets.popleft().result()
+        while pending_extra:
+            pending_extra.popleft().result()
 
     clusters = [
         {

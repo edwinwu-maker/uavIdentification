@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -287,6 +288,12 @@ def _map_to_jet_indices(
     return idx, vmin, vmax
 
 
+def quantize_stft_review_indices(stft: np.ndarray) -> np.ndarray:
+    """将单张 2D STFT 量化为盲审单图与簇拼图共用的 uint8 调色板索引（时间向上、频率向右）。"""
+    idx, _, _ = _map_to_jet_indices(np.asarray(stft.T[::-1], dtype=np.float32), -3.0, 3.0)
+    return idx
+
+
 class _ReusableFigurePlotter:
     """复用单个 Matplotlib Figure 批量保存 PNG 的公共生命周期基类。"""
 
@@ -294,6 +301,7 @@ class _ReusableFigurePlotter:
         self._plt = import_pyplot(False)
         self._dpi = dpi
         self._created_dirs: set[Path] = set()
+        self._dir_lock = threading.Lock()
         self._closed = False
         self._fig = None
 
@@ -303,9 +311,12 @@ class _ReusableFigurePlotter:
 
     def _ensure_parent_dir(self, save_path: str | Path) -> None:
         parent = Path(save_path).parent
-        if parent not in self._created_dirs:
-            parent.mkdir(parents=True, exist_ok=True)
-            self._created_dirs.add(parent)
+        if parent in self._created_dirs:
+            return
+        with self._dir_lock:
+            if parent not in self._created_dirs:
+                parent.mkdir(parents=True, exist_ok=True)
+                self._created_dirs.add(parent)
 
     def _save_figure(self, save_path: str | Path) -> None:
         self._ensure_parent_dir(save_path)
@@ -456,16 +467,16 @@ class _FeatureImagePlotter(_ReusableFigurePlotter):
         self._img_w = img_w
         self._base_idx: np.ndarray | None = _quantize_rgb_to_palette(base_rgb, jet_rgb)
 
-        font_path = _get_dejavu_font_path()
-        self._title_font = ImageFont.truetype(
-            str(font_path), size=max(1, int(round(title_fontsize_pt * dpi / 72.0))),
-        )
+        self._font_path = str(_get_dejavu_font_path())
+        self._title_font_px = max(1, int(round(title_fontsize_pt * dpi / 72.0)))
+        self._title_font = ImageFont.truetype(self._font_path, size=self._title_font_px)
+        self._thread_local = threading.local()
         if not self._fixed_scale:
             from matplotlib.ticker import MaxNLocator
 
             self._tick_locator = MaxNLocator(nbins="auto", steps=[1, 2, 2.5, 5, 10])
             self._tick_font_px = max(1, int(round(tick_fontsize_pt * dpi / 72.0)))
-            self._tick_font = ImageFont.truetype(str(font_path), size=self._tick_font_px)
+            self._tick_font = ImageFont.truetype(self._font_path, size=self._tick_font_px)
             self._tick_len_px = max(2, int(round(float(self._plt.rcParams["ytick.major.size"]) * dpi / 72.0)))
             self._tick_pad_px = max(2, int(round(float(self._plt.rcParams["ytick.major.pad"]) * dpi / 72.0)))
             self._tick_lw_px = max(1, int(float(self._plt.rcParams["ytick.major.width"]) * dpi / 72.0))
@@ -477,12 +488,30 @@ class _FeatureImagePlotter(_ReusableFigurePlotter):
             self._tick_pad_px = 0
             self._tick_lw_px = 1
 
+    def _get_title_font(self) -> ImageFont.FreeTypeFont:
+        """为多线程渲染隔离 FreeTypeFont 实例，避免底层 FT_Face 并发竞态。"""
+        font = getattr(self._thread_local, "title_font", None)
+        if font is None:
+            font = ImageFont.truetype(self._font_path, size=self._title_font_px)
+            self._thread_local.title_font = font
+        return font
+
+    def _get_tick_font(self) -> ImageFont.FreeTypeFont | None:
+        if self._tick_font_px <= 0:
+            return None
+        font = getattr(self._thread_local, "tick_font", None)
+        if font is None:
+            font = ImageFont.truetype(self._font_path, size=self._tick_font_px)
+            self._thread_local.tick_font = font
+        return font
+
     def _draw_title(self, frame: np.ndarray, title: str) -> None:
         if not title:
             return
+        title_font = self._get_title_font()
         ax, ay = self._title_anchor_xy
         if "\n" not in title:
-            bx0, by0, bx1, by1 = self._title_font.getbbox(title, anchor=self._title_anchor)
+            bx0, by0, bx1, by1 = title_font.getbbox(title, anchor=self._title_anchor)
             x0 = max(0, int(np.floor(ax + bx0)) - 2)
             y0 = max(0, int(np.floor(ay + by0)) - 2)
             x1 = min(self._img_w, int(np.ceil(ax + bx1)) + 2)
@@ -491,12 +520,12 @@ class _FeatureImagePlotter(_ReusableFigurePlotter):
                 return
             strip = Image.new("L", (x1 - x0, y1 - y0), 255)
             ImageDraw.Draw(strip).text(
-                (ax - x0, ay - y0), title, fill=0, font=self._title_font, anchor=self._title_anchor,
+                (ax - x0, ay - y0), title, fill=0, font=title_font, anchor=self._title_anchor,
             )
         else:
             # 多行标题回退到 multiline_text，避免 PIL anchor 参数报错。
             probe = ImageDraw.Draw(Image.new("L", (1, 1), 255))
-            bx0, by0, bx1, by1 = probe.multiline_textbbox((0, 0), title, font=self._title_font, align="center")
+            bx0, by0, bx1, by1 = probe.multiline_textbbox((0, 0), title, font=title_font, align="center")
             tw, th = bx1 - bx0, by1 - by0
             tx = ax - tw / 2.0
             ty = ay if self._title_anchor[1] == "a" else ay - th
@@ -508,12 +537,13 @@ class _FeatureImagePlotter(_ReusableFigurePlotter):
                 return
             strip = Image.new("L", (x1 - x0, y1 - y0), 255)
             ImageDraw.Draw(strip).multiline_text(
-                (tx - x0, ty - y0), title, fill=0, font=self._title_font, align="center",
+                (tx - x0, ty - y0), title, fill=0, font=title_font, align="center",
             )
         _composite_gray_strip(frame, strip, x0, y0)
 
     def _draw_colorbar_ticks(self, frame: np.ndarray, panel: _PanelLayout, vmin: float, vmax: float) -> None:
-        if self._tick_locator is None or self._tick_font is None:
+        font = self._get_tick_font()
+        if self._tick_locator is None or font is None:
             return
         if not (np.isfinite(vmin) and np.isfinite(vmax)):
             cb_vmin, cb_vmax = 0.0, 1.0
@@ -549,7 +579,6 @@ class _FeatureImagePlotter(_ReusableFigurePlotter):
             return
 
         avail_text_w = strip_x1 - (strip_x0 + text_rel_x)
-        font = self._tick_font
         tick_labels = _format_colorbar_ticks(ticks, span, font, avail_text_w)
         max_shift = max(0, self._img_w - panel.cb_label_x1 - 2)
         while True:
@@ -616,6 +645,31 @@ class _FeatureImagePlotter(_ReusableFigurePlotter):
         im.putpalette(self._palette_bytes)
         im.save(save_path, format="PNG", compress_level=1)
 
+    def save_indices(
+        self,
+        idx: np.ndarray,
+        save_path: str | Path,
+        *,
+        title: str,
+    ) -> None:
+        """直接使用预量化的 uint8 调色板索引合成单通道固定色阶审核 PNG（线程安全）。"""
+        self._ensure_open()
+        if self._num_channels != 1 or not self._fixed_scale:
+            raise RuntimeError("save_indices only supports single-channel fixed-scale plotters")
+        frame = self._base_idx.copy()
+        panel = self._panels[0]
+        resized = Image.fromarray(idx, mode="L").resize(
+            (panel.bw, panel.bh), Image.Resampling.BILINEAR,
+        )
+        frame[panel.y0 : panel.y0 + panel.bh, panel.x0 : panel.x0 + panel.bw] = np.asarray(
+            resized, dtype=np.uint8,
+        )
+        self._draw_title(frame, title)
+        self._ensure_parent_dir(save_path)
+        im = Image.fromarray(frame, mode="P")
+        im.putpalette(self._palette_bytes)
+        im.save(save_path, format="PNG", compress_level=1)
+
     def close(self) -> None:
         """释放静态底图缓存并标记绘图器关闭。"""
         self._base_idx = None
@@ -660,12 +714,25 @@ class ClusterReviewSheetPlotter(_ReusableFigurePlotter):
     def __init__(self, *, dpi: int = 120) -> None:
         super().__init__(dpi=dpi)
         self._jet_rgb, self._palette_bytes = _get_jet_gray_palette(self._plt)
-        font_path = str(_get_dejavu_font_path())
-        self._title_font = ImageFont.truetype(font_path, max(1, round(9 * dpi / 72)))
-        self._suptitle_font = ImageFont.truetype(font_path, max(1, round(12 * dpi / 72)))
+        self._font_path = str(_get_dejavu_font_path())
+        self._title_font_px = max(1, round(9 * dpi / 72))
+        self._suptitle_font_px = max(1, round(12 * dpi / 72))
+        self._title_font = ImageFont.truetype(self._font_path, self._title_font_px)
+        self._suptitle_font = ImageFont.truetype(self._font_path, self._suptitle_font_px)
+        self._thread_local = threading.local()
         self._shapes: tuple[tuple[int, int], ...] = ()
         self._base_idx: np.ndarray | None = None
         self._panels: list[_SheetPanel] = []
+
+    def _get_fonts(self) -> tuple[ImageFont.FreeTypeFont, ImageFont.FreeTypeFont]:
+        fonts = getattr(self._thread_local, "fonts", None)
+        if fonts is None:
+            fonts = (
+                ImageFont.truetype(self._font_path, self._title_font_px),
+                ImageFont.truetype(self._font_path, self._suptitle_font_px),
+            )
+            self._thread_local.fonts = fonts
+        return fonts
 
     def _build_layout(self, shapes: tuple[tuple[int, int], ...]) -> None:
         fig, axes = self._plt.subplots(
@@ -743,6 +810,73 @@ class ClusterReviewSheetPlotter(_ReusableFigurePlotter):
         ImageDraw.Draw(strip).text((x - x0, y - y0), text, fill=0, font=font, anchor=anchor)
         _composite_gray_strip(frame, strip, x0, y0)
 
+    def _resolve_shapes(self, slot_shapes: Sequence[tuple[int, int] | None]) -> tuple[tuple[int, int], ...] | None:
+        first_shape = next((shape for shape in slot_shapes if shape is not None), None)
+        if first_shape is None:
+            return None
+        return tuple(shape if shape is not None else first_shape for shape in slot_shapes)
+
+    def needs_layout_rebuild(self, slot_shapes: Sequence[tuple[int, int] | None]) -> bool:
+        """判断当前槽位尺寸是否需要重建静态底图（多线程调度前用于在主线程排空在途任务）。"""
+        shapes = self._resolve_shapes(slot_shapes)
+        if shapes is not None:
+            return shapes != self._shapes
+        return self._base_idx is None
+
+    def ensure_layout(self, slot_shapes: Sequence[tuple[int, int] | None]) -> bool:
+        """在主线程确保静态底图已就绪，返回是否有非空样本。"""
+        self._ensure_open()
+        shapes = self._resolve_shapes(slot_shapes)
+        if shapes is not None:
+            if shapes != self._shapes:
+                self._build_layout(shapes)
+            return True
+        if self._base_idx is None:
+            self._build_layout(((1, 1),) * len(slot_shapes))
+        return False
+
+    def _render_slots(
+        self,
+        cluster_id: int,
+        cluster_size: int,
+        cluster_distances: np.ndarray,
+        slots: Sequence[tuple[np.ndarray, str, float] | None],
+        has_samples: bool,
+        output_path: str | Path,
+        *,
+        prequantized: bool,
+    ) -> None:
+        title_font, suptitle_font = self._get_fonts()
+        frame = self._base_idx.copy()
+        if not has_samples:
+            frame.fill(255)
+        for i, (panel, item) in enumerate(zip(self._panels, slots)):
+            if item is None:
+                left, top, right, bottom = panel.erase_box
+                frame[top:bottom, left:right] = 255
+                continue
+
+            arr, display_id, distance = item
+            # 频率向右、时间向上，缩放时使用 L 模式以便对索引做双线性插值。
+            idx = arr if prequantized else quantize_stft_review_indices(arr)
+            resized = Image.fromarray(idx, mode="L").resize((panel.bw, panel.bh), Image.Resampling.BILINEAR)
+            x, y = panel.x0, panel.y0
+            frame[y:y + panel.bh, x:x + panel.bw] = np.asarray(resized)
+            title = f"{display_id} | {self.ROLES[i // self.COLS]} | d={distance:.3f}"
+            self._draw_text(frame, title, panel.title_xy, title_font, "ms")
+
+        p50, p90 = np.percentile(cluster_distances, [50, 90])
+        title = (
+            f"cluster_id={cluster_id} | size={cluster_size} | "
+            f"dist p50={p50:.3f}, p90={p90:.3f}, max={float(np.max(cluster_distances)):.3f}"
+        )
+        self._draw_text(frame, title, self._suptitle_xy, suptitle_font, "ma")
+        self._ensure_parent_dir(output_path)
+        image = Image.fromarray(frame, mode="P")
+        image.putpalette(self._palette_bytes)
+        # compress_level=2 为无损压缩，像素与等级 6 完全一致且编码速度显著更快。
+        image.save(output_path, format="PNG", compress_level=2)
+
     def save(
         self,
         cluster_id: int,
@@ -753,50 +887,31 @@ class ClusterReviewSheetPlotter(_ReusableFigurePlotter):
     ) -> None:
         """按角色取前四个样本，整簇距离用于总标题统计。"""
         self._ensure_open()
-        slots = []
+        slots: list[tuple[np.ndarray, str, float] | None] = []
         for role in self.ROLES:
             items = role_samples.get(role, ())[:self.COLS]
             slots.extend(items)
             slots.extend([None] * (self.COLS - len(items)))
 
-        # 空槽沿用首个样本的尺寸，使同尺寸拼图不因样本数变化而重建底图。
-        first_shape = next((item[0].shape for item in slots if item is not None), None)
-        if first_shape is not None:
-            shapes = tuple(item[0].shape if item is not None else first_shape for item in slots)
-            if shapes != self._shapes:
-                self._build_layout(shapes)
-        elif self._base_idx is None:
-            self._build_layout(((1, 1),) * len(slots))
-
-        frame = self._base_idx.copy()
-        if first_shape is None:
-            frame.fill(255)
-        for i, (panel, item) in enumerate(zip(self._panels, slots)):
-            if item is None:
-                left, top, right, bottom = panel.erase_box
-                frame[top:bottom, left:right] = 255
-                continue
-
-            stft, display_id, distance = item
-            # 频率向右、时间向上，缩放时使用 L 模式以便对索引做双线性插值。
-            idx, _, _ = _map_to_jet_indices(np.asarray(stft.T[::-1], dtype=np.float32), -3.0, 3.0)
-            resized = Image.fromarray(idx, mode="L").resize((panel.bw, panel.bh), Image.Resampling.BILINEAR)
-            x, y = panel.x0, panel.y0
-            frame[y:y + panel.bh, x:x + panel.bw] = np.asarray(resized)
-            title = f"{display_id} | {self.ROLES[i // self.COLS]} | d={distance:.3f}"
-            self._draw_text(frame, title, panel.title_xy, self._title_font, "ms")
-
-        p50, p90 = np.percentile(cluster_distances, [50, 90])
-        title = (
-            f"cluster_id={cluster_id} | size={cluster_size} | "
-            f"dist p50={p50:.3f}, p90={p90:.3f}, max={float(np.max(cluster_distances)):.3f}"
+        has_samples = self.ensure_layout([None if item is None else item[0].shape for item in slots])
+        self._render_slots(
+            cluster_id, cluster_size, cluster_distances, slots, has_samples, output_path, prequantized=False,
         )
-        self._draw_text(frame, title, self._suptitle_xy, self._suptitle_font, "ma")
-        self._ensure_parent_dir(output_path)
-        image = Image.fromarray(frame, mode="P")
-        image.putpalette(self._palette_bytes)
-        # 高噪声拼图在等级 1 下压缩率较低，等级 6 保持相同的调色板像素。
-        image.save(output_path, format="PNG", compress_level=6)
+
+    def save_prequantized(
+        self,
+        cluster_id: int,
+        cluster_size: int,
+        cluster_distances: np.ndarray,
+        slots: Sequence[tuple[np.ndarray, str, float] | None],
+        has_samples: bool,
+        output_path: str | Path,
+    ) -> None:
+        """使用已在主线程备好布局与预量化 uint8 索引的槽位保存拼图（线程安全）。"""
+        self._ensure_open()
+        self._render_slots(
+            cluster_id, cluster_size, cluster_distances, slots, has_samples, output_path, prequantized=True,
+        )
 
     def close(self) -> None:
         self._base_idx = None

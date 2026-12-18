@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+import importlib.util
 from logging import Logger
 
 import numpy as np
@@ -72,8 +73,38 @@ def _make_device_generator(device: torch.device, seed: int) -> torch.Generator:
     return torch.Generator().manual_seed(seed)
 
 
+def _maybe_compile_model(
+    model: StftCNN,
+    device: torch.device,
+    logger: Logger | None,
+) -> nn.Module:
+    """在具备 Triton 与 Volta+ 架构的 CUDA 上启用 torch.compile；否则静默回退 eager。"""
+    if device.type != "cuda" or not hasattr(torch, "compile"):
+        return model
+    try:
+        major, _ = torch.cuda.get_device_capability(device)
+    except RuntimeError:
+        return model
+    if major < 7:
+        return model
+    # Windows CUDA 往往未安装 Triton，先探测避免 Inductor 在首轮前向报错。
+    if importlib.util.find_spec("triton") is None:
+        if logger is not None:
+            logger.info("DeepCluster torch.compile skipped: triton not available, using eager mode")
+        return model
+    try:
+        compiled = torch.compile(model)
+        if logger is not None:
+            logger.info("DeepCluster enabled torch.compile (Inductor) for CUDA execution")
+        return compiled
+    except Exception as exc:
+        if logger is not None:
+            logger.warning("DeepCluster torch.compile unavailable (%s), falling back to eager mode", exc)
+        return model
+
+
 class _PinnedStagingQueue:
-    """CUDA 双槽位 pinned buffer + Event 同步传输，避免覆盖在途 DMA；非 CUDA 直接传输。"""
+    """CUDA 双槽位 pinned buffer + 独立 copy_stream 异步预取；非 CUDA 直接传输。"""
 
     def __init__(self, max_batch: int, sample_shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> None:
         self._device, self._slot, self._recorded = device, 0, [False, False]
@@ -83,49 +114,181 @@ class _PinnedStagingQueue:
             if enabled else None
         )
         self._events = [torch.cuda.Event() for _ in range(2)] if enabled else None
+        self._copy_stream = torch.cuda.Stream(device=device) if enabled else None
 
-    def transfer(self, source: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
-        if self._buffers is None or self._events is None:
+    def enqueue(
+        self, source: torch.Tensor, indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
+        """在独立 copy_stream 发起异步 H2D 拷贝，返回 (目标设备张量, 就绪事件)。"""
+        if self._buffers is None or self._events is None or self._copy_stream is None:
             batch = source if indices is None else torch.index_select(source, 0, indices)
-            return batch.to(self._device, non_blocking=True)
+            return batch.to(self._device, non_blocking=True), None
         slot, self._slot = self._slot, self._slot ^ 1
         if self._recorded[slot]:
+            # 仅等待该槽位上一次 H2D DMA 完成，不阻塞在计算流前反向之后。
             self._events[slot].synchronize()
-        buf = self._buffers[slot][: (source.shape[0] if indices is None else indices.shape[0])]
+        batch_len = source.shape[0] if indices is None else indices.shape[0]
+        buf = self._buffers[slot][:batch_len]
         if indices is None:
             buf.copy_(source)
         else:
             torch.index_select(source, 0, indices, out=buf)
-        tensor = buf.to(self._device, non_blocking=True)
-        self._events[slot].record()
+        with torch.cuda.stream(self._copy_stream):
+            tensor = buf.to(self._device, non_blocking=True)
+            self._events[slot].record(self._copy_stream)
         self._recorded[slot] = True
+        return tensor, self._events[slot]
+
+    def consume(self, tensor: torch.Tensor, event: torch.cuda.Event | None) -> torch.Tensor:
+        """在当前计算流上建立对 copy_stream 拷贝完成的 GPU 侧依赖并登记跨流生命周期。"""
+        if event is not None and self._device.type == "cuda":
+            compute_stream = torch.cuda.current_stream(self._device)
+            compute_stream.wait_event(event)
+            tensor.record_stream(compute_stream)
         return tensor
+
+    def transfer(self, source: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
+        tensor, event = self.enqueue(source, indices)
+        return self.consume(tensor, event)
 
 
 @torch.inference_mode()
-def _extract_embeddings(
+def _precompute_modulation_spectra(
     model: StftCNN,
     stft_tensors: torch.Tensor,
     *,
     batch_size: int,
     device: torch.device,
+    use_channels_last: bool,
+) -> torch.Tensor:
+    """无噪声扰动时调制谱对时间循环平移严格不变，全量 FP32 预计算一次复用。"""
+    sample_count = stft_tensors.shape[0]
+    chunk_size = max(batch_size, 128)
+    first_batch = stft_tensors[: min(chunk_size, sample_count)].to(device=device, dtype=torch.float32)
+    first_spec = model.modulation._modulation_spectrum(first_batch)
+    spec_shape = (sample_count, *first_spec.shape[1:])
+    spec_nbytes = int(np.prod(spec_shape)) * first_spec.element_size()
+
+    # CUDA 空闲显存充足时直接常驻 GPU（7815 样本仅 ~488 MiB），否则留在 CPU。
+    target_device = device
+    if device.type == "cuda":
+        free_vram, _ = torch.cuda.mem_get_info(device)
+        if free_vram < spec_nbytes + 4 * 1024**3:
+            target_device = torch.device("cpu")
+
+    spectra = torch.empty(spec_shape, dtype=first_spec.dtype, device=target_device)
+    if use_channels_last and target_device.type == "cuda":
+        spectra = spectra.to(memory_format=torch.channels_last)
+    spectra[: first_spec.shape[0]].copy_(first_spec, non_blocking=(target_device.type == "cuda"))
+
+    for start in range(first_spec.shape[0], sample_count, chunk_size):
+        end = min(start + chunk_size, sample_count)
+        batch = stft_tensors[start:end].to(device=device, dtype=torch.float32)
+        spec = model.modulation._modulation_spectrum(batch)
+        spectra[start:end].copy_(spec, non_blocking=(target_device.type == "cuda"))
+    return spectra
+
+
+def _try_pin_dataset_to_cuda(
+    stft_tensors: torch.Tensor,
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    has_precomputed_mod: bool,
+    max_batch: int,
+    logger: Logger | None,
+) -> torch.Tensor:
+    """显存充裕时将数据集常驻 CUDA VRAM，彻底消除每轮 CPU 随机 gather 与 PCIe 传输。"""
+    if device.type != "cuda" or stft_tensors.device.type == "cuda":
+        return stft_tensors
+    # 调制谱已以 FP32 预计算且启用 bf16 AMP 时，主干输入可直接以 bf16 常驻显存（显存减半、数值等价）。
+    resident_dtype = (
+        torch.bfloat16
+        if amp_dtype == torch.bfloat16 and has_precomputed_mod
+        else stft_tensors.dtype
+    )
+    needed_bytes = stft_tensors.numel() * torch.empty((), dtype=resident_dtype).element_size()
+    # 按批大小与精度预留激活、梯度、优化器及 cuDNN/Inductor 工作区显存。
+    per_sample_act = 64 * 1024 * 1024 if amp_dtype == torch.bfloat16 else 128 * 1024 * 1024
+    reserve_bytes = max(4 * 1024**3, max_batch * per_sample_act + 1536 * 1024**2)
+    free_vram, total_vram = torch.cuda.mem_get_info(device)
+    if free_vram < needed_bytes + reserve_bytes:
+        if logger is not None:
+            logger.info(
+                "DeepCluster streaming STFT via async pinned copy_stream (need %.2f GiB + %.2f GiB reserve, free %.2f / %.2f GiB)",
+                needed_bytes / 1024**3, reserve_bytes / 1024**3, free_vram / 1024**3, total_vram / 1024**3,
+            )
+        return stft_tensors
+
+    gpu_stft = torch.empty(stft_tensors.shape, dtype=resident_dtype, device=device)
+    for start in range(0, stft_tensors.shape[0], 256):
+        end = min(start + 256, stft_tensors.shape[0])
+        gpu_stft[start:end].copy_(stft_tensors[start:end], non_blocking=True)
+    torch.cuda.synchronize(device)
+    if logger is not None:
+        logger.info(
+            "DeepCluster pinned full STFT dataset to %s (%s, %.2f GiB)",
+            device, resident_dtype, needed_bytes / 1024**3,
+        )
+    return gpu_stft
+
+
+@torch.inference_mode()
+def _extract_embeddings(
+    model: nn.Module,
+    stft_tensors: torch.Tensor,
+    *,
+    batch_size: int,
+    device: torch.device,
+    latent_dim: int | None = None,
     amp_dtype: torch.dtype | None = None,
     use_channels_last: bool = False,
+    mod_spectra: torch.Tensor | None = None,
+    staging: _PinnedStagingQueue | None = None,
 ) -> np.ndarray:
     """提取全量 CNN 特征并按全局顺序返回；调用后保持 eval 模式。"""
     model.eval()
     sample_count = stft_tensors.shape[0]
-    embeddings = torch.empty((sample_count, model.latent_dim), device=device, dtype=torch.float32)
+    dim = model.latent_dim if latent_dim is None else latent_dim
+    embeddings = torch.empty((sample_count, dim), device=device, dtype=torch.float32)
     autocast_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if amp_dtype is not None else nullcontext()
-    staging = _PinnedStagingQueue(min(batch_size, sample_count), stft_tensors.shape[1:], stft_tensors.dtype, device)
+    is_resident = stft_tensors.device == device
+    if not is_resident and staging is None:
+        staging = _PinnedStagingQueue(min(batch_size, sample_count), stft_tensors.shape[1:], stft_tensors.dtype, device)
 
-    for start in tqdm(range(0, sample_count, batch_size), desc="Encoding STFT", leave=False):
+    starts = list(range(0, sample_count, batch_size))
+    prefetched: tuple[torch.Tensor, torch.cuda.Event | None] | None = None
+    if not is_resident and starts:
+        assert staging is not None
+        prefetched = staging.enqueue(stft_tensors[starts[0] : min(starts[0] + batch_size, sample_count)])
+
+    for step, start in enumerate(tqdm(starts, desc="Encoding STFT", leave=False)):
         end = min(start + batch_size, sample_count)
-        inputs = staging.transfer(stft_tensors[start:end])
+        if is_resident:
+            inputs = stft_tensors[start:end]
+        else:
+            assert staging is not None and prefetched is not None
+            cur_tensor, cur_event = prefetched
+            if step + 1 < len(starts):
+                next_start = starts[step + 1]
+                prefetched = staging.enqueue(stft_tensors[next_start : min(next_start + batch_size, sample_count)])
+            else:
+                prefetched = None
+            inputs = staging.consume(cur_tensor, cur_event)
         if use_channels_last:
             inputs = inputs.to(memory_format=torch.channels_last)
-        with autocast_ctx:
-            embeddings[start:end] = model(inputs).to(dtype=torch.float32)
+
+        if mod_spectra is None:
+            with autocast_ctx:
+                embeddings[start:end] = model(inputs).to(dtype=torch.float32)
+        else:
+            mod_batch = mod_spectra[start:end]
+            if mod_batch.device != device:
+                mod_batch = mod_batch.to(device=device, non_blocking=True)
+            if use_channels_last:
+                mod_batch = mod_batch.to(memory_format=torch.channels_last)
+            with autocast_ctx:
+                embeddings[start:end] = model(inputs, mod_spectrum=mod_batch).to(dtype=torch.float32)
     return embeddings.cpu().numpy()
 
 
@@ -230,7 +393,7 @@ def _augment_stft_batch(
 
 
 def _train_deepcluster_epoch(
-    model: StftCNN,
+    model: nn.Module,
     stft_tensors: torch.Tensor,
     assignments: np.ndarray,
     cluster_counts: np.ndarray,
@@ -242,6 +405,7 @@ def _train_deepcluster_epoch(
     learning_rate: float,
     epoch: int,
     epoch_seed: int,
+    latent_dim: int | None = None,
     inner_epochs: int = 3,
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
@@ -249,13 +413,16 @@ def _train_deepcluster_epoch(
     augment_noise_std: float = 0.0,
     amp_dtype: torch.dtype | None = None,
     use_channels_last: bool = False,
+    mod_spectra: torch.Tensor | None = None,
+    staging: _PinnedStagingQueue | None = None,
 ) -> tuple[float, float]:
     """在同一套伪标签下用原型热启动余弦分类头训练若干内层轮次，返回 (首轮损失, 末轮损失)。"""
     sample_count = stft_tensors.shape[0]
     sample_weights = torch.from_numpy(1.0 / cluster_counts[assignments])
     targets = torch.from_numpy(assignments).to(device=device, dtype=torch.long)
 
-    head = _CosineClassifier(model.latent_dim, len(cluster_counts), scale=cosine_scale)
+    dim = model.latent_dim if latent_dim is None else latent_dim
+    head = _CosineClassifier(dim, len(cluster_counts), scale=cosine_scale)
     with torch.no_grad():
         head.weight.copy_(torch.from_numpy(prototypes))
     head.to(device)
@@ -266,32 +433,68 @@ def _train_deepcluster_epoch(
     model.train()
 
     base_idx = torch.arange(stft_tensors.shape[-1], device=device) if augment_time_roll and stft_tensors.shape[-1] > 1 else None
-    staging = _PinnedStagingQueue(min(batch_size, sample_count), stft_tensors.shape[1:], stft_tensors.dtype, device)
+    is_resident = stft_tensors.device == device
+    if not is_resident and staging is None:
+        staging = _PinnedStagingQueue(min(batch_size, sample_count), stft_tensors.shape[1:], stft_tensors.dtype, device)
+    starts = list(range(0, sample_count, batch_size))
 
     inner_losses: list[float] = []
     for inner_epoch in range(1, inner_epochs + 1):
         sampling_gen = torch.Generator().manual_seed(epoch_seed * 1000 + inner_epoch)
         augment_gen = _make_device_generator(device, epoch_seed * 10000 + inner_epoch)
         sampled_indices = torch.multinomial(sample_weights, sample_count, replacement=True, generator=sampling_gen)
+        # 整轮采样下标仅约数十 KiB，一次性拷到 GPU 预索引标签，消除每 batch 的非锁页同步拷贝。
+        sampled_indices_gpu = sampled_indices.to(device=device, dtype=torch.long)
+        epoch_targets = targets[sampled_indices_gpu]
         loss_sum = torch.zeros((), device=device, dtype=torch.float32)
 
-        for start in tqdm(
-            range(0, sample_count, batch_size), desc=f"DeepCluster epoch {epoch} ({inner_epoch}/{inner_epochs})", leave=False
-        ):
-            batch_idx = sampled_indices[start : min(start + batch_size, sample_count)]
-            inputs = staging.transfer(stft_tensors, batch_idx)
+        prefetched: tuple[torch.Tensor, torch.cuda.Event | None] | None = None
+        if not is_resident and starts:
+            assert staging is not None
+            prefetched = staging.enqueue(
+                stft_tensors, sampled_indices[starts[0] : min(starts[0] + batch_size, sample_count)],
+            )
+
+        for step, start in enumerate(tqdm(
+            starts, desc=f"DeepCluster epoch {epoch} ({inner_epoch}/{inner_epochs})", leave=False
+        )):
+            end = min(start + batch_size, sample_count)
+            if is_resident:
+                inputs = stft_tensors.index_select(0, sampled_indices_gpu[start:end])
+            else:
+                assert staging is not None and prefetched is not None
+                cur_tensor, cur_event = prefetched
+                if step + 1 < len(starts):
+                    next_start = starts[step + 1]
+                    prefetched = staging.enqueue(
+                        stft_tensors, sampled_indices[next_start : min(next_start + batch_size, sample_count)],
+                    )
+                else:
+                    prefetched = None
+                inputs = staging.consume(cur_tensor, cur_event)
+
             inputs = _augment_stft_batch(
                 inputs, time_roll=augment_time_roll, noise_std=augment_noise_std,
                 generator=augment_gen, base_idx=base_idx,
             )
             if use_channels_last:
                 inputs = inputs.to(memory_format=torch.channels_last)
-            labels = targets[batch_idx.to(device=device, dtype=torch.long, non_blocking=True)]
+            labels = epoch_targets[start:end]
+
+            mod_batch: torch.Tensor | None = None
+            if mod_spectra is not None:
+                if mod_spectra.device == device:
+                    mod_batch = mod_spectra.index_select(0, sampled_indices_gpu[start:end])
+                else:
+                    mod_batch = mod_spectra.index_select(0, sampled_indices[start:end]).to(device=device, non_blocking=True)
+                if use_channels_last:
+                    mod_batch = mod_batch.to(memory_format=torch.channels_last)
 
             encoder_optimizer.zero_grad(set_to_none=True)
             head_optimizer.zero_grad(set_to_none=True)
             with autocast_ctx:
-                loss = F.cross_entropy(head(model(inputs)), labels)
+                feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
+                loss = F.cross_entropy(head(feats), labels)
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.step(encoder_optimizer)
@@ -358,54 +561,114 @@ def train_deepcluster(
         torch.backends.cudnn.benchmark = True
     model.to(device=device, memory_format=torch.channels_last) if use_channels_last else model.to(device)
 
-    encoder_optimizer = _make_adamw(model.parameters(), lr=learning_rate, weight_decay=1e-4, device=device)
-    history: list[dict] = []
-    previous_assignments: np.ndarray | None = None
     sample_count = stft_tensors.shape[0]
-    runtime_kwargs = dict(
-        device=device, amp_dtype=amp_dtype,
-        use_channels_last=use_channels_last,
-    )
-
-    for epoch in range(1, epochs + 1):
-        embeddings = _extract_embeddings(model, stft_tensors, batch_size=encode_batch_size, **runtime_kwargs)
-        kmeans, features, assignments, _ = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epoch - 1)
-        cluster_counts = np.bincount(assignments, minlength=n_clusters)
-        prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
-
-        inner_loss_start, epoch_loss = _train_deepcluster_epoch(
-            model, stft_tensors, assignments, cluster_counts, prototypes, encoder_optimizer,
-            batch_size=batch_size, learning_rate=learning_rate, epoch=epoch, epoch_seed=seed + epoch,
-            inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
-            augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std, **runtime_kwargs,
+    max_batch = min(max(batch_size, encode_batch_size), sample_count)
+    # 无高斯幅值扰动时，时间循环移位不改变调制谱幅值，提前以 FP32 预计算一次复用。
+    mod_spectra: torch.Tensor | None = None
+    if augment_noise_std == 0.0 and hasattr(model, "modulation"):
+        mod_spectra = _precompute_modulation_spectra(
+            model, stft_tensors, batch_size=encode_batch_size, device=device, use_channels_last=use_channels_last,
         )
-        epoch_metrics = {
-            "epoch": epoch,
-            "loss": epoch_loss,
-            "inner_loss_start": inner_loss_start,
-            "inner_loss_end": epoch_loss,
-            "inertia": float(kmeans.inertia_),
-            "cluster_counts": cluster_counts.tolist(),
-            "largest_cluster_fraction": float(cluster_counts.max() / sample_count),
-            "feature_std_mean": float(embeddings.std(axis=0).mean()),
-            "feature_norm_mean": float(np.linalg.norm(embeddings, axis=1).mean()),
-            "reassignment_nmi": None if previous_assignments is None else float(
-                normalized_mutual_info_score(previous_assignments, assignments)
-            ),
-        }
-        history.append(epoch_metrics)
-        previous_assignments = assignments
         if logger is not None:
             logger.info(
-                "DeepCluster epoch %d | loss: %.6f -> %.6f | largest_cluster: %.3f | feat_norm: %.3f | NMI: %s",
-                epoch, inner_loss_start, epoch_loss,
-                epoch_metrics["largest_cluster_fraction"], epoch_metrics["feature_norm_mean"],
-                epoch_metrics["reassignment_nmi"],
+                "DeepCluster precomputed FP32 modulation spectra on %s (%.1f MiB)",
+                mod_spectra.device, mod_spectra.nbytes / (1024 * 1024),
             )
 
-    # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
-    embeddings = _extract_embeddings(model, stft_tensors, batch_size=encode_batch_size, **runtime_kwargs)
-    kmeans, features, assignments, distances = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epochs)
+    train_stft = _try_pin_dataset_to_cuda(
+        stft_tensors, device=device, amp_dtype=amp_dtype,
+        has_precomputed_mod=mod_spectra is not None, max_batch=max_batch, logger=logger,
+    )
+    # 仅在流式传输路径创建一次锁页双缓冲并跨全部轮次复用，避免重复 cudaHostAlloc。
+    staging = (
+        None
+        if train_stft.device == device
+        else _PinnedStagingQueue(max_batch, train_stft.shape[1:], train_stft.dtype, device)
+    )
+
+    encoder_optimizer = _make_adamw(model.parameters(), lr=learning_rate, weight_decay=1e-4, device=device)
+    # 编译局部执行引用而保留原始 model，避免 checkpoint state_dict 出现 _orig_mod. 前缀。
+    exec_model: nn.Module = _maybe_compile_model(model, device, logger)
+    history: list[dict] = []
+    previous_assignments: np.ndarray | None = None
+    runtime_kwargs = dict(
+        latent_dim=model.latent_dim,
+        device=device,
+        amp_dtype=amp_dtype,
+        use_channels_last=use_channels_last,
+        mod_spectra=mod_spectra,
+        staging=staging,
+    )
+
+    try:
+        for epoch in range(1, epochs + 1):
+            try:
+                embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
+            except Exception as exc:
+                if exec_model is model:
+                    raise
+                if logger is not None:
+                    logger.warning("DeepCluster compiled encode failed (%s), falling back to eager mode", exc)
+                exec_model = model
+                embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
+
+            kmeans, features, assignments, _ = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epoch - 1)
+            cluster_counts = np.bincount(assignments, minlength=n_clusters)
+            prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
+
+            try:
+                inner_loss_start, epoch_loss = _train_deepcluster_epoch(
+                    exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer,
+                    batch_size=batch_size, learning_rate=learning_rate, epoch=epoch, epoch_seed=seed + epoch,
+                    inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
+                    augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std, **runtime_kwargs,
+                )
+            except Exception as exc:
+                if exec_model is model or isinstance(exc, ValueError):
+                    raise
+                if logger is not None:
+                    logger.warning("DeepCluster compiled train failed (%s), falling back to eager mode", exc)
+                exec_model = model
+                inner_loss_start, epoch_loss = _train_deepcluster_epoch(
+                    exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer,
+                    batch_size=batch_size, learning_rate=learning_rate, epoch=epoch, epoch_seed=seed + epoch,
+                    inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
+                    augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std, **runtime_kwargs,
+                )
+
+            epoch_metrics = {
+                "epoch": epoch,
+                "loss": epoch_loss,
+                "inner_loss_start": inner_loss_start,
+                "inner_loss_end": epoch_loss,
+                "inertia": float(kmeans.inertia_),
+                "cluster_counts": cluster_counts.tolist(),
+                "largest_cluster_fraction": float(cluster_counts.max() / sample_count),
+                "feature_std_mean": float(embeddings.std(axis=0).mean()),
+                "feature_norm_mean": float(np.linalg.norm(embeddings, axis=1).mean()),
+                "reassignment_nmi": None if previous_assignments is None else float(
+                    normalized_mutual_info_score(previous_assignments, assignments)
+                ),
+            }
+            history.append(epoch_metrics)
+            previous_assignments = assignments
+            if logger is not None:
+                logger.info(
+                    "DeepCluster epoch %d | loss: %.6f -> %.6f | largest_cluster: %.3f | feat_norm: %.3f | NMI: %s",
+                    epoch, inner_loss_start, epoch_loss,
+                    epoch_metrics["largest_cluster_fraction"], epoch_metrics["feature_norm_mean"],
+                    epoch_metrics["reassignment_nmi"],
+                )
+
+        # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
+        embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
+        kmeans, features, assignments, distances = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epochs)
+    finally:
+        # 显式释放常驻显存缓冲与预计算调制谱，避免影响后续脚本阶段。
+        del train_stft, mod_spectra, staging, exec_model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
     if use_channels_last:
         model.to(memory_format=torch.contiguous_format)
     model.zero_grad(set_to_none=True)

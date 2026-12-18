@@ -117,7 +117,10 @@ def compute_stft(
 
 
 def clip_scale_and_pool_stft(
-    stft: torch.Tensor, output_size: int | tuple[int, int] = 256,
+    stft: torch.Tensor,
+    output_size: int | tuple[int, int] = 256,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """单张或批量 z-score STFT 截断缩放后池化，尺寸为正方形边长或 (频率, 时间)。"""
     if stft.ndim not in (3, 4) or stft.shape[-3] != 1:
@@ -127,5 +130,15 @@ def clip_scale_and_pool_stft(
     if not torch.isfinite(stft).all():
         raise ValueError("STFT contains non-finite values")
     # 转为 float32，将 z-score 值截断到 [-5, 5] 并缩放至 [-1, 1]，限制极端值影响。
-    stft = stft.to(dtype=torch.float32).clamp(-5.0, 5.0).div(5.0)
-    return F.adaptive_avg_pool2d(stft, output_size)
+    if inplace and stft.dtype == torch.float32:
+        stft = stft.clamp_(-5.0, 5.0).div_(5.0)
+    else:
+        stft = stft.to(dtype=torch.float32).clamp(-5.0, 5.0).div_(5.0)
+    out_f, out_t = (output_size, output_size) if isinstance(output_size, int) else output_size
+    src_f, src_t = stft.shape[-2], stft.shape[-1]
+    if src_f == out_f and src_t == out_t:
+        return stft
+    if out_f > 0 and out_t > 0 and src_f % out_f == 0 and src_t % out_t == 0:
+        kh, kw = src_f // out_f, src_t // out_t
+        return F.avg_pool2d(stft, kernel_size=(kh, kw), stride=(kh, kw))
+    return F.adaptive_avg_pool2d(stft, (out_f, out_t))

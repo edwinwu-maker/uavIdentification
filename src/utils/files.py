@@ -2,6 +2,7 @@ import csv
 import hashlib
 import json
 import os
+from collections import OrderedDict
 from pathlib import Path
 
 import h5py
@@ -50,26 +51,38 @@ def write_json(path: str | Path, payload: dict[str, object]) -> None:
 
 
 def compute_file_sha256(path: str | Path) -> str:
-    """按 1 MiB 分块计算文件 SHA-256 十六进制指纹。"""
-    digest = hashlib.sha256()
+    """计算文件 SHA-256 十六进制指纹（优先使用释放 GIL 的 C 实现 file_digest）。"""
     with Path(path).open("rb") as file_obj:
-        for chunk in iter(lambda: file_obj.read(1024 * 1024), b""):
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(file_obj, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: file_obj.read(4 * 1024 * 1024), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+        return digest.hexdigest()
 
 
 class H5FileHandleCache:
-    """按路径缓存并统一关闭只读 HDF5 句柄，支持上下文管理与多进程序列化。"""
+    """按路径有界 LRU 缓存并统一关闭只读 HDF5 句柄，防止大文件数触发 EMFILE。"""
 
-    def __init__(self, *, rdcc_nbytes: int = 64 * 1024 * 1024) -> None:
+    def __init__(self, *, rdcc_nbytes: int = 64 * 1024 * 1024, max_files: int | None = 64) -> None:
+        if max_files is not None and max_files <= 0:
+            raise ValueError("max_files must be positive or None")
         self._rdcc_nbytes = rdcc_nbytes
-        self._files: dict[str, h5py.File] = {}
+        self._max_files = max_files
+        self._files: OrderedDict[str, h5py.File] = OrderedDict()
 
     def get(self, path: str | Path) -> h5py.File:
         key = str(path)
-        if key not in self._files:
-            self._files[key] = h5py.File(key, "r", rdcc_nbytes=self._rdcc_nbytes)
-        return self._files[key]
+        file_obj = self._files.get(key)
+        if file_obj is not None:
+            self._files.move_to_end(key)
+            return file_obj
+        if self._max_files is not None and len(self._files) >= self._max_files:
+            _, evicted = self._files.popitem(last=False)
+            evicted.close()
+        file_obj = h5py.File(key, "r", rdcc_nbytes=self._rdcc_nbytes)
+        self._files[key] = file_obj
+        return file_obj
 
     def close(self) -> None:
         for file_obj in self._files.values():
@@ -77,7 +90,7 @@ class H5FileHandleCache:
         self._files.clear()
 
     def __getstate__(self) -> dict[str, object]:
-        return {"_rdcc_nbytes": self._rdcc_nbytes, "_files": {}}
+        return {"_rdcc_nbytes": self._rdcc_nbytes, "_max_files": self._max_files, "_files": OrderedDict()}
 
     def __enter__(self) -> "H5FileHandleCache":
         return self

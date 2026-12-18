@@ -1,6 +1,12 @@
 """监督学习与聚类共享的 H5 样本索引。"""
 
+from __future__ import annotations
+
+from collections.abc import Collection
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+import multiprocessing as mp
+import os
 from pathlib import Path
 
 import h5py
@@ -9,6 +15,10 @@ import numpy as np
 from src.data.h5_schema import feature_settings, read_h5_metadata
 from src.data.labels import BACKGROUND_LABEL, NON_RESEARCH_CLASS_CODES, parse_label
 from src.utils.files import list_files_by_suffix
+
+# 仅在超千级小文件目录才启用 spawn 进程池，避免 ~500 文件时被进程启动耗时反超（尤其 Windows）。
+_PARALLEL_SCAN_THRESHOLD = 1024
+_MAX_SCAN_WORKERS = 8
 
 
 @dataclass(frozen=True)
@@ -27,34 +37,90 @@ def research_h5_files(root: Path) -> list[Path]:
     return [path for path in paths if path.stem.split("_")[0] not in NON_RESEARCH_CLASS_CODES]
 
 
-def build_h5_index(root: Path, feature: str, *, clustering: bool = False) -> list[H5Sample]:
-    samples = []
-    reference = {}
+def _scan_h5_file(path: Path, feature: str, clustering: bool) -> tuple[Path, dict, list[H5Sample]]:
+    """读取单个 H5 文件的元数据与样本列表（不加载特征矩阵，关闭 chunk cache 省内存）。"""
+    with h5py.File(path, "r", rdcc_nbytes=0) as h5f:
+        meta = read_h5_metadata(h5f, feature, require_indices=clustering)
+        settings = feature_settings(h5f, feature)
+        if meta.rf_mode == "independent":
+            cleaned = "cleaning_manifest_sha256" in h5f.attrs
+            if cleaned == clustering:
+                raise ValueError(f"Expected independent candidates for clustering and cleaned data for training: {path}")
+            if cleaned:
+                settings["cleaning_manifest_sha256"] = h5f.attrs["cleaning_manifest_sha256"]
+    if clustering and settings["spatial_shape"] != (1024, 1024):
+        raise ValueError(f"Expected 1024x1024 STFT in {path}")
+    if meta.rf_mode is not None:
+        settings["rf_mode"] = meta.rf_mode
+
+    filename = str(path)
+    file_samples = [
+        H5Sample(
+            filename,
+            row,
+            int(label),
+            int(meta.rf_channels[row]),
+            None if meta.source_indices is None else int(meta.source_indices[row]),
+        )
+        for row, label in enumerate(meta.labels)
+    ]
+    return path, settings, file_samples
+
+
+def _scan_h5_chunk(args: tuple[list[Path], str, bool]) -> list[tuple[Path, dict, list[H5Sample]]]:
+    paths, feature, clustering = args
+    return [_scan_h5_file(path, feature, clustering) for path in paths]
+
+
+def build_h5_index(
+    root: Path,
+    feature: str,
+    *,
+    clustering: bool = False,
+    include_labels: Collection[int] | None = None,
+    num_workers: int | None = None,
+) -> list[H5Sample]:
+    allowed_labels = None if include_labels is None else set(include_labels)
+    candidate_paths: list[Path] = []
     for path in research_h5_files(root):
-        if clustering and parse_label(path.name) == BACKGROUND_LABEL:
-            continue
-        with h5py.File(path, "r") as h5f:
-            meta = read_h5_metadata(h5f, feature, require_indices=clustering)
-            settings = feature_settings(h5f, feature)
-            if meta.rf_mode == "independent":
-                cleaned = "cleaning_manifest_sha256" in h5f.attrs
-                if cleaned == clustering:
-                    raise ValueError(f"Expected independent candidates for clustering and cleaned data for training: {path}")
-                if cleaned:
-                    settings["cleaning_manifest_sha256"] = h5f.attrs["cleaning_manifest_sha256"]
-        if clustering and settings["spatial_shape"] != (1024, 1024):
-            raise ValueError(f"Expected 1024x1024 STFT in {path}")
-        if meta.rf_mode is not None:
-            settings["rf_mode"] = meta.rf_mode
+        if clustering or allowed_labels is not None:
+            file_label = parse_label(path.name)
+            if clustering and file_label == BACKGROUND_LABEL:
+                continue
+            if allowed_labels is not None and file_label not in allowed_labels:
+                continue
+        candidate_paths.append(path)
+
+    if not candidate_paths:
+        return []
+
+    workers = (
+        min(_MAX_SCAN_WORKERS, max(1, os.cpu_count() or 1))
+        if num_workers is None
+        else max(1, num_workers)
+    )
+    if workers > 1 and len(candidate_paths) >= _PARALLEL_SCAN_THRESHOLD:
+        chunk_count = min(len(candidate_paths), workers * 4)
+        chunk_size = (len(candidate_paths) + chunk_count - 1) // chunk_count
+        chunks = [
+            (candidate_paths[i : i + chunk_size], feature, clustering)
+            for i in range(0, len(candidate_paths), chunk_size)
+        ]
+        # 使用 spawn 避免与已导入的 HDF5/CUDA 状态发生 fork 冲突（兼容 Linux/Windows）。
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=min(workers, len(chunks)), mp_context=ctx) as pool:
+            scanned = [item for chunk_res in pool.map(_scan_h5_chunk, chunks) for item in chunk_res]
+    else:
+        scanned = [_scan_h5_file(path, feature, clustering) for path in candidate_paths]
+
+    samples: list[H5Sample] = []
+    reference: dict = {}
+    for path, settings, file_samples in scanned:
         for key, value in settings.items():
             source, expected = reference.setdefault(key, (path, value))
             if not np.array_equal(value, expected):
                 raise ValueError(
                     f"Inconsistent H5 {key}: {source} = {expected}, {path} = {value}"
                 )
-
-        filename = str(path)
-        for row, label in enumerate(meta.labels):
-            idx = None if meta.source_indices is None else int(meta.source_indices[row])
-            samples.append(H5Sample(filename, row, int(label), int(meta.rf_channels[row]), idx))
+        samples.extend(file_samples)
     return samples
