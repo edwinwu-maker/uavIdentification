@@ -1,6 +1,8 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
+  bash scripts/run_round9.sh
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/p0 --augment-noise-std-range 0 0.05 --augment-time-mask-prob 0.7 --augment-time-mask-width 24 64 --label-smoothing 0.1 --warmup-epochs 5
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 1 --device cuda:0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_new --reuse-review-dir outputs/D2_D3_rf0
@@ -20,7 +22,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 
-from src.cleaning.clustering import train_deepcluster
+from src.cleaning.clustering import train_deepcluster, validate_training_options
 from src.cleaning.dataset import preload_pooled_stft, scan_clean_stft_h5
 from src.cleaning.review import compute_dataset_fingerprint, validate_review_fingerprint, write_deepcluster_review
 from src.cleaning.visualization import write_deepcluster_tsne
@@ -61,12 +63,30 @@ def parse_args(argv: list[str] | None = None):
                         help="Randomly circular-shift STFT along time axis during training")
     parser.add_argument("--augment-noise-std", type=float, default=0.0,
                         help="Gaussian jitter std in [-1, 1] scale during training; 0 disables")
+    parser.add_argument("--augment-noise-std-range", type=float, nargs=2, metavar=("MIN", "MAX"),
+                        help="Uniform per-sample noise std range, exclusive with nonzero fixed std")
+    parser.add_argument("--augment-time-mask-prob", type=float, default=0.0,
+                        help="Probability of masking one time interval per sample with per-row P20")
+    parser.add_argument("--augment-time-mask-width", type=int, nargs=2, default=(24, 64), metavar=("MIN", "MAX"),
+                        help="Inclusive time mask width range in frames (default: 24 64)")
+    parser.add_argument("--label-smoothing", type=float, default=0.0, help="Pseudo-label CE smoothing in [0, 1)")
+    parser.add_argument("--warmup-epochs", type=int, default=0, help="Linear LR warmup in outer epochs (0 disables)")
     parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True,
                         help="Enable CUDA automatic mixed precision (bf16/fp16)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--reuse-review-dir", type=Path, default=None,
                         help="Reuse sample reviews from an identical dataset")
     args = parser.parse_args(argv)
+    if args.augment_noise_std_range is not None:
+        args.augment_noise_std_range = tuple(args.augment_noise_std_range)
+    args.augment_time_mask_width = tuple(args.augment_time_mask_width)
+    try:
+        validate_training_options(
+            args.augment_noise_std, args.augment_noise_std_range, args.augment_time_mask_prob,
+            args.augment_time_mask_width, args.label_smoothing, args.warmup_epochs, StftCNN.input_size[-1],
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if len(args.rf_channels) != 1:
         parser.error("specify --rf-channels exactly once")
     if not math.isfinite(args.periodicity_alpha) or args.periodicity_alpha < 0:
@@ -159,6 +179,9 @@ def main():
         learning_rate=args.learning_rate,
         inner_epochs=args.inner_epochs, head_lr_scale=args.head_lr_scale, cosine_scale=args.cosine_scale,
         augment_time_roll=args.augment_time_roll, augment_noise_std=args.augment_noise_std,
+        augment_noise_std_range=args.augment_noise_std_range, augment_time_mask_prob=args.augment_time_mask_prob,
+        augment_time_mask_width=args.augment_time_mask_width, label_smoothing=args.label_smoothing,
+        warmup_epochs=args.warmup_epochs,
         use_amp=args.amp, seed=args.seed, logger=logger,
     )
     # 训练结束后立即释放预加载张量，避免审核图与 t-SNE 阶段背负额外数 GiB 内存。
@@ -173,6 +196,7 @@ def main():
         "reuse_review_dir": str(args.reuse_review_dir) if args.reuse_review_dir else None,
     }
     training_summary = {"epochs_requested": args.epochs, "epochs_completed": len(result.history)}
+    training_summary["final_initial_nmi"] = result.final_initial_nmi
     # 各维方差之和与全体样本两两平方距离之和成正比，无需构建距离矩阵。
     mod_distance_share = 0.0
     if model.mod_embedding_dim:

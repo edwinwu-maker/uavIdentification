@@ -29,6 +29,7 @@ class DeepClusterResult:
     assignments: np.ndarray
     distances: np.ndarray
     history: list[dict]
+    final_initial_nmi: float
 
 
 def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | None:
@@ -367,28 +368,51 @@ def _augment_stft_batch(
     noise_std: float,
     generator: torch.Generator,
     base_idx: torch.Tensor | None = None,
+    noise_std_range: tuple[float, float] | None = None,
+    time_mask_prob: float = 0.0,
+    time_mask_width: tuple[int, int] = (24, 64),
+    mask_generator: torch.Generator | None = None,
+    sigma_generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """训练期保真 STFT 增强：沿时间轴（dim=-1）随机循环平移 + 轻量高斯幅值扰动。"""
+    """仅训练期增强：时间循环平移、按样本遮挡一段时间，再叠加高斯扰动。"""
     augmented = inputs
     gen_device = generator.device
-    if time_roll and augmented.shape[-1] > 1:
-        time_bins = augmented.shape[-1]
+    batch_size, time_bins = inputs.shape[0], inputs.shape[-1]
+    if (time_roll and time_bins > 1) or time_mask_prob > 0.0:
         if base_idx is None or base_idx.device != augmented.device or base_idx.numel() != time_bins:
             base_idx = torch.arange(time_bins, device=augmented.device)
-        shifts = torch.randint(0, time_bins, (augmented.shape[0],), device=gen_device, generator=generator)
+    if time_roll and time_bins > 1:
+        shifts = torch.randint(0, time_bins, (batch_size,), device=gen_device, generator=generator)
         if shifts.device != augmented.device:
             shifts = shifts.to(device=augmented.device, non_blocking=True)
         rolled_idx = (base_idx.unsqueeze(0) - shifts.unsqueeze(1)) % time_bins
         augmented = torch.gather(augmented, dim=-1, index=rolled_idx[:, None, None, :].expand_as(augmented))
-    if noise_std > 0.0:
+    if time_mask_prob > 0.0:
+        mask_gen = generator if mask_generator is None else mask_generator
+        apply, width_draw, start_draw = torch.rand(
+            (3, batch_size, 1), device=mask_gen.device, generator=mask_gen,
+        ).to(device=inputs.device, non_blocking=True).unbind(0)
+        lo, hi = time_mask_width
+        widths = lo + (width_draw * (hi - lo + 1)).long()
+        starts = (start_draw * (time_bins - widths + 1)).long()
+        mask = (apply < time_mask_prob) & (base_idx >= starts) & (base_idx < starts + widths)
+        # 所有频行共用不跨边界的时间段，逐行用加噪前的 P20 填充，避免零值制造假能量。
+        floor = torch.quantile(augmented.float(), 0.2, dim=-1, keepdim=True).to(dtype=inputs.dtype)
+        augmented = torch.where(mask[:, None, None, :], floor, augmented)
+    if noise_std > 0.0 or (noise_std_range is not None and noise_std_range[1] > 0.0):
         noise = torch.randn(augmented.shape, device=gen_device, dtype=augmented.dtype, generator=generator)
         if noise.device != augmented.device:
             noise = noise.to(device=augmented.device, non_blocking=True)
-        augmented = (
-            (augmented + noise * noise_std).clamp_(-1.0, 1.0)
-            if augmented is inputs
-            else augmented.add_(noise, alpha=noise_std).clamp_(-1.0, 1.0)
-        )
+        if noise_std_range is not None:
+            sigma_gen = generator if sigma_generator is None else sigma_generator
+            sigma = torch.empty((batch_size, 1, 1, 1), device=sigma_gen.device).uniform_(
+                *noise_std_range, generator=sigma_gen,
+            )
+            noise.mul_(sigma.to(device=inputs.device, dtype=inputs.dtype, non_blocking=True))
+            augmented = augmented + noise if augmented is inputs else augmented.add_(noise)
+        else:
+            augmented = augmented + noise * noise_std if augmented is inputs else augmented.add_(noise, alpha=noise_std)
+        augmented.clamp_(-1.0, 1.0)
     return augmented
 
 
@@ -411,12 +435,16 @@ def _train_deepcluster_epoch(
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
     augment_noise_std: float = 0.0,
+    augment_noise_std_range: tuple[float, float] | None = None,
+    augment_time_mask_prob: float = 0.0,
+    augment_time_mask_width: tuple[int, int] = (24, 64),
+    label_smoothing: float = 0.0,
     amp_dtype: torch.dtype | None = None,
     use_channels_last: bool = False,
     mod_spectra: torch.Tensor | None = None,
     staging: _PinnedStagingQueue | None = None,
-) -> tuple[float, float]:
-    """在同一套伪标签下用原型热启动余弦分类头训练若干内层轮次，返回 (首轮损失, 末轮损失)。"""
+) -> tuple[float, float, float, float]:
+    """返回首末内轮损失，以及末内轮按实际采样统计的硬 CE 和伪标签准确率。"""
     sample_count = stft_tensors.shape[0]
     sample_weights = torch.from_numpy(1.0 / cluster_counts[assignments])
     targets = torch.from_numpy(assignments).to(device=device, dtype=torch.long)
@@ -439,9 +467,15 @@ def _train_deepcluster_epoch(
     starts = list(range(0, sample_count, batch_size))
 
     inner_losses: list[float] = []
+    hard_sum = torch.zeros((), device=device, dtype=torch.float32)
+    correct = torch.zeros((), device=device, dtype=torch.long)
     for inner_epoch in range(1, inner_epochs + 1):
         sampling_gen = torch.Generator().manual_seed(epoch_seed * 1000 + inner_epoch)
-        augment_gen = _make_device_generator(device, epoch_seed * 10000 + inner_epoch)
+        # 独立随机流保证新增增强不改变原来的平移量和像素噪声序列。
+        aug_seed = epoch_seed * 10000 + inner_epoch
+        augment_gen = _make_device_generator(device, aug_seed)
+        mask_gen = _make_device_generator(device, aug_seed + 1000) if augment_time_mask_prob else None
+        sigma_gen = _make_device_generator(device, aug_seed + 2000) if augment_noise_std_range else None
         sampled_indices = torch.multinomial(sample_weights, sample_count, replacement=True, generator=sampling_gen)
         # 整轮采样下标仅约数十 KiB，一次性拷到 GPU 预索引标签，消除每 batch 的非锁页同步拷贝。
         sampled_indices_gpu = sampled_indices.to(device=device, dtype=torch.long)
@@ -475,7 +509,9 @@ def _train_deepcluster_epoch(
 
             inputs = _augment_stft_batch(
                 inputs, time_roll=augment_time_roll, noise_std=augment_noise_std,
-                generator=augment_gen, base_idx=base_idx,
+                generator=augment_gen, base_idx=base_idx, noise_std_range=augment_noise_std_range,
+                time_mask_prob=augment_time_mask_prob, time_mask_width=augment_time_mask_width,
+                mask_generator=mask_gen, sigma_generator=sigma_gen,
             )
             if use_channels_last:
                 inputs = inputs.to(memory_format=torch.channels_last)
@@ -494,7 +530,12 @@ def _train_deepcluster_epoch(
             head_optimizer.zero_grad(set_to_none=True)
             with autocast_ctx:
                 feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
-                loss = F.cross_entropy(head(feats), labels)
+                logits = head(feats)
+                loss = F.cross_entropy(logits, labels, label_smoothing=label_smoothing)
+            if inner_epoch == inner_epochs:
+                hard = F.cross_entropy(logits.detach().float(), labels) if label_smoothing else loss.detach()
+                hard_sum.add_(hard.float() * labels.numel())
+                correct.add_((logits.detach().argmax(dim=1) == labels).sum())
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.step(encoder_optimizer)
@@ -511,7 +552,35 @@ def _train_deepcluster_epoch(
         if not np.isfinite(mean_loss):
             raise ValueError("DeepCluster training produced non-finite loss")
         inner_losses.append(mean_loss)
-    return inner_losses[0], inner_losses[-1]
+    return inner_losses[0], inner_losses[-1], (hard_sum / sample_count).item(), correct.item() / sample_count
+
+
+def validate_training_options(
+    noise_std: float,
+    noise_range: tuple[float, float] | None,
+    mask_prob: float,
+    mask_width: tuple[int, int],
+    label_smoothing: float,
+    warmup_epochs: int,
+    time_bins: int,
+) -> None:
+    """命令行预加载前和直接训练调用共用相同的增强与优化参数约束。"""
+    if not np.isfinite(noise_std) or noise_std < 0:
+        raise ValueError("augment_noise_std must be finite and non-negative")
+    if noise_range is not None:
+        if noise_std:
+            raise ValueError("augment_noise_std and augment_noise_std_range are mutually exclusive")
+        if len(noise_range) != 2 or not np.isfinite(noise_range).all() or not 0 <= noise_range[0] <= noise_range[1]:
+            raise ValueError("augment_noise_std_range requires finite 0 <= MIN <= MAX")
+    if not 0 <= mask_prob <= 1:
+        raise ValueError("augment_time_mask_prob must be in [0, 1]")
+    if (len(mask_width) != 2 or any(type(w) is not int for w in mask_width)
+            or not 1 <= mask_width[0] <= mask_width[1] < time_bins):
+        raise ValueError("augment_time_mask_width requires integers 1 <= MIN <= MAX < time bins")
+    if not 0 <= label_smoothing < 1:
+        raise ValueError("label_smoothing must be in [0, 1)")
+    if type(warmup_epochs) is not int or warmup_epochs < 0:
+        raise ValueError("warmup_epochs must be a non-negative integer")
 
 
 def train_deepcluster(
@@ -529,6 +598,11 @@ def train_deepcluster(
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
     augment_noise_std: float = 0.0,
+    augment_noise_std_range: tuple[float, float] | None = None,
+    augment_time_mask_prob: float = 0.0,
+    augment_time_mask_width: tuple[int, int] = (24, 64),
+    label_smoothing: float = 0.0,
+    warmup_epochs: int = 0,
     use_amp: bool = True,
     seed: int = 42,
     logger: Logger | None = None,
@@ -542,8 +616,10 @@ def train_deepcluster(
     ):
         if not np.isfinite(val) or val <= 0:
             raise ValueError(f"DeepCluster {name} must be positive")
-    if not np.isfinite(augment_noise_std) or augment_noise_std < 0:
-        raise ValueError("DeepCluster augment_noise_std must be non-negative")
+    validate_training_options(
+        augment_noise_std, augment_noise_std_range, augment_time_mask_prob, augment_time_mask_width,
+        label_smoothing, warmup_epochs, stft_tensors.shape[-1],
+    )
 
     if not isinstance(encode_batch_size, int) or encode_batch_size <= 0:
         raise ValueError("DeepCluster encode_batch_size must be a positive integer")
@@ -563,9 +639,10 @@ def train_deepcluster(
 
     sample_count = stft_tensors.shape[0]
     max_batch = min(max(batch_size, encode_batch_size), sample_count)
-    # 无高斯幅值扰动时，时间循环移位不改变调制谱幅值，提前以 FP32 预计算一次复用。
+    # 只有纯时间平移可复用原谱；遮挡或加噪时两路必须使用同一个增强视图。
+    max_noise = augment_noise_std_range[1] if augment_noise_std_range else augment_noise_std
     mod_spectra: torch.Tensor | None = None
-    if augment_noise_std == 0.0 and hasattr(model, "modulation"):
+    if max_noise == 0.0 and augment_time_mask_prob == 0.0 and hasattr(model, "modulation"):
         mod_spectra = _precompute_modulation_spectra(
             model, stft_tensors, batch_size=encode_batch_size, device=device, use_channels_last=use_channels_last,
         )
@@ -590,6 +667,7 @@ def train_deepcluster(
     # 编译局部执行引用而保留原始 model，避免 checkpoint state_dict 出现 _orig_mod. 前缀。
     exec_model: nn.Module = _maybe_compile_model(model, device, logger)
     history: list[dict] = []
+    initial_assignments: np.ndarray | None = None
     previous_assignments: np.ndarray | None = None
     runtime_kwargs = dict(
         latent_dim=model.latent_dim,
@@ -616,12 +694,22 @@ def train_deepcluster(
             cluster_counts = np.bincount(assignments, minlength=n_clusters)
             prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
 
+            if initial_assignments is None:
+                initial_assignments = assignments.copy()
+            epoch_lr = learning_rate * min(epoch / warmup_epochs, 1.0) if warmup_epochs else learning_rate
+            for group in encoder_optimizer.param_groups:
+                group["lr"] = epoch_lr
+
+            train_kwargs = dict(
+                batch_size=batch_size, learning_rate=epoch_lr, epoch=epoch, epoch_seed=seed + epoch,
+                inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
+                augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
+                augment_noise_std_range=augment_noise_std_range, augment_time_mask_prob=augment_time_mask_prob,
+                augment_time_mask_width=augment_time_mask_width, label_smoothing=label_smoothing, **runtime_kwargs,
+            )
             try:
-                inner_loss_start, epoch_loss = _train_deepcluster_epoch(
-                    exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer,
-                    batch_size=batch_size, learning_rate=learning_rate, epoch=epoch, epoch_seed=seed + epoch,
-                    inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
-                    augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std, **runtime_kwargs,
+                metrics = _train_deepcluster_epoch(
+                    exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer, **train_kwargs,
                 )
             except Exception as exc:
                 if exec_model is model or isinstance(exc, ValueError):
@@ -629,16 +717,21 @@ def train_deepcluster(
                 if logger is not None:
                     logger.warning("DeepCluster compiled train failed (%s), falling back to eager mode", exc)
                 exec_model = model
-                inner_loss_start, epoch_loss = _train_deepcluster_epoch(
-                    exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer,
-                    batch_size=batch_size, learning_rate=learning_rate, epoch=epoch, epoch_seed=seed + epoch,
-                    inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
-                    augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std, **runtime_kwargs,
+                metrics = _train_deepcluster_epoch(
+                    exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer, **train_kwargs,
                 )
+            inner_loss_start, epoch_loss, hard_ce, accuracy = metrics
 
             epoch_metrics = {
                 "epoch": epoch,
                 "loss": epoch_loss,
+                "hard_ce": hard_ce,
+                "pseudo_label_accuracy": accuracy,
+                "encoder_lr": epoch_lr,
+                "head_lr": epoch_lr * head_lr_scale,
+                # 步数截至本轮训练结束，聚类指标对应本轮更新前。
+                "optimizer_steps": epoch * inner_epochs * len(range(0, sample_count, batch_size)),
+                "initial_nmi": float(normalized_mutual_info_score(initial_assignments, assignments)),
                 "inner_loss_start": inner_loss_start,
                 "inner_loss_end": epoch_loss,
                 "inertia": float(kmeans.inertia_),
@@ -654,10 +747,12 @@ def train_deepcluster(
             previous_assignments = assignments
             if logger is not None:
                 logger.info(
-                    "DeepCluster epoch %d | loss: %.6f -> %.6f | largest_cluster: %.3f | feat_norm: %.3f | NMI: %s",
+                    "DeepCluster epoch %d | loss: %.6f -> %.6f | largest_cluster: %.3f | feat_norm: %.3f | NMI: %s"
+                    " | hard_ce: %.6f | acc: %.4f | initial_NMI: %.4f | encoder_lr: %g | head_lr: %g",
                     epoch, inner_loss_start, epoch_loss,
                     epoch_metrics["largest_cluster_fraction"], epoch_metrics["feature_norm_mean"],
-                    epoch_metrics["reassignment_nmi"],
+                    epoch_metrics["reassignment_nmi"], hard_ce, accuracy, epoch_metrics["initial_nmi"],
+                    epoch_lr, epoch_metrics["head_lr"],
                 )
 
         # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
@@ -672,4 +767,5 @@ def train_deepcluster(
     if use_channels_last:
         model.to(memory_format=torch.contiguous_format)
     model.zero_grad(set_to_none=True)
-    return DeepClusterResult(model, kmeans, embeddings, features, assignments, distances, history)
+    final_initial_nmi = float(normalized_mutual_info_score(initial_assignments, assignments))
+    return DeepClusterResult(model, kmeans, embeddings, features, assignments, distances, history, final_initial_nmi)
