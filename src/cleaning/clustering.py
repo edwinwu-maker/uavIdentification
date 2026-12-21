@@ -555,6 +555,30 @@ def _train_deepcluster_epoch(
     return inner_losses[0], inner_losses[-1], (hard_sum / sample_count).item(), correct.item() / sample_count
 
 
+def validate_training_schedule(
+    *,
+    batch_size: int,
+    encode_batch_size: int,
+    epochs: int,
+    inner_epochs: int,
+    n_clusters: int,
+    learning_rate: float,
+    head_lr_scale: float,
+    cosine_scale: float,
+) -> None:
+    """在读取训练数据或分配设备内存前检查轮次、批量与学习率。"""
+    if n_clusters < 2:
+        raise ValueError("n_clusters must be >= 2")
+    for name, val in (
+        ("batch_size", batch_size), ("epochs", epochs), ("inner_epochs", inner_epochs),
+        ("learning_rate", learning_rate), ("head_lr_scale", head_lr_scale), ("cosine_scale", cosine_scale),
+    ):
+        if not np.isfinite(val) or val <= 0:
+            raise ValueError(f"DeepCluster {name} must be positive")
+    if not isinstance(encode_batch_size, int) or encode_batch_size <= 0:
+        raise ValueError("DeepCluster encode_batch_size must be a positive integer")
+
+
 def validate_training_options(
     noise_std: float,
     noise_range: tuple[float, float] | None,
@@ -610,19 +634,15 @@ def train_deepcluster(
     """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
-    for name, val in (
-        ("batch_size", batch_size), ("epochs", epochs), ("inner_epochs", inner_epochs),
-        ("learning_rate", learning_rate), ("head_lr_scale", head_lr_scale), ("cosine_scale", cosine_scale),
-    ):
-        if not np.isfinite(val) or val <= 0:
-            raise ValueError(f"DeepCluster {name} must be positive")
+    validate_training_schedule(
+        batch_size=batch_size, encode_batch_size=encode_batch_size, epochs=epochs,
+        inner_epochs=inner_epochs, n_clusters=n_clusters, learning_rate=learning_rate,
+        head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
+    )
     validate_training_options(
         augment_noise_std, augment_noise_std_range, augment_time_mask_prob, augment_time_mask_width,
         label_smoothing, warmup_epochs, stft_tensors.shape[-1],
     )
-
-    if not isinstance(encode_batch_size, int) or encode_batch_size <= 0:
-        raise ValueError("DeepCluster encode_batch_size must be a positive integer")
 
     amp_dtype = _resolve_amp_dtype(device, use_amp)
     if logger is not None:
@@ -635,7 +655,10 @@ def train_deepcluster(
     if device.type == "cuda":
         _enable_cuda_tf32()
         torch.backends.cudnn.benchmark = True
-    model.to(device=device, memory_format=torch.channels_last) if use_channels_last else model.to(device)
+    if use_channels_last:
+        model.to(device=device, memory_format=torch.channels_last)
+    else:
+        model.to(device)
 
     sample_count = stft_tensors.shape[0]
     max_batch = min(max(batch_size, encode_batch_size), sample_count)
