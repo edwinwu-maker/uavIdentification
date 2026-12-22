@@ -269,12 +269,26 @@ python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.c
 - `--mod-embedding-beta` 为有限非负数，默认 0，保留原 128 维输出。β > 0 时，对进入融合层的调制子带分别取跨带最大值和均值，拼成 256 维。将原融合特征和独立调制特征分别做 FP32 L2 归一化，后者乘 β，再拼成 384 维供余弦分类头与 KMeans 使用。两路均非零时，整体归一化前的 `feat_norm` 约为 `sqrt(1 + β²)`。
 - 两路为单位向量时，整体归一化后的平方距离中，独立调制项系数为 `β² / (1 + β²)`。报告和权重中的 `training_summary.mod_distance_share` 记录最终聚类特征中调制部分的方差和占总方差和的比例，即全体样本两两平方距离中该部分的实际占比。
 - 默认训练全部 16 类无人机，K=60，30 轮，每轮训练 3 个内层 epoch。训练和全量编码批量均为 64，可分别用 `--batch-size`、`--encode-batch-size` 调小。默认使用时间循环平移、零附加噪声、seed 42，CUDA 默认开启 AMP，可用 `--no-amp` 关闭。
+- 每个内轮有放回抽取 N 个样本。设样本所在簇大小为 n，`--cluster-sampling inverse`（默认）按 1/n 加权，`inverse-sqrt` 按 1/√n 加权。每个外轮汇总所有内轮的实际覆盖率、最高抽取次数和未抽到的样本数。最终簇大小及惯量以 `training_summary` 的 `final_cluster_counts` 和 `final_inertia` 为准，`final_reassignment_nmi` 比较末轮更新前与导出时的分配。
 - 已有训练或审核产物的工作目录会被拒绝。重跑时用 `--work-dir` 指定新目录。可用 `--reuse-review-dir` 复用数据指纹一致的逐样本审核，簇决定须重新确认。
 
 ```bash
 python scripts/train_stft_deepcluster.py --data-dir "$STFT_H5" --rf-channels 0 \
   --device cuda:0 --work-dir outputs/D2_D3_rf0_repeat --reuse-review-dir outputs/D2_D3_rf0
 ```
+
+CH1 AL K40 采样对照在仓库根目录分两阶段运行，可用 `PY`、`DATA_DIR`、`DEVICE` 覆盖服务器默认值。将每阶段打印的实验目录分别赋给 `SCREEN` 和 `CONFIRM`。初筛评估需要原 K40 的报告和分配 CSV，复验还需原 K30、K50、K60 的对应文件，均沿用 `outputs/CH1_AL_f512_t512_K*_ep30_seed43/` 路径。
+
+```bash
+bash scripts/run_ch1_sampling.sh screen
+"${PY:-/home/wurixin/venv-3.10/bin/python}" scripts/eval_ch1_sampling.py "$SCREEN"
+
+# seed 43 通过筛选后，追加 seed 42 和 44
+bash scripts/run_ch1_sampling.sh confirm
+"${PY:-/home/wurixin/venv-3.10/bin/python}" scripts/eval_ch1_sampling.py "$SCREEN" "$CONFIRM"
+```
+
+初筛要求前 10 轮平均覆盖率提高至少 5 个百分点、单样本最高抽取次数降低至少 50%、末 5 轮平均重分配 NMI 降幅不超过 0.02、最终最大簇占比增幅不超过 3 个百分点。复验分别比较全体样本、原四组中所属簇的最大机型占比均低于 30% 的样本及其余样本的跨种子 ARI。该分组仅用于稳定性分析，仍需检查审核图。
 
 在服务器仓库根目录执行 `bash scripts/run_round6.sh` 可后台串行运行 ch0 的五组实验。默认使用 `/home/wurixin/venv-3.10/bin/python` 和 `/mnt/ssd/wurixin/DroneRFa_stft`，可通过环境变量 `PY` 和 `DATA_DIR` 指定其他路径。固定 K=60、噪声 0.010、τ=0.15、seed=43，沿用 M 的其他训练参数。按 (Top-K, α) 依次执行 X (2, 0)、Y (4, 0)、Z (1, 0.5)、AA (1, 1)、AB (2, 0.5)。在新建的 `outputs/D2_D3_v1_ch0_f512_t512_ep30_round6_时间戳/` 查看 `all.log`、`summary.txt` 和各组的 `train.log`，全部成功后标记 `DONE`，有失败则标记 `FAILED`。
 

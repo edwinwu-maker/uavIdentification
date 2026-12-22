@@ -1,6 +1,7 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_sqrt --n-clusters 40 --cluster-sampling inverse-sqrt --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/p0 --augment-noise-std-range 0 0.05 --augment-time-mask-prob 0.7 --augment-time-mask-width 24 64 --label-smoothing 0.1 --warmup-epochs 5
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 1 --device cuda:0
@@ -19,6 +20,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+import numpy as np
 import torch
 
 from src.cleaning.clustering import (
@@ -68,6 +70,8 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--epochs", type=int, default=30)
     train.add_argument("--inner-epochs", type=int, default=3, help="Training epochs per clustering round")
     train.add_argument("--n-clusters", type=int, default=60)
+    train.add_argument("--cluster-sampling", choices=("inverse", "inverse-sqrt"), default="inverse",
+                       help="Sample weights by cluster size n: 1/n (default) or 1/sqrt(n)")
     train.add_argument("--learning-rate", type=float, default=1e-4)
     train.add_argument("--head-lr-scale", type=float, default=5.0, help="Cosine head LR multiplier")
     train.add_argument("--cosine-scale", type=float, default=10.0, help="Cosine classifier logit scale")
@@ -183,13 +187,15 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
         augment_time_roll=args.augment_time_roll, augment_noise_std=args.augment_noise_std,
         augment_noise_std_range=args.augment_noise_std_range, augment_time_mask_prob=args.augment_time_mask_prob,
         augment_time_mask_width=args.augment_time_mask_width, label_smoothing=args.label_smoothing,
-        warmup_epochs=args.warmup_epochs,
+        warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
         use_amp=args.amp, seed=args.seed, logger=logger,
     )
 
 
-def _training_summary(result: DeepClusterResult, epochs: int) -> dict[str, int | float]:
+def _training_summary(result: DeepClusterResult, epochs: int) -> dict[str, int | float | list[int]]:
     model = result.model
+    # 导出使用最后一次参数更新后重新拟合的簇，history 记录的是更新前的簇。
+    final_counts = np.bincount(result.assignments, minlength=result.kmeans.n_clusters)
     # 各维方差之和与全体样本两两平方距离之和成正比，无需构建距离矩阵。
     mod_distance_share = 0.0
     if model.mod_embedding_dim:
@@ -199,6 +205,10 @@ def _training_summary(result: DeepClusterResult, epochs: int) -> dict[str, int |
         "epochs_requested": epochs,
         "epochs_completed": len(result.history),
         "final_initial_nmi": result.final_initial_nmi,
+        "final_reassignment_nmi": result.final_reassignment_nmi,
+        "final_cluster_counts": final_counts.tolist(),
+        "final_inertia": float(result.kmeans.inertia_),
+        "final_largest_cluster_fraction": float(final_counts.max() / len(result.assignments)),
         "mod_distance_share": mod_distance_share,
     }
 

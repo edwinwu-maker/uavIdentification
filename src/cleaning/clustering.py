@@ -30,6 +30,7 @@ class DeepClusterResult:
     distances: np.ndarray
     history: list[dict]
     final_initial_nmi: float
+    final_reassignment_nmi: float
 
 
 def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | None:
@@ -431,6 +432,7 @@ def _train_deepcluster_epoch(
     epoch_seed: int,
     latent_dim: int | None = None,
     inner_epochs: int = 3,
+    cluster_sampling: str = "inverse",
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
@@ -443,10 +445,15 @@ def _train_deepcluster_epoch(
     use_channels_last: bool = False,
     mod_spectra: torch.Tensor | None = None,
     staging: _PinnedStagingQueue | None = None,
-) -> tuple[float, float, float, float]:
-    """返回首末内轮损失，以及末内轮按实际采样统计的硬 CE 和伪标签准确率。"""
+) -> tuple[float, float, float, float, torch.Tensor]:
+    """返回首末内轮损失、末内轮硬 CE 和伪标签准确率，以及各样本在全部内轮的抽取次数。"""
     sample_count = stft_tensors.shape[0]
-    sample_weights = torch.from_numpy(1.0 / cluster_counts[assignments])
+    sample_sizes = cluster_counts[assignments]
+    if cluster_sampling == "inverse-sqrt":
+        # 降低极小簇的重复抽取次数，同时保留对小簇的偏重。
+        sample_sizes = np.sqrt(sample_sizes)
+    sample_weights = torch.from_numpy(1.0 / sample_sizes)
+    draw_counts = torch.zeros(sample_count, dtype=torch.long, device="cpu")
     targets = torch.from_numpy(assignments).to(device=device, dtype=torch.long)
 
     dim = model.latent_dim if latent_dim is None else latent_dim
@@ -477,6 +484,7 @@ def _train_deepcluster_epoch(
         mask_gen = _make_device_generator(device, aug_seed + 1000) if augment_time_mask_prob else None
         sigma_gen = _make_device_generator(device, aug_seed + 2000) if augment_noise_std_range else None
         sampled_indices = torch.multinomial(sample_weights, sample_count, replacement=True, generator=sampling_gen)
+        draw_counts += torch.bincount(sampled_indices, minlength=sample_count)
         # 整轮采样下标仅约数十 KiB，一次性拷到 GPU 预索引标签，消除每 batch 的非锁页同步拷贝。
         sampled_indices_gpu = sampled_indices.to(device=device, dtype=torch.long)
         epoch_targets = targets[sampled_indices_gpu]
@@ -552,7 +560,7 @@ def _train_deepcluster_epoch(
         if not np.isfinite(mean_loss):
             raise ValueError("DeepCluster training produced non-finite loss")
         inner_losses.append(mean_loss)
-    return inner_losses[0], inner_losses[-1], (hard_sum / sample_count).item(), correct.item() / sample_count
+    return inner_losses[0], inner_losses[-1], (hard_sum / sample_count).item(), correct.item() / sample_count, draw_counts
 
 
 def validate_training_schedule(
@@ -618,6 +626,7 @@ def train_deepcluster(
     n_clusters: int = 60,
     learning_rate: float = 1e-4,
     inner_epochs: int = 3,
+    cluster_sampling: str = "inverse",
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
@@ -634,6 +643,8 @@ def train_deepcluster(
     """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
+    if cluster_sampling not in ("inverse", "inverse-sqrt"):
+        raise ValueError(f"Unknown cluster_sampling: {cluster_sampling}")
     validate_training_schedule(
         batch_size=batch_size, encode_batch_size=encode_batch_size, epochs=epochs,
         inner_epochs=inner_epochs, n_clusters=n_clusters, learning_rate=learning_rate,
@@ -647,8 +658,8 @@ def train_deepcluster(
     amp_dtype = _resolve_amp_dtype(device, use_amp)
     if logger is not None:
         logger.info(
-            "DeepCluster batch_size=%d, encode_batch_size=%d, amp_dtype=%s",
-            batch_size, encode_batch_size, amp_dtype,
+            "DeepCluster batch_size=%d, encode_batch_size=%d, amp_dtype=%s, cluster_sampling=%s",
+            batch_size, encode_batch_size, amp_dtype, cluster_sampling,
         )
     # 实测 cuDNN 在单通道轻量 CNN 上仅 bfloat16 受益于 channels_last；fp32/fp16 会退化。
     use_channels_last = device.type == "cuda" and amp_dtype == torch.bfloat16
@@ -725,7 +736,8 @@ def train_deepcluster(
 
             train_kwargs = dict(
                 batch_size=batch_size, learning_rate=epoch_lr, epoch=epoch, epoch_seed=seed + epoch,
-                inner_epochs=inner_epochs, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
+                inner_epochs=inner_epochs, cluster_sampling=cluster_sampling,
+                head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
                 augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
                 augment_noise_std_range=augment_noise_std_range, augment_time_mask_prob=augment_time_mask_prob,
                 augment_time_mask_width=augment_time_mask_width, label_smoothing=label_smoothing, **runtime_kwargs,
@@ -743,7 +755,8 @@ def train_deepcluster(
                 metrics = _train_deepcluster_epoch(
                     exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer, **train_kwargs,
                 )
-            inner_loss_start, epoch_loss, hard_ce, accuracy = metrics
+            inner_loss_start, epoch_loss, hard_ce, accuracy, draw_counts = metrics
+            seen_count = torch.count_nonzero(draw_counts).item()
 
             epoch_metrics = {
                 "epoch": epoch,
@@ -759,7 +772,11 @@ def train_deepcluster(
                 "inner_loss_end": epoch_loss,
                 "inertia": float(kmeans.inertia_),
                 "cluster_counts": cluster_counts.tolist(),
+                "min_cluster_size": int(cluster_counts.min()),
                 "largest_cluster_fraction": float(cluster_counts.max() / sample_count),
+                "sampling_coverage": seen_count / sample_count,
+                "max_sample_draws": draw_counts.max().item(),
+                "unseen_sample_count": sample_count - seen_count,
                 "feature_std_mean": float(embeddings.std(axis=0).mean()),
                 "feature_norm_mean": float(np.linalg.norm(embeddings, axis=1).mean()),
                 "reassignment_nmi": None if previous_assignments is None else float(
@@ -771,11 +788,14 @@ def train_deepcluster(
             if logger is not None:
                 logger.info(
                     "DeepCluster epoch %d | loss: %.6f -> %.6f | largest_cluster: %.3f | feat_norm: %.3f | NMI: %s"
-                    " | hard_ce: %.6f | acc: %.4f | initial_NMI: %.4f | encoder_lr: %g | head_lr: %g",
+                    " | hard_ce: %.6f | acc: %.4f | initial_NMI: %.4f | encoder_lr: %g | head_lr: %g"
+                    " | sampling_coverage: %.4f | max_sample_draws: %d | unseen_sample_count: %d | min_cluster_size: %d",
                     epoch, inner_loss_start, epoch_loss,
                     epoch_metrics["largest_cluster_fraction"], epoch_metrics["feature_norm_mean"],
                     epoch_metrics["reassignment_nmi"], hard_ce, accuracy, epoch_metrics["initial_nmi"],
                     epoch_lr, epoch_metrics["head_lr"],
+                    epoch_metrics["sampling_coverage"], epoch_metrics["max_sample_draws"],
+                    epoch_metrics["unseen_sample_count"], epoch_metrics["min_cluster_size"],
                 )
 
         # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
@@ -791,4 +811,7 @@ def train_deepcluster(
         model.to(memory_format=torch.contiguous_format)
     model.zero_grad(set_to_none=True)
     final_initial_nmi = float(normalized_mutual_info_score(initial_assignments, assignments))
-    return DeepClusterResult(model, kmeans, embeddings, features, assignments, distances, history, final_initial_nmi)
+    final_reassignment_nmi = float(normalized_mutual_info_score(previous_assignments, assignments))
+    return DeepClusterResult(
+        model, kmeans, embeddings, features, assignments, distances, history, final_initial_nmi, final_reassignment_nmi,
+    )
