@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from functools import partial
 from dataclasses import dataclass
 import importlib.util
 from logging import Logger
@@ -292,6 +293,46 @@ def _extract_embeddings(
             with autocast_ctx:
                 embeddings[start:end] = model(inputs, mod_spectrum=mod_batch).to(dtype=torch.float32)
     return embeddings.cpu().numpy()
+
+
+def compute_mod_distance_share(
+    features: np.ndarray,
+    fused_embedding_dim: int,
+    mod_embedding_dim: int,
+) -> float:
+    """计算调制分支在 L2 特征总方差（等价两两平方距离）中的占比。"""
+    if mod_embedding_dim <= 0:
+        return 0.0
+    variance = features.var(axis=0, dtype=np.float64)
+    total = float(variance.sum())
+    if total <= 0.0:
+        return 0.0
+    return float(variance[fused_embedding_dim:].sum() / total)
+
+
+@contextmanager
+def stft_embedding_encoder(
+    model: nn.Module, *, device: torch.device, batch_size: int, use_amp: bool,
+):
+    """多个输入块共用编码配置，只在进入和退出时调整模型内存格式。"""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    amp_dtype = _resolve_amp_dtype(device, use_amp)
+    use_channels_last = device.type == "cuda" and amp_dtype == torch.bfloat16
+    if use_channels_last:
+        model.to(device=device, memory_format=torch.channels_last)
+    else:
+        model.to(device)
+    try:
+        yield partial(
+            _extract_embeddings, model, batch_size=batch_size, device=device,
+            amp_dtype=amp_dtype, use_channels_last=use_channels_last,
+        )
+    finally:
+        if use_channels_last:
+            model.to(memory_format=torch.contiguous_format)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
 
 def _validate_embeddings(embeddings: np.ndarray) -> np.ndarray:
@@ -758,6 +799,9 @@ def train_deepcluster(
             inner_loss_start, epoch_loss, hard_ce, accuracy, draw_counts = metrics
             seen_count = torch.count_nonzero(draw_counts).item()
 
+            mod_dim = int(getattr(model, "mod_embedding_dim", 0))
+            fused_dim = int(getattr(model, "fused_embedding_dim", 0))
+            mod_distance_share = compute_mod_distance_share(features, fused_dim, mod_dim)
             epoch_metrics = {
                 "epoch": epoch,
                 "loss": epoch_loss,
@@ -779,6 +823,7 @@ def train_deepcluster(
                 "unseen_sample_count": sample_count - seen_count,
                 "feature_std_mean": float(embeddings.std(axis=0).mean()),
                 "feature_norm_mean": float(np.linalg.norm(embeddings, axis=1).mean()),
+                "mod_distance_share": mod_distance_share,
                 "reassignment_nmi": None if previous_assignments is None else float(
                     normalized_mutual_info_score(previous_assignments, assignments)
                 ),
@@ -786,16 +831,18 @@ def train_deepcluster(
             history.append(epoch_metrics)
             previous_assignments = assignments
             if logger is not None:
+                mod_suffix = f" | mod_share: {mod_distance_share:.4f}" if mod_dim > 0 else ""
                 logger.info(
                     "DeepCluster epoch %d | loss: %.6f -> %.6f | largest_cluster: %.3f | feat_norm: %.3f | NMI: %s"
                     " | hard_ce: %.6f | acc: %.4f | initial_NMI: %.4f | encoder_lr: %g | head_lr: %g"
-                    " | sampling_coverage: %.4f | max_sample_draws: %d | unseen_sample_count: %d | min_cluster_size: %d",
+                    " | sampling_coverage: %.4f | max_sample_draws: %d | unseen_sample_count: %d | min_cluster_size: %d%s",
                     epoch, inner_loss_start, epoch_loss,
                     epoch_metrics["largest_cluster_fraction"], epoch_metrics["feature_norm_mean"],
                     epoch_metrics["reassignment_nmi"], hard_ce, accuracy, epoch_metrics["initial_nmi"],
                     epoch_lr, epoch_metrics["head_lr"],
                     epoch_metrics["sampling_coverage"], epoch_metrics["max_sample_draws"],
                     epoch_metrics["unseen_sample_count"], epoch_metrics["min_cluster_size"],
+                    mod_suffix,
                 )
 
         # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。

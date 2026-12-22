@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
     from logging import Logger
 
     from src.data.h5_index import H5Sample
-    from src.cleaning.clustering import DeepClusterResult
 
 PREPROCESSING = {"input_size": 256, "clip_range": [-5.0, 5.0], "scale_divisor": 5.0}
 SHEET_ROLES = ClusterReviewSheetPlotter.ROLES
@@ -199,19 +199,31 @@ def _quantize_and_save_single_review(
     return idx, (int(raw_stft.shape[0]), int(raw_stft.shape[1]))
 
 
+@dataclass
+class ReviewResult:
+    """审核使用全量结果，含未参与 KMeans 拟合的人工排除簇。"""
+
+    features: np.ndarray
+    assignments: np.ndarray
+    distances: np.ndarray
+
+
 def write_deepcluster_review(
     work_dir: str | Path,
     samples: Sequence[H5Sample],
-    result: DeepClusterResult,
+    result: ReviewResult,
     *,
     fingerprint: str,
     seed: int = 42,
     reuse_review_dir: str | Path | None = None,
+    previous_samples: list[dict[str, str]] | None = None,
+    preset_cluster_reviews: Mapping[int, Mapping[str, str]] | None = None,
 ) -> dict[str, object]:
-    """生成簇与样本开发复核材料，复用逐样本审核并重置整簇处置确认。"""
+    """生成簇与样本开发复核材料，复用逐样本审核并重置整簇处置确认（可为指定簇预填处置）。"""
     work_dir = Path(work_dir)
     review_dir = Path(reuse_review_dir).expanduser() if reuse_review_dir is not None else work_dir
-    previous_samples = _load_previous_reviews(review_dir, fingerprint, required=reuse_review_dir is not None)
+    if previous_samples is None:
+        previous_samples = _load_previous_reviews(review_dir, fingerprint, required=reuse_review_dir is not None)
 
     identities = {source_identity_to_key(stft_sample_to_identity(s)): i for i, s in enumerate(samples)}
     old_samples = {source_identity_to_key(row): row for row in previous_samples}
@@ -347,18 +359,19 @@ def write_deepcluster_review(
         while pending_extra:
             pending_extra.popleft().result()
 
-    clusters = [
-        {
+    presets = preset_cluster_reviews or {}
+    clusters = []
+    for cid in sorted(counts):
+        preset = presets.get(cid, {})
+        clusters.append({
             "cluster_id": cid,
             "cluster_size": counts[cid],
             "sheet_path": sheet_paths[cid],
-            "decision": "quarantine",
-            "confirmed": "false",
-            "mixed": "false",
-            "review_note": "",
-        }
-        for cid in sorted(counts)
-    ]
+            "decision": preset.get("decision", "quarantine"),
+            "confirmed": preset.get("confirmed", "false"),
+            "mixed": preset.get("mixed", "false"),
+            "review_note": preset.get("review_note", ""),
+        })
     write_csv(work_dir / "deepcluster_assignments.csv", assignments, assignments[0])
     write_csv(work_dir / "cluster_review.csv", clusters, clusters[0])
     write_csv(work_dir / "sample_review.csv", development_rows, (*review_fields, "confirmed"))

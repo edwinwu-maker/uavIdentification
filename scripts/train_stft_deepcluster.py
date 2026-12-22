@@ -7,11 +7,13 @@ Usage:
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 1 --device cuda:0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_new --reuse-review-dir outputs/D2_D3_rf0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_al --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
+  python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_stage2_K30 --exclude-drop-work-dir outputs/CH0_AL_f512_t512_K60_ep30_seed43 --retain-drop-boundary-ratio 0.03 --n-clusters 30 --warmup-epochs 2 --label-smoothing 0 --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import math
 import sys
 import time
@@ -25,12 +27,23 @@ import torch
 
 from src.cleaning.clustering import (
     DeepClusterResult,
+    compute_mod_distance_share,
+    stft_embedding_encoder,
     train_deepcluster,
     validate_training_options,
     validate_training_schedule,
 )
 from src.cleaning.dataset import preload_pooled_stft, scan_clean_stft_h5
-from src.cleaning.review import compute_dataset_fingerprint, validate_review_fingerprint, write_deepcluster_review
+from src.cleaning.export import resolve_deepcluster_decisions
+from src.cleaning.review import (
+    ReviewResult,
+    compute_dataset_fingerprint,
+    source_identity_to_key,
+    stft_sample_to_identity,
+    validate_review_fingerprint,
+    validate_sample_review_row,
+    write_deepcluster_review,
+)
 from src.cleaning.visualization import write_deepcluster_tsne
 from src.data.h5_index import H5Sample
 from src.data.labels import UAV_LABELS
@@ -50,6 +63,10 @@ def _build_parser() -> argparse.ArgumentParser:
                       help="Select exactly one RF channel per run")
     data.add_argument("--reuse-review-dir", type=Path, default=None,
                       help="Reuse sample reviews from an identical dataset")
+    data.add_argument("--exclude-drop-work-dir", type=Path, default=None,
+                      help="Inherit Stage-1 reviews and exclude confirmed drop clusters and all confirmed other samples")
+    data.add_argument("--retain-drop-boundary-ratio", type=float, default=0.03,
+                      help="Keep the farthest fraction [0, 1) per drop cluster after confirmed sample overrides (default: 0.03)")
 
     model = parser.add_argument_group("Model")
     model.add_argument("--mod-tau", type=float, default=0.15,
@@ -132,6 +149,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--periodicity-alpha must be finite and non-negative")
     if not math.isfinite(args.mod_embedding_beta) or args.mod_embedding_beta < 0:
         parser.error("--mod-embedding-beta must be finite and non-negative")
+    if not math.isfinite(args.retain_drop_boundary_ratio) or not 0.0 <= args.retain_drop_boundary_ratio < 1.0:
+        parser.error("--retain-drop-boundary-ratio must be finite and in [0, 1)")
     if args.work_dir is None:
         args.work_dir = f"outputs/D2_D3_rf{args.rf_channels[0]}"
     return args
@@ -192,21 +211,195 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
     )
 
 
-def _training_summary(result: DeepClusterResult, epochs: int) -> dict[str, int | float | list[int]]:
+def _merge_sample_reviews(
+    stage1: list[dict[str, str]], extra: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """按来源身份合并；确认优先，未确认时优先使用显式复用目录的非空标签。"""
+    merged = {}
+    for rows in (stage1, extra):
+        seen = set()
+        for row in rows:
+            key = source_identity_to_key(row)
+            if key in seen:
+                raise ValueError(f"Duplicate sample review: {key}")
+            seen.add(key)
+            label, confirmed = validate_sample_review_row(row)
+            if key in merged:
+                old_label, old_confirmed = validate_sample_review_row(merged[key])
+                if confirmed and old_confirmed and label != old_label:
+                    raise ValueError(f"Conflicting confirmed sample reviews: {key}")
+                if old_confirmed or not label:
+                    continue
+            merged[key] = row
+    return list(merged.values())
+
+
+def _resolve_stage2_split(
+    exclude_dir: Path,
+    samples: list[H5Sample],
+    fingerprint: str,
+    *,
+    retain_ratio: float,
+    n_clusters: int,
+    reuse_review_dir: Path | None = None,
+) -> tuple[list[int], list[int], dict[str, object], list[dict[str, str]]]:
+    """按 Stage 1 已确认 drop 簇划分 Stage 2 训练子集，每簇保留外缘 Top ratio 作为防漏删安全带。"""
+    validate_review_fingerprint(exclude_dir, fingerprint, required=True)
+    assignments_path = exclude_dir / "deepcluster_assignments.csv"
+    cluster_review_path = exclude_dir / "cluster_review.csv"
+    for required_path in (assignments_path, cluster_review_path):
+        if not required_path.is_file():
+            raise FileNotFoundError(f"Missing Stage-1 review artifact: {required_path}")
+
+    assignment_rows = read_csv_records(assignments_path)
+    cluster_review_rows = read_csv_records(cluster_review_path)
+    sample_review_rows = read_csv_records(exclude_dir / "sample_review.csv")
+    decisions = resolve_deepcluster_decisions(assignment_rows, cluster_review_rows, sample_review_rows)
+
+    identities = {source_identity_to_key(stft_sample_to_identity(sample)): idx for idx, sample in enumerate(samples)}
+    if len(decisions) != len(samples):
+        raise ValueError("Stage-1 assignments count does not match current sample count")
+
+    # 其他运行的簇号可能不同，按样本身份复用，训练和审核使用同一份快照。
+    extra = []
+    if reuse_review_dir is not None and reuse_review_dir.expanduser().resolve() != exclude_dir.resolve():
+        extra = read_csv_records(reuse_review_dir.expanduser() / "sample_review.csv")
+    reviews = _merge_sample_reviews(sample_review_rows, extra)
+    overrides = {}
+    for review in reviews:
+        key = source_identity_to_key(review)
+        if key not in identities:
+            raise ValueError(f"Unknown sample review identity: {key}")
+        label, confirmed = validate_sample_review_row(review)
+        if confirmed:
+            overrides[key] = label
+
+    excluded_set: set[int] = set()
+    drop_by_cluster: dict[int, list[tuple[float, int]]] = defaultdict(list)
+    for row in decisions:
+        key = source_identity_to_key(row)
+        idx = identities.get(key)
+        if idx is None:
+            raise ValueError(f"Stage-1 sample identity missing from current dataset: {key}")
+        distance = float(row["centroid_distance"])
+        if not math.isfinite(distance) or distance < 0:
+            raise ValueError(f"Invalid centroid_distance for sample {idx}")
+        if key in overrides:
+            if overrides[key] == "other":
+                excluded_set.add(idx)
+        elif row["decision"] == "drop":
+            drop_by_cluster[int(row["cluster_id"])].append((distance, idx))
+
+    forced_count = len(excluded_set)
+    cluster_stats = []
+    boundary_retained = 0
+    for cid in sorted(drop_by_cluster):
+        group = drop_by_cluster[cid]
+        # 按距底噪质心从远到近排序，同距离按原下标稳定打破平局。
+        group.sort(key=lambda item: (-item[0], item[1]))
+        keep_n = min(len(group), math.ceil(len(group) * retain_ratio)) if retain_ratio > 0.0 else 0
+        cluster_stats.append({
+            "cluster_id": cid, "candidate_count": len(group),
+            "boundary_retained_count": keep_n, "excluded_count": len(group) - keep_n,
+        })
+        boundary_retained += keep_n
+        for _, idx in group[keep_n:]:
+            excluded_set.add(idx)
+
+    if not excluded_set:
+        raise ValueError(
+            f"No Stage-1 samples excluded from {exclude_dir}; confirm at least one drop cluster "
+            "or reduce --retain-drop-boundary-ratio"
+        )
+
+    active_indices = [idx for idx in range(len(samples)) if idx not in excluded_set]
+    excluded_indices = sorted(excluded_set)
+    if len(active_indices) < n_clusters:
+        raise ValueError(
+            f"Stage-2 active sample count ({len(active_indices)}) is smaller than --n-clusters ({n_clusters})"
+        )
+
+    meta: dict[str, object] = {
+        "source_work_dir": str(exclude_dir),
+        "retain_drop_boundary_ratio": retain_ratio,
+        "total_sample_count": len(samples),
+        "train_sample_count": len(active_indices),
+        "boundary_retained_count": boundary_retained,
+        "excluded_sample_count": len(excluded_indices),
+        "stage1_drop_clusters": sorted(drop_by_cluster),
+        "confirmed_other_count": forced_count,
+        "confirmed_video_count": sum(label == "video" for label in overrides.values()),
+        "confirmed_uncertain_count": sum(label == "uncertain" for label in overrides.values()),
+        "drop_cluster_stats": cluster_stats,
+        "train_cluster_count": n_clusters,
+        "output_cluster_count": n_clusters + 1,
+        "excluded_cluster_id": n_clusters,
+    }
+    logger.info(
+        "Stage-2 filtering from %s | total=%d | train=%d (boundary_retained=%d) | excluded=%d (forced other=%d) | %d drop clusters (ratio=%g)",
+        exclude_dir, len(samples), len(active_indices), boundary_retained,
+        len(excluded_indices), forced_count, len(drop_by_cluster), retain_ratio,
+    )
+    return active_indices, excluded_indices, meta, reviews
+
+
+_EXCLUDED_CHUNK_SIZE = 512
+
+
+def _merge_excluded_samples(
+    args: argparse.Namespace,
+    samples: list[H5Sample],
+    result: DeepClusterResult,
+    active_indices: list[int],
+    excluded_indices: list[int],
+    device: torch.device,
+) -> tuple[ReviewResult, np.ndarray]:
+    """用训练好的 Stage 2 编码器补提被排除底噪样本特征，并合并回 0..N-1 全量结果以兼容下游审核与导出。"""
+    total = len(samples)
+    full_features = np.empty((total, result.features.shape[1]), dtype=result.features.dtype)
+    full_features[active_indices] = result.features
+    with stft_embedding_encoder(
+        result.model, device=device, batch_size=args.encode_batch_size, use_amp=args.amp,
+    ) as encode:
+        for start in range(0, len(excluded_indices), _EXCLUDED_CHUNK_SIZE):
+            indices = excluded_indices[start:start + _EXCLUDED_CHUNK_SIZE]
+            # 每块仅读取一次，避免为小块重复创建进程池。
+            inputs = preload_pooled_stft(
+                [samples[i] for i in indices], output_size=StftCNN.input_size, num_workers=1,
+            )
+            embeddings = encode(inputs)
+            del inputs
+            norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+            if not np.isfinite(norms).all() or np.any(norms <= 1e-12):
+                raise ValueError("Stage-2 model produced non-finite or zero-norm features on excluded samples")
+            full_features[indices] = embeddings / norms
+
+    # 最后一行仅用于审核距离，不能参与 KMeans 预测。
+    excluded_features = full_features[excluded_indices]
+    excluded_center = excluded_features.mean(axis=0, dtype=np.float64).astype(np.float32)
+    assignments = np.full(total, args.n_clusters, dtype=np.int64)
+    assignments[active_indices] = result.assignments
+    distances = np.empty(total, dtype=np.float64)
+    distances[active_indices] = result.distances
+    distances[excluded_indices] = np.linalg.norm(excluded_features - excluded_center, axis=1)
+    centers = np.vstack([result.kmeans.cluster_centers_, excluded_center])
+    return ReviewResult(full_features, assignments, distances), centers
+
+
+def _training_summary(result: DeepClusterResult, epochs: int) -> dict[str, object]:
     model = result.model
     # 导出使用最后一次参数更新后重新拟合的簇，history 记录的是更新前的簇。
     final_counts = np.bincount(result.assignments, minlength=result.kmeans.n_clusters)
-    # 各维方差之和与全体样本两两平方距离之和成正比，无需构建距离矩阵。
-    mod_distance_share = 0.0
-    if model.mod_embedding_dim:
-        variance = result.features.var(axis=0, dtype="float64")
-        mod_distance_share = float(variance[model.fused_embedding_dim:].sum() / variance.sum())
+    mod_distance_share = compute_mod_distance_share(
+        result.features, model.fused_embedding_dim, model.mod_embedding_dim,
+    )
     return {
         "epochs_requested": epochs,
         "epochs_completed": len(result.history),
         "final_initial_nmi": result.final_initial_nmi,
         "final_reassignment_nmi": result.final_reassignment_nmi,
         "final_cluster_counts": final_counts.tolist(),
+        "final_min_cluster_size": int(final_counts.min()),
         "final_inertia": float(result.kmeans.inertia_),
         "final_largest_cluster_fraction": float(final_counts.max() / len(result.assignments)),
         "mod_distance_share": mod_distance_share,
@@ -229,18 +422,40 @@ def _save_results(
     args: argparse.Namespace,
     work_dir: Path,
     samples: list[H5Sample],
-    result: DeepClusterResult,
+    train_result: DeepClusterResult,
+    output_result: ReviewResult,
+    cluster_centers: np.ndarray,
     fingerprint: str,
     fingerprint_payload: dict[str, object],
+    stage2_meta: dict[str, object] | None = None,
+    previous_samples: list[dict[str, str]] | None = None,
 ) -> None:
     # 训练期间目录可能已被其他任务写入，落盘前再次检查。
     _check_work_dir(work_dir)
-    logger.info("Writing new clustering results with unconfirmed cluster decisions")
+    preset_cluster_reviews: dict[int, dict[str, str]] | None = None
+    if stage2_meta is not None:
+        excluded_cid = int(stage2_meta["excluded_cluster_id"])
+        source_name = Path(str(stage2_meta["source_work_dir"])).name
+        preset_cluster_reviews = {
+            excluded_cid: {
+                "decision": "drop",
+                "confirmed": "true",
+                "mixed": "false",
+                "review_note": f"stage1_excluded_drop:{source_name}",
+            }
+        }
+        logger.info("Writing Stage-2 clustering results (cluster %d pre-marked drop from %s)", excluded_cid, source_name)
+    else:
+        logger.info("Writing new clustering results with unconfirmed cluster decisions")
     review = write_deepcluster_review(
-        work_dir, samples, result, fingerprint=fingerprint, seed=args.seed, reuse_review_dir=args.reuse_review_dir
+        work_dir, samples, output_result, fingerprint=fingerprint, seed=args.seed,
+        reuse_review_dir=args.reuse_review_dir, previous_samples=previous_samples,
+        preset_cluster_reviews=preset_cluster_reviews,
     )
-    architecture = _architecture(result.model)
-    summary = _training_summary(result, args.epochs)
+    architecture = _architecture(train_result.model)
+    summary = _training_summary(train_result, args.epochs)
+    if stage2_meta is not None:
+        summary["stage2_filtering"] = stage2_meta
     metadata = {
         **architecture, "model_variant": "d2_d3_v1", "in_channels": 1,
         "model_type": "stft_light_cnn", "algorithm": "deepcluster_v1", "feature_transform": "l2",
@@ -249,27 +464,35 @@ def _save_results(
         "fingerprint_payload": fingerprint_payload,
         "parameters": vars(args) | architecture | {
             "reuse_review_dir": str(args.reuse_review_dir) if args.reuse_review_dir else None,
+            "exclude_drop_work_dir": str(args.exclude_drop_work_dir) if args.exclude_drop_work_dir else None,
         },
         "training_summary": summary,
     }
-    logger.info("Final mod_distance_share=%.6f", summary["mod_distance_share"])
-    logger.info("DeepCluster completed %d/%d epochs", len(result.history), args.epochs)
+    logger.info(
+        "Final refit | largest_cluster: %.3f | min_cluster_size: %d | final_NMI: %.4f | inertia: %.2f | mod_distance_share: %.6f",
+        summary["final_largest_cluster_fraction"],
+        summary["final_min_cluster_size"],
+        summary["final_reassignment_nmi"],
+        summary["final_inertia"],
+        summary["mod_distance_share"],
+    )
+    logger.info("DeepCluster completed %d/%d epochs", len(train_result.history), args.epochs)
 
     torch.save({
         **metadata,
         "colormap": None,
-        "model_state_dict": result.model.state_dict(),
+        "model_state_dict": train_result.model.state_dict(),
         "clip_range": (-5.0, 5.0), "scale_divisor": 5.0,
-        "cluster_centers": torch.from_numpy(result.kmeans.cluster_centers_),
+        "cluster_centers": torch.from_numpy(cluster_centers),
     }, work_dir / "deepcluster.pt")
 
     tsne = write_deepcluster_tsne(
-        work_dir, result.features, read_csv_records(work_dir / "deepcluster_assignments.csv"), seed=args.seed
+        work_dir, output_result.features, read_csv_records(work_dir / "deepcluster_assignments.csv"), seed=args.seed
     )
     write_json(work_dir / "training_report.json", {
         "analysis_mode": "deepcluster", **metadata,
         "sample_count": len(samples),
-        "history": result.history, "review": review, "tsne": tsne,
+        "history": train_result.history, "review": review, "tsne": tsne,
     })
     logger.info("DeepCluster checkpoint and review materials saved to %s", work_dir)
 
@@ -286,10 +509,34 @@ def main(argv: list[str] | None = None) -> None:
     fingerprint, fingerprint_payload = compute_dataset_fingerprint(samples, logger, input_size=StftCNN.input_size)
     if args.reuse_review_dir is not None:
         validate_review_fingerprint(args.reuse_review_dir.expanduser(), fingerprint)
-    work_dir.mkdir(parents=True, exist_ok=True)
 
-    result = _train(args, samples, device)
-    _save_results(args, work_dir, samples, result, fingerprint, fingerprint_payload)
+    active_indices: list[int] | None = None
+    excluded_indices: list[int] | None = None
+    stage2_meta: dict[str, object] | None = None
+    previous_samples = None
+    if args.exclude_drop_work_dir is not None:
+        active_indices, excluded_indices, stage2_meta, previous_samples = _resolve_stage2_split(
+            args.exclude_drop_work_dir.expanduser(),
+            samples,
+            fingerprint,
+            retain_ratio=args.retain_drop_boundary_ratio,
+            n_clusters=args.n_clusters, reuse_review_dir=args.reuse_review_dir,
+        )
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    train_samples = samples if active_indices is None else [samples[idx] for idx in active_indices]
+    train_result = _train(args, train_samples, device)
+    if active_indices is not None and excluded_indices is not None:
+        output_result, cluster_centers = _merge_excluded_samples(
+            args, samples, train_result, active_indices, excluded_indices, device,
+        )
+    else:
+        output_result = ReviewResult(train_result.features, train_result.assignments, train_result.distances)
+        cluster_centers = train_result.kmeans.cluster_centers_
+    _save_results(
+        args, work_dir, samples, train_result, output_result, cluster_centers,
+        fingerprint, fingerprint_payload, stage2_meta=stage2_meta, previous_samples=previous_samples,
+    )
 
 
 if __name__ == "__main__":
