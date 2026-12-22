@@ -8,12 +8,14 @@ Usage:
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_new --reuse-review-dir outputs/D2_D3_rf0
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_al --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_stage2_K30 --exclude-drop-work-dir outputs/CH0_AL_f512_t512_K60_ep30_seed43 --retain-drop-boundary-ratio 0.03 --n-clusters 30 --warmup-epochs 2 --label-smoothing 0 --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
+  python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/CH1_AL_stage2_mixed_K15_ep30_seed43 --exclude-drop-work-dir outputs/CH1_AL_f512_t512_K40_ep30_seed43 --stage2-mode mixed-only --n-clusters 15 --cluster-sampling inverse-sqrt --warmup-epochs 2 --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import dataclass
 import math
 import sys
 import time
@@ -35,6 +37,7 @@ from src.cleaning.clustering import (
 )
 from src.cleaning.dataset import preload_pooled_stft, scan_clean_stft_h5
 from src.cleaning.export import resolve_deepcluster_decisions
+from src.cleaning.manifest import parse_review_boolean
 from src.cleaning.review import (
     ReviewResult,
     compute_dataset_fingerprint,
@@ -64,9 +67,11 @@ def _build_parser() -> argparse.ArgumentParser:
     data.add_argument("--reuse-review-dir", type=Path, default=None,
                       help="Reuse sample reviews from an identical dataset")
     data.add_argument("--exclude-drop-work-dir", type=Path, default=None,
-                      help="Inherit Stage-1 reviews and exclude confirmed drop clusters and all confirmed other samples")
-    data.add_argument("--retain-drop-boundary-ratio", type=float, default=0.03,
-                      help="Keep the farthest fraction [0, 1) per drop cluster after confirmed sample overrides (default: 0.03)")
+                      help="Stage-1 work directory with cluster and sample reviews")
+    data.add_argument("--stage2-mode", choices=("exclude-drop", "mixed-only"), default="exclude-drop",
+                      help="Exclude drop samples or train only mixed clusters and confirmed uncertain samples")
+    data.add_argument("--retain-drop-boundary-ratio", type=float,
+                      help="Keep the farthest fraction per drop cluster (default 0.03, mixed-only requires 0)")
 
     model = parser.add_argument_group("Model")
     model.add_argument("--mod-tau", type=float, default=0.15,
@@ -149,6 +154,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--periodicity-alpha must be finite and non-negative")
     if not math.isfinite(args.mod_embedding_beta) or args.mod_embedding_beta < 0:
         parser.error("--mod-embedding-beta must be finite and non-negative")
+    if args.stage2_mode == "mixed-only":
+        if args.exclude_drop_work_dir is None:
+            parser.error("--stage2-mode mixed-only requires --exclude-drop-work-dir")
+        if args.retain_drop_boundary_ratio not in (None, 0.0):
+            parser.error("--stage2-mode mixed-only requires --retain-drop-boundary-ratio 0")
+        args.retain_drop_boundary_ratio = 0.0
+    elif args.retain_drop_boundary_ratio is None:
+        args.retain_drop_boundary_ratio = 0.03
     if not math.isfinite(args.retain_drop_boundary_ratio) or not 0.0 <= args.retain_drop_boundary_ratio < 1.0:
         parser.error("--retain-drop-boundary-ratio must be finite and in [0, 1)")
     if args.work_dir is None:
@@ -234,6 +247,21 @@ def _merge_sample_reviews(
     return list(merged.values())
 
 
+@dataclass
+class Stage2Split:
+    active_indices: list[int]
+    keep_indices: list[int]
+    drop_indices: list[int]
+    metadata: dict[str, object]
+    previous_reviews: list[dict[str, str]]
+
+    @property
+    def fixed_groups(self) -> list[tuple[str, list[int]]]:
+        # 固定组按 keep、drop 顺序紧接训练簇，空组不占编号。
+        groups = [("keep", self.keep_indices), ("drop", self.drop_indices)]
+        return [(action, indices) for action, indices in groups if indices]
+
+
 def _resolve_stage2_split(
     exclude_dir: Path,
     samples: list[H5Sample],
@@ -242,8 +270,9 @@ def _resolve_stage2_split(
     retain_ratio: float,
     n_clusters: int,
     reuse_review_dir: Path | None = None,
-) -> tuple[list[int], list[int], dict[str, object], list[dict[str, str]]]:
-    """按 Stage 1 已确认 drop 簇划分 Stage 2 训练子集，每簇保留外缘 Top ratio 作为防漏删安全带。"""
+    mode: str = "exclude-drop",
+) -> Stage2Split:
+    """按审核快照划分训练、固定保留和固定排除三组。"""
     validate_review_fingerprint(exclude_dir, fingerprint, required=True)
     assignments_path = exclude_dir / "deepcluster_assignments.csv"
     cluster_review_path = exclude_dir / "cluster_review.csv"
@@ -274,6 +303,10 @@ def _resolve_stage2_split(
         if confirmed:
             overrides[key] = label
 
+    if len(identities) != len(samples):
+        raise ValueError("Duplicate current sample identity")
+    mixed_only = mode == "mixed-only"
+    keep_set: set[int] = set()
     excluded_set: set[int] = set()
     drop_by_cluster: dict[int, list[tuple[float, int]]] = defaultdict(list)
     for row in decisions:
@@ -287,10 +320,20 @@ def _resolve_stage2_split(
         if key in overrides:
             if overrides[key] == "other":
                 excluded_set.add(idx)
+            elif mixed_only and overrides[key] == "video":
+                keep_set.add(idx)
+            # uncertain 参与训练，审核时仍由单样本标注隔离。
+        elif mixed_only:
+            if row["decision"] == "keep":
+                keep_set.add(idx)
+            elif row["decision"] == "drop":
+                excluded_set.add(idx)
+            elif row["decision_reason"] != "mixed_cluster":
+                raise ValueError(f"Unresolved Stage-1 cluster {row['cluster_id']}: confirm keep/drop or mark mixed")
         elif row["decision"] == "drop":
             drop_by_cluster[int(row["cluster_id"])].append((distance, idx))
 
-    forced_count = len(excluded_set)
+    forced_count = sum(label == "other" for label in overrides.values())
     cluster_stats = []
     boundary_retained = 0
     for cid in sorted(drop_by_cluster):
@@ -306,14 +349,17 @@ def _resolve_stage2_split(
         for _, idx in group[keep_n:]:
             excluded_set.add(idx)
 
-    if not excluded_set:
+    if not mixed_only and not excluded_set:
         raise ValueError(
             f"No Stage-1 samples excluded from {exclude_dir}; confirm at least one drop cluster "
             "or reduce --retain-drop-boundary-ratio"
         )
 
-    active_indices = [idx for idx in range(len(samples)) if idx not in excluded_set]
+    active_indices = [idx for idx in range(len(samples)) if idx not in excluded_set and idx not in keep_set]
+    keep_indices = sorted(keep_set)
     excluded_indices = sorted(excluded_set)
+    if len(active_indices) + len(keep_indices) + len(excluded_indices) != len(samples):
+        raise ValueError("Overlapping Stage-2 sample groups")
     if len(active_indices) < n_clusters:
         raise ValueError(
             f"Stage-2 active sample count ({len(active_indices)}) is smaller than --n-clusters ({n_clusters})"
@@ -325,39 +371,58 @@ def _resolve_stage2_split(
         "total_sample_count": len(samples),
         "train_sample_count": len(active_indices),
         "boundary_retained_count": boundary_retained,
-        "excluded_sample_count": len(excluded_indices),
-        "stage1_drop_clusters": sorted(drop_by_cluster),
+        "excluded_sample_count": len(keep_indices) + len(excluded_indices),
+        "mode": mode,
         "confirmed_other_count": forced_count,
         "confirmed_video_count": sum(label == "video" for label in overrides.values()),
         "confirmed_uncertain_count": sum(label == "uncertain" for label in overrides.values()),
-        "drop_cluster_stats": cluster_stats,
         "train_cluster_count": n_clusters,
-        "output_cluster_count": n_clusters + 1,
-        "excluded_cluster_id": n_clusters,
     }
+    split = Stage2Split(active_indices, keep_indices, excluded_indices, meta, reviews)
+    meta["output_cluster_count"] = n_clusters + len(split.fixed_groups)
+    if mixed_only:
+        meta["fixed_keep_sample_count"] = len(keep_indices)
+        meta["fixed_drop_sample_count"] = len(excluded_indices)
+        meta["fixed_keep_cluster_id"] = meta["fixed_drop_cluster_id"] = None
+        for cid, (action, _) in enumerate(split.fixed_groups, n_clusters):
+            meta[f"fixed_{action}_cluster_id"] = cid
+        # 记录覆写之前的整簇来源，便于回溯。
+        source_clusters = {"keep": [], "drop": [], "mixed": []}
+        for row in cluster_review_rows:
+            action = row.get("decision", "").strip().lower()
+            if parse_review_boolean(row.get("mixed", ""), "mixed"):
+                action = "mixed"
+            if action in source_clusters:
+                source_clusters[action].append(int(row["cluster_id"]))
+        for action, ids in source_clusters.items():
+            meta[f"stage1_{action}_clusters"] = sorted(ids)
+    else:
+        meta.update(stage1_drop_clusters=sorted(drop_by_cluster), drop_cluster_stats=cluster_stats,
+                    excluded_cluster_id=n_clusters)
     logger.info(
-        "Stage-2 filtering from %s | total=%d | train=%d (boundary_retained=%d) | excluded=%d (forced other=%d) | %d drop clusters (ratio=%g)",
-        exclude_dir, len(samples), len(active_indices), boundary_retained,
-        len(excluded_indices), forced_count, len(drop_by_cluster), retain_ratio,
+        "Stage-2 %s from %s | total=%d | train=%d | fixed_keep=%d | fixed_drop=%d | boundary_retained=%d",
+        mode, exclude_dir, len(samples), len(active_indices), len(keep_indices), len(excluded_indices), boundary_retained,
     )
-    return active_indices, excluded_indices, meta, reviews
+    return split
 
 
 _EXCLUDED_CHUNK_SIZE = 512
 
 
-def _merge_excluded_samples(
+def _merge_stage2_samples(
     args: argparse.Namespace,
     samples: list[H5Sample],
     result: DeepClusterResult,
-    active_indices: list[int],
-    excluded_indices: list[int],
+    split: Stage2Split,
     device: torch.device,
 ) -> tuple[ReviewResult, np.ndarray]:
-    """用训练好的 Stage 2 编码器补提被排除底噪样本特征，并合并回 0..N-1 全量结果以兼容下游审核与导出。"""
+    """分块编码固定组并按原始索引恢复全量审核结果。"""
+    if not split.fixed_groups:
+        return ReviewResult(result.features, result.assignments, result.distances), result.kmeans.cluster_centers_
     total = len(samples)
     full_features = np.empty((total, result.features.shape[1]), dtype=result.features.dtype)
-    full_features[active_indices] = result.features
+    full_features[split.active_indices] = result.features
+    excluded_indices = sorted(split.keep_indices + split.drop_indices)
     with stft_embedding_encoder(
         result.model, device=device, batch_size=args.encode_batch_size, use_amp=args.amp,
     ) as encode:
@@ -374,16 +439,19 @@ def _merge_excluded_samples(
                 raise ValueError("Stage-2 model produced non-finite or zero-norm features on excluded samples")
             full_features[indices] = embeddings / norms
 
-    # 最后一行仅用于审核距离，不能参与 KMeans 预测。
-    excluded_features = full_features[excluded_indices]
-    excluded_center = excluded_features.mean(axis=0, dtype=np.float64).astype(np.float32)
-    assignments = np.full(total, args.n_clusters, dtype=np.int64)
-    assignments[active_indices] = result.assignments
+    # 追加中心仅用于审核距离，不参与 KMeans 预测。
+    assignments = np.empty(total, dtype=np.int64)
+    assignments[split.active_indices] = result.assignments
     distances = np.empty(total, dtype=np.float64)
-    distances[active_indices] = result.distances
-    distances[excluded_indices] = np.linalg.norm(excluded_features - excluded_center, axis=1)
-    centers = np.vstack([result.kmeans.cluster_centers_, excluded_center])
-    return ReviewResult(full_features, assignments, distances), centers
+    distances[split.active_indices] = result.distances
+    centers = [result.kmeans.cluster_centers_]
+    for cid, (_, indices) in enumerate(split.fixed_groups, args.n_clusters):
+        features = full_features[indices]
+        center = features.mean(axis=0, dtype=np.float64).astype(np.float32)
+        centers.append(center)
+        assignments[indices] = cid
+        distances[indices] = np.linalg.norm(features - center, axis=1)
+    return ReviewResult(full_features, assignments, distances), np.vstack(centers)
 
 
 def _training_summary(result: DeepClusterResult, epochs: int) -> dict[str, object]:
@@ -427,35 +495,33 @@ def _save_results(
     cluster_centers: np.ndarray,
     fingerprint: str,
     fingerprint_payload: dict[str, object],
-    stage2_meta: dict[str, object] | None = None,
-    previous_samples: list[dict[str, str]] | None = None,
+    split: Stage2Split | None = None,
 ) -> None:
     # 训练期间目录可能已被其他任务写入，落盘前再次检查。
     _check_work_dir(work_dir)
-    preset_cluster_reviews: dict[int, dict[str, str]] | None = None
-    if stage2_meta is not None:
-        excluded_cid = int(stage2_meta["excluded_cluster_id"])
-        source_name = Path(str(stage2_meta["source_work_dir"])).name
-        preset_cluster_reviews = {
-            excluded_cid: {
-                "decision": "drop",
+    preset_cluster_reviews = {}
+    if split is not None:
+        source_name = Path(str(split.metadata["source_work_dir"])).name
+        prefix = "stage1_fixed" if args.stage2_mode == "mixed-only" else "stage1_excluded"
+        for cid, (action, _) in enumerate(split.fixed_groups, args.n_clusters):
+            preset_cluster_reviews[cid] = {
+                "decision": action,
                 "confirmed": "true",
                 "mixed": "false",
-                "review_note": f"stage1_excluded_drop:{source_name}",
+                "review_note": f"{prefix}_{action}:{source_name}",
             }
-        }
-        logger.info("Writing Stage-2 clustering results (cluster %d pre-marked drop from %s)", excluded_cid, source_name)
+            logger.info("Stage-2 cluster %d pre-marked %s from %s", cid, action, source_name)
     else:
         logger.info("Writing new clustering results with unconfirmed cluster decisions")
     review = write_deepcluster_review(
         work_dir, samples, output_result, fingerprint=fingerprint, seed=args.seed,
-        reuse_review_dir=args.reuse_review_dir, previous_samples=previous_samples,
+        reuse_review_dir=args.reuse_review_dir, previous_samples=split.previous_reviews if split else None,
         preset_cluster_reviews=preset_cluster_reviews,
     )
     architecture = _architecture(train_result.model)
     summary = _training_summary(train_result, args.epochs)
-    if stage2_meta is not None:
-        summary["stage2_filtering"] = stage2_meta
+    if split is not None:
+        summary["stage2_filtering"] = split.metadata
     metadata = {
         **architecture, "model_variant": "d2_d3_v1", "in_channels": 1,
         "model_type": "stft_light_cnn", "algorithm": "deepcluster_v1", "feature_transform": "l2",
@@ -510,32 +576,29 @@ def main(argv: list[str] | None = None) -> None:
     if args.reuse_review_dir is not None:
         validate_review_fingerprint(args.reuse_review_dir.expanduser(), fingerprint)
 
-    active_indices: list[int] | None = None
-    excluded_indices: list[int] | None = None
-    stage2_meta: dict[str, object] | None = None
-    previous_samples = None
+    split = None
     if args.exclude_drop_work_dir is not None:
-        active_indices, excluded_indices, stage2_meta, previous_samples = _resolve_stage2_split(
+        split = _resolve_stage2_split(
             args.exclude_drop_work_dir.expanduser(),
             samples,
             fingerprint,
-            retain_ratio=args.retain_drop_boundary_ratio,
+            retain_ratio=args.retain_drop_boundary_ratio, mode=args.stage2_mode,
             n_clusters=args.n_clusters, reuse_review_dir=args.reuse_review_dir,
         )
 
     work_dir.mkdir(parents=True, exist_ok=True)
-    train_samples = samples if active_indices is None else [samples[idx] for idx in active_indices]
+    train_samples = samples if split is None else [samples[idx] for idx in split.active_indices]
     train_result = _train(args, train_samples, device)
-    if active_indices is not None and excluded_indices is not None:
-        output_result, cluster_centers = _merge_excluded_samples(
-            args, samples, train_result, active_indices, excluded_indices, device,
+    if split is not None:
+        output_result, cluster_centers = _merge_stage2_samples(
+            args, samples, train_result, split, device,
         )
     else:
         output_result = ReviewResult(train_result.features, train_result.assignments, train_result.distances)
         cluster_centers = train_result.kmeans.cluster_centers_
     _save_results(
         args, work_dir, samples, train_result, output_result, cluster_centers,
-        fingerprint, fingerprint_payload, stage2_meta=stage2_meta, previous_samples=previous_samples,
+        fingerprint, fingerprint_payload, split=split,
     )
 
 
