@@ -13,7 +13,6 @@ from torch import nn
 import torch.nn.functional as F
 
 from src.cleaning.clustering import _augment_stft_batch, _make_device_generator, _resolve_amp_dtype
-from src.cleaning.signal_features import extract_features
 from src.models import StftCNN
 
 
@@ -34,10 +33,20 @@ def _head(dim: int) -> nn.Sequential:
     )
 
 
+class _F5Encoder(nn.Module):
+    def __init__(self, encoder: StftCNN):
+        super().__init__()
+        self.encoder = encoder
+        encoder.encoder_fc.requires_grad_(False)
+
+    def forward(self, inputs):
+        return self.encoder(inputs, return_f5=True)
+
+
 class BYOL(nn.Module):
     def __init__(self, encoder: StftCNN):
         super().__init__()
-        self.online = nn.Sequential(encoder, _head(encoder.latent_dim))
+        self.online = nn.Sequential(_F5Encoder(encoder), _head(encoder.encoder_fc.in_features))
         self.predictor = _head(256)
         # 目标网络独立维护 BN 统计量，仅参数参与 EMA。
         self.target = copy.deepcopy(self.online).requires_grad_(False)
@@ -84,15 +93,13 @@ def _backward(model, batch, generator, dtype, scaler):
     ))
 
 
+@torch.inference_mode()
 def _ranks(encoder, subset, device, batch_size):
-    layers = ("F5", "F6", "F7")
-    chunks = {k: [] for k in layers}
-    for batch in subset.split(batch_size):
-        features = extract_features(encoder, batch.to(device))
-        for k in layers:
-            chunks[k].append(features[k].cpu().numpy())
+    encoder.eval()
+    chunks = [encoder(batch.to(device), return_f5=True).float().cpu().numpy()
+              for batch in subset.split(batch_size)]
     encoder.train()
-    return {f"rank_{k}": effective_rank(np.concatenate(chunks[k])) for k in layers}
+    return {"rank_F5": effective_rank(np.concatenate(chunks))}
 
 
 def pretrain(encoder: StftCNN, inputs: torch.Tensor, log_path: Path, *, device: torch.device,
@@ -112,7 +119,7 @@ def pretrain(encoder: StftCNN, inputs: torch.Tensor, log_path: Path, *, device: 
     sampler = torch.Generator().manual_seed(seed)
     subset = inputs[torch.randperm(len(inputs), generator=torch.Generator().manual_seed(seed + 2))[:256]]
     columns = ["epoch", "updates", "lr", "ema", "byol_loss", "pos_cos_sim", "rand_cos_sim",
-               "feat_std_mean", "rank_F5", "rank_F6", "rank_F7"]
+               "feat_std_mean", "rank_F5"]
     step = 0
     with log_path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns)

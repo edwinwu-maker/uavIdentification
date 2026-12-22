@@ -243,6 +243,7 @@ class StftCNN(nn.Module):
         self,
         inputs: torch.Tensor,
         *,
+        return_f5: bool = False,
         mod_spectrum: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if inputs.shape[1:] != (1, *self.input_size):
@@ -264,7 +265,10 @@ class StftCNN(nn.Module):
             mod_bands = mod_bands * gain.to(mod_bands.dtype)
             gain = None
         bands = torch.cat((bands, mod_bands), dim=1)
-        fused = self.encoder_fc(self.mil_head(bands, gain))
+        pooled = self.mil_head(bands, gain)
+        if return_f5:
+            return pooled
+        fused = self.encoder_fc(pooled)
         if self.mod_embedding_beta == 0:
             return fused
 

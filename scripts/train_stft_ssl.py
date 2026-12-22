@@ -1,4 +1,4 @@
-"""服务器运行 CH0 BYOL 和三组冻结聚类，无需审核标签。
+"""服务器运行 CH0 BYOL V2 和四组冻结聚类，无需审核标签。
 
 Usage:
   bash scripts/run_ch0_byol.sh
@@ -63,7 +63,10 @@ def prepare(data_dir, baseline):
 def export_group(name, weights, inputs, root, device, batch_size):
     print(f"提取 {name} 冻结特征", flush=True)
     model = load_model(weights, device)
-    parts = {k: [] for k in ("F2", "F3", "F3_gain", "F4", "F5", "F6", "F7")}
+    layers = ("F2", "F3", "F3_gain", "F4", "F5")
+    if name == "A0":
+        layers += ("F7",)
+    parts = {k: [] for k in layers}
     for batch in inputs.split(batch_size):
         features = extract_features(model, batch.to(device))
         for key in parts:
@@ -72,11 +75,13 @@ def export_group(name, weights, inputs, root, device, batch_size):
     if not all(np.isfinite(x).all() for x in arrays.values()):
         raise FloatingPointError(f"Non-finite features in {name}")
     np.savez(root / "features" / f"{name}.npz", **arrays)
-    clusters = {}
-    for seed in SEEDS:
-        print(f"{name} F7 K=60 seed={seed}", flush=True)
-        clusters[str(seed)] = _fit_l2_kmeans(arrays["F7"], n_clusters=60, seed=seed)[2]
-    np.savez(root / "clusters" / f"{name}.npz", **clusters)
+    for layer in (("F5", "F7") if name == "A0" else ("F5",)):
+        clusters = {}
+        for seed in SEEDS:
+            print(f"{name} {layer} K=60 seed={seed}", flush=True)
+            clusters[str(seed)] = _fit_l2_kmeans(arrays[layer], n_clusters=60, seed=seed)[2]
+        group = name if layer == "F5" else "A0_F7"
+        np.savez(root / "clusters" / f"{group}.npz", **clusters)
 
 
 def main():
@@ -107,7 +112,8 @@ def main():
     torch.save(dict(metadata, algorithm="random", model_state_dict=encoder.state_dict()), weights["R0"])
     pretrain(encoder, inputs, root / "training_metrics.csv", device=device,
              epochs=args.epochs, batch_size=args.batch_size, seed=args.seed)
-    torch.save(dict(metadata, algorithm="byol_v1", model_state_dict=encoder.cpu().state_dict()), weights["B0"])
+    torch.save(dict(metadata, algorithm="byol_v2", representation_layer="F5", feature_dim=320,
+                    model_state_dict=encoder.cpu().state_dict()), weights["B0"])
     for name, path in weights.items():
         export_group(name, path, inputs, root, device, args.batch_size)
     files = {str(p.relative_to(root)): compute_file_sha256(p) for p in root.rglob("*")
@@ -116,7 +122,9 @@ def main():
         "dataset_fingerprint": metadata["dataset_fingerprint"], "backbone": AL,
         "baseline": str(weights["A0"]), "baseline_sha256": compute_file_sha256(weights["A0"]),
         "seed": args.seed, "epochs": args.epochs, "batch_size": args.batch_size, "device": str(device),
-        "algorithm": "byol_v1", "amp": device.type == "cuda", "lr": 3e-4, "weight_decay": 1e-4,
+        "algorithm": "byol_v2", "representation_layer": "F5", "feature_dim": 320,
+        "cluster_layers": {"A0_F7": "F7", "A0": "F5", "R0": "F5", "B0": "F5"},
+        "amp": device.type == "cuda", "lr": 3e-4, "weight_decay": 1e-4,
         "warmup_epochs": 5, "min_lr": 1e-6, "ema": [0.99, 1.0], "time_roll": True,
         "mask_prob": 0.6, "mask_width": [24, 64], "noise_std_range": [0.01, 0.05],
         "cluster_seeds": SEEDS, "k": 60, "n_init": 10, "sha256": files,

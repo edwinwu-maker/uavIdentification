@@ -1,7 +1,7 @@
 """本地读取服务器导出的特征和簇号，评价 CH0 清洗收益。
 
 Usage:
-  ~/venv-3.12/bin/python scripts/eval_ch0_byol.py --run-dir outputs/CH0_BYOL_V1_seed43_时间戳
+  ~/venv-3.12/bin/python scripts/eval_ch0_byol.py --run-dir outputs/CH0_BYOL_V2_seed43_时间戳
 """
 
 from __future__ import annotations
@@ -40,6 +40,12 @@ def verify(root):
     config = json.loads(path.read_text())
     if tuple(config["cluster_seeds"]) != SEEDS or config["k"] != 60 or config["n_init"] != 10:
         raise ValueError("聚类配置与 CH0 验证协议不符")
+    if config["algorithm"] == "byol_v2":
+        if (config["representation_layer"] != "F5" or config["feature_dim"] != 320
+                or config["cluster_layers"] != {"A0_F7": "F7", "A0": "F5", "R0": "F5", "B0": "F5"}):
+            raise ValueError("V2 特征配置不匹配")
+    elif config["algorithm"] != "byol_v1":
+        raise ValueError("未知 BYOL 版本")
     for name, digest in config["sha256"].items():
         if compute_file_sha256(root / name) != digest:
             raise ValueError(f"文件校验失败 {name}")
@@ -69,11 +75,11 @@ def positive(rows):
     return np.array([r["signal_class"] in ("P1", "P2") for r in rows])
 
 
-def probes(name, features, ids, rows):
+def probes(name, features, ids, rows, layers=LAYERS):
     y, truth = positive(rows["train"]), positive(rows["test"])
     p2 = np.array([r["signal_class"] == "P2" for r in rows["test"]])
     wifi = np.array([r["wifi"] == "1" for r in rows["test"]]) & ~truth
-    for layer in LAYERS:
+    for layer in layers:
         x = features[layer]
         train = normalize(x[ids["train"]].astype(float))
         test = normalize(x[ids["test"]].astype(float))
@@ -107,7 +113,7 @@ def vote(name, seed, labels, ids, rows):
     return metrics, cases
 
 
-def verdict(metrics):
+def verdict(metrics, baseline="A0"):
     # 同种子配对，主组前三项、挑战组两项均为越低越好。
     def values(name, seed):
         pair = {r["cohort"]: r for r in metrics if r["model"] == name and r["seed"] == seed}
@@ -116,7 +122,7 @@ def verdict(metrics):
 
     wins, blocked = [], []
     for seed in SEEDS:
-        random, al, byol = (values(name, seed) for name in GROUPS)
+        random, al, byol = (values(name, seed) for name in ("R0", baseline, "B0"))
         if np.all(byol <= al) and np.any(byol[:3] < al[:3]):
             if np.all(random <= byol):
                 blocked.append(seed)
@@ -132,32 +138,41 @@ def verdict(metrics):
 
 
 def report(config, metrics, probe_rows, stability, history):
-    f6 = min(r["ba"] for r in probe_rows if r["model"] == "B0" and r["layer"] == "F6")
-    middle = min(r["ba"] for r in probe_rows if r["model"] == "B0" and r["layer"] in ("F4", "F5", "F7"))
-    lines = ["# CH0 BYOL 清洗验证", "", verdict(metrics), "",
+    v2 = config["algorithm"] == "byol_v2"
+    conclusion = verdict(metrics)
+    if v2:
+        conclusion = ("V2 对 AL F7 业务基准，" + verdict(metrics, "A0_F7")
+                      + "\n\nV2 对 AL F5 同层对照，" + conclusion
+                      + "\n\nA0_F7 使用 F7，其余三组使用 F5。")
+    lines = ["# CH0 BYOL 清洗验证", "", conclusion, "",
              f"训练 seed={config['seed']}，{config['epochs']} 轮。R0 随机骨干，A0 当前 AL，B0 BYOL。",
              "仅用 133 个训练标签多数票，平票或空票待审。E5 评价为清洗代理指标，不能证明未见环境泛化。",
              "", "## E5 逐种子对照", "", "|模型|种子|组别|正确|误丢|误保|待审|", "|---|---|---|---|---|---|---|"]
     for r in metrics:
         lines.append("|{model}|{seed}|{cohort}|{correct}|{false_drop}|{false_keep}|{review}|".format(**r))
-    lines += ["", "## F7 聚类稳定性", ""]
-    for name in GROUPS:
+    lines += ["", "## 聚类稳定性" if v2 else "## F7 聚类稳定性", ""]
+    for name in config.get("cluster_layers", GROUPS):
         ari = [r["ari"] for r in stability if r["model"] == name]
         lines.append(f"- {name} 跨种子 ARI {min(ari):.4f}–{max(ari):.4f}")
-    lines += ["", "## 冻结探针", "",
-              f"B0 F6 双探针最低平衡准确率 {f6:.2%}，{'达到' if f6 >= .95 else '未达到'} 95% 恢复门槛。",
-              f"B0 F4/F5/F7 最低平衡准确率 {middle:.2%}，{'达到' if middle >= 29/30 else '未达到'} 96.67% 参考值。",
-              "", "|模型|层|探针|平衡准确率|有效秩|P2 命中|Wi-Fi 误报|", "|---|---|---|---|---|---|---|"]
+    lines += ["", "## 冻结探针", ""]
+    if not v2:
+        f6 = min(r["ba"] for r in probe_rows if r["model"] == "B0" and r["layer"] == "F6")
+        middle = min(r["ba"] for r in probe_rows if r["model"] == "B0" and r["layer"] in ("F4", "F5", "F7"))
+        lines += [f"B0 F6 双探针最低平衡准确率 {f6:.2%}，{'达到' if f6 >= .95 else '未达到'} 95% 恢复门槛。",
+                  f"B0 F4/F5/F7 最低平衡准确率 {middle:.2%}，{'达到' if middle >= 29/30 else '未达到'} 96.67% 参考值。"]
+    lines += ["", "|模型|层|探针|平衡准确率|有效秩|P2 命中|Wi-Fi 误报|", "|---|---|---|---|---|---|---|"]
     for r in probe_rows:
         lines.append(("|{model}|{layer}|{probe}|{ba:.2%}|{rank:.2f}|{p2_hits}/{p2_total}|"
                       "{wifi_fp}/{wifi_total}|").format(**r))
+    ranks = ("F5",) if v2 else ("F5", "F6", "F7")
     lines += ["", "## 训练健康度", "", "相似度和标准差来自目标投影，秩来自固定无标签子集。",
-              "", "|轮次|损失|正对|随机对|标准差|F5 秩|F6 秩|F7 秩|", "|---|---|---|---|---|---|---|---|"]
+              "", "|轮次|损失|正对|随机对|标准差|" + "".join(f"{k} 秩|" for k in ranks),
+              "|" + "---|" * (5 + len(ranks))]
     for h in history:
-        if h["rank_F6"] or h in (history[0], history[-1]):
+        if h["rank_F5"] or h in (history[0], history[-1]):
             lines.append(f"|{h['epoch']}|" + "|".join(f"{float(h[k]):.4f}" if h[k] else "—" for k in
                          ("byol_loss", "pos_cos_sim", "rand_cos_sim", "feat_std_mean",
-                          "rank_F5", "rank_F6", "rank_F7")) + "|")
+                          *(f"rank_{layer}" for layer in ranks))) + "|")
     return "\n".join(lines) + "\n"
 
 
@@ -168,9 +183,11 @@ def evaluate(root):
         raise ValueError("CH0 样本数量不符")
     ids, rows = align(samples, read_csv_records(USABLE), read_csv_records(E5))
     metrics, cases, probe_rows, stability = [], [], [], []
+    v2 = config["algorithm"] == "byol_v2"
     for name in GROUPS:
         with np.load(root / "features" / f"{name}.npz") as features:
-            probe_rows.extend(probes(name, features, ids, rows))
+            probe_rows.extend(probes(name, features, ids, rows, LAYERS[:-2] if v2 else LAYERS))
+    for name in config.get("cluster_layers", GROUPS):
         with np.load(root / "clusters" / f"{name}.npz") as clusters:
             for seed in SEEDS:
                 labels = clusters[str(seed)]
@@ -184,11 +201,16 @@ def evaluate(root):
                                       ari=adjusted_rand_score(clusters[str(a)], clusters[str(b)])))
     out = root / "evaluation"
     summary = report(config, metrics, probe_rows, stability, read_csv_records(root / "training_metrics.csv"))
+    if v2:
+        summary += "\n## V1 挑战组重点样本\n\n"
+        for case in cases:
+            if case["model"] == "B0" and case["blind_id"] in ("Beac7d3bf2bcf1cf4", "B127d603768b8879b"):
+                summary += "- {blind_id} {signal_class} seed={seed} 簇 {cluster} {decision}\n".format(**case)
     for filename, records in (("probe_metrics", probe_rows), ("cluster_metrics", metrics),
                               ("cluster_cases", cases), ("stability", stability)):
         write_csv(out / f"{filename}.csv", records, records[0].keys())
     (out / "report.md").write_text(summary, encoding="utf-8")
-    print(verdict(metrics), out / "report.md")
+    print(verdict(metrics, "A0_F7" if v2 else "A0"), out / "report.md")
 
 
 if __name__ == "__main__":
