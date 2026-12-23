@@ -12,7 +12,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.cluster import KMeans
+from sklearn.cluster import KMeans, kmeans_plusplus
+from threadpoolctl import threadpool_limits
 from sklearn.metrics import normalized_mutual_info_score
 from tqdm import tqdm
 
@@ -20,11 +21,18 @@ from src.models import StftCNN
 
 
 @dataclass
+class _SphericalFit:
+    n_clusters: int
+    cluster_centers_: np.ndarray
+    inertia_: float
+
+
+@dataclass
 class DeepClusterResult:
     """保存训练后的编码器、特征、聚类结果及训练历史。"""
 
     model: StftCNN
-    kmeans: KMeans
+    kmeans: KMeans | _SphericalFit
     embeddings: np.ndarray
     features: np.ndarray
     assignments: np.ndarray
@@ -350,10 +358,7 @@ def _validate_embeddings(embeddings: np.ndarray) -> np.ndarray:
     return embeddings
 
 
-def _fit_l2_kmeans(
-    features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
-) -> tuple[KMeans, np.ndarray, np.ndarray, np.ndarray]:
-    """L2 归一化后拟合 KMeans，返回 (kmeans, 归一化特征, 簇标签, 所属中心距离)。"""
+def _unit_features(features: np.ndarray, n_clusters: int) -> np.ndarray:
     features = _validate_embeddings(features).copy()
     if not 2 <= n_clusters <= len(features):
         raise ValueError("DeepCluster requires 2 <= n_clusters <= sample count")
@@ -363,6 +368,59 @@ def _fit_l2_kmeans(
         raise ValueError("DeepCluster preprocessing produced non-finite or zero-norm features")
     features /= norms[:, None]
 
+    return features
+
+
+def _fit_spherical_kmeans(
+    features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
+) -> tuple[_SphericalFit, np.ndarray, np.ndarray, np.ndarray]:
+    """球面 Lloyd 迭代，取十次初始化中总余弦相似度最高的收敛解。"""
+    features = _unit_features(features, n_clusters)
+    rng = np.random.RandomState(seed)
+    best = None
+    best_score = -np.inf
+    # 小矩阵频繁相乘，避免 BLAS 多线程调度开销；退出后恢复原设置。
+    with threadpool_limits(limits=1, user_api="blas"):
+        for _ in range(10):
+            centers, _ = kmeans_plusplus(features, n_clusters, random_state=rng)
+            previous = None
+            for _ in range(300):
+                similarities = features @ centers.T
+                labels = similarities.argmax(axis=1)
+                if np.array_equal(labels, previous):
+                    score = similarities.max(axis=1).sum(dtype=np.float64)
+                    if score > best_score:
+                        best_score = score
+                        best = centers, labels
+                    break
+
+                counts = np.bincount(labels, minlength=n_clusters)
+                # 空簇或相互抵消的向量使球面均值无定义，放弃该次初始化。
+                if counts.min() == 0:
+                    break
+                starts = np.cumsum(counts) - counts
+                ordered = features[np.argsort(labels, kind="stable")]
+                sums = np.add.reduceat(ordered, starts, axis=0, dtype=np.float64)
+                norms = np.linalg.norm(sums, axis=1)
+                if np.any(norms <= 1e-12):
+                    break
+                centers = (sums / norms[:, None]).astype(features.dtype)
+                previous = labels
+
+    if best is None:
+        raise ValueError("No converged spherical K-Means fit with non-empty clusters and nonzero centers")
+    centers, labels = best
+    # 审核继续使用欧氏弦长，保持与原距离字段的契约一致。
+    distances = np.linalg.norm(features - centers[labels], axis=1)
+    inertia = float(np.sum(distances ** 2, dtype=np.float64))
+    return _SphericalFit(n_clusters, centers, inertia), features, labels.astype(np.int64), distances
+
+
+def _fit_l2_kmeans(
+    features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
+) -> tuple[KMeans, np.ndarray, np.ndarray, np.ndarray]:
+    """L2 归一化后拟合 KMeans，返回 (kmeans, 归一化特征, 簇标签, 所属中心距离)。"""
+    features = _unit_features(features, n_clusters)
     kmeans = KMeans(n_clusters=n_clusters, n_init=10, random_state=seed)
     assignments = kmeans.fit_predict(features).astype(np.int64)
     if np.any(np.bincount(assignments, minlength=n_clusters) == 0):
@@ -675,6 +733,7 @@ def train_deepcluster(
     encode_batch_size: int = 64,
     epochs: int = 30,
     n_clusters: int = 60,
+    kmeans_mode: str = "l2",
     learning_rate: float = 1e-4,
     inner_epochs: int = 3,
     cluster_sampling: str = "inverse",
@@ -691,7 +750,10 @@ def train_deepcluster(
     seed: int = 42,
     logger: Logger | None = None,
 ) -> DeepClusterResult:
-    """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
+    """基于预加载 STFT 张量交替执行编码、聚类伪标签与余弦分类头训练。"""
+    if kmeans_mode not in ("l2", "spherical"):
+        raise ValueError(f"Unknown kmeans_mode: {kmeans_mode}")
+    fit_clusters = _fit_spherical_kmeans if kmeans_mode == "spherical" else _fit_l2_kmeans
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
     if cluster_sampling not in ("inverse", "inverse-sqrt"):
@@ -775,7 +837,7 @@ def train_deepcluster(
                 exec_model = model
                 embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
 
-            kmeans, features, assignments, _ = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epoch - 1)
+            kmeans, features, assignments, _ = fit_clusters(embeddings, n_clusters=n_clusters, seed=seed + epoch - 1)
             cluster_counts = np.bincount(assignments, minlength=n_clusters)
             prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
 
@@ -857,7 +919,7 @@ def train_deepcluster(
 
         # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
         embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
-        kmeans, features, assignments, distances = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epochs)
+        kmeans, features, assignments, distances = fit_clusters(embeddings, n_clusters=n_clusters, seed=seed + epochs)
     finally:
         # 显式释放常驻显存缓冲与预计算调制谱，避免影响后续脚本阶段。
         del train_stft, mod_spectra, staging, exec_model

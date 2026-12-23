@@ -1,7 +1,7 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
-  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_frozen --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_spherical --kmeans-mode spherical --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_sqrt --n-clusters 40 --cluster-sampling inverse-sqrt --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/p0 --augment-noise-std-range 0 0.05 --augment-time-mask-prob 0.7 --augment-time-mask-width 24 64 --label-smoothing 0.1 --warmup-epochs 5
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0
@@ -96,6 +96,8 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--cluster-sampling", choices=("inverse", "inverse-sqrt"), default="inverse",
                        help="Sample weights by cluster size n: 1/n (default) or 1/sqrt(n)")
     train.add_argument("--learning-rate", type=float, default=1e-4)
+    train.add_argument("--kmeans-mode", choices=("l2", "spherical"), default="l2",
+                       help="Clustering for pseudo-labels and final refit (default: l2)")
     train.add_argument("--head-lr-scale", type=float, default=5.0,
                        help="Cosine head LR multiplier (0 freezes the prototypes within each round)")
     train.add_argument("--cosine-scale", type=float, default=10.0, help="Cosine classifier logit scale")
@@ -227,7 +229,7 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
 
     start = _training_clock(device)
     result = train_deepcluster(
-        model, stft_tensors, device=device, **_training_schedule(args),
+        model, stft_tensors, device=device, kmeans_mode=args.kmeans_mode, **_training_schedule(args),
         augment_time_roll=args.augment_time_roll, augment_noise_std=args.augment_noise_std,
         augment_noise_std_range=args.augment_noise_std_range, augment_time_mask_prob=args.augment_time_mask_prob,
         augment_time_mask_width=args.augment_time_mask_width, label_smoothing=args.label_smoothing,
