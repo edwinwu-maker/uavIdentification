@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.cluster import KMeans, kmeans_plusplus
 from threadpoolctl import threadpool_limits
-from sklearn.metrics import normalized_mutual_info_score
+from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
 from tqdm import tqdm
 
 from src.models import StftCNN
@@ -529,6 +529,9 @@ def _train_deepcluster_epoch(
     learning_rate: float,
     epoch: int,
     epoch_seed: int,
+    num_views: int = 1,
+    auxiliary_heads: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    head_losses: list[float] | None = None,
     latent_dim: int | None = None,
     inner_epochs: int = 3,
     cluster_sampling: str = "inverse",
@@ -553,16 +556,18 @@ def _train_deepcluster_epoch(
         sample_sizes = np.sqrt(sample_sizes)
     sample_weights = torch.from_numpy(1.0 / sample_sizes)
     draw_counts = torch.zeros(sample_count, dtype=torch.long, device="cpu")
-    targets = torch.from_numpy(assignments).to(device=device, dtype=torch.long)
-
     dim = model.latent_dim if latent_dim is None else latent_dim
-    head = _CosineClassifier(dim, len(cluster_counts), scale=cosine_scale)
-    with torch.no_grad():
-        head.weight.copy_(torch.from_numpy(prototypes))
-    head.to(device)
+    heads, targets = [], []
+    for partition, centers in [(assignments, prototypes), *(auxiliary_heads or ())]:
+        targets.append(torch.as_tensor(partition, device=device, dtype=torch.long))
+        classifier = _CosineClassifier(dim, len(centers), scale=cosine_scale)
+        classifier.requires_grad_(head_lr_scale != 0)
+        with torch.no_grad():
+            classifier.weight.copy_(torch.from_numpy(centers))
+        heads.append(classifier.to(device))
+    head = heads[0]
     if head_lr_scale == 0:
         # 每个外轮重新计算原型，内轮只冻结权重，保留分类损失到编码器的梯度。
-        head.weight.requires_grad_(False)
         head_optimizer = None
     else:
         # 分类头权重前向已做行归一化，不施加 weight decay。
@@ -584,15 +589,21 @@ def _train_deepcluster_epoch(
         sampling_gen = torch.Generator().manual_seed(epoch_seed * 1000 + inner_epoch)
         # 独立随机流保证新增增强不改变原来的平移量和像素噪声序列。
         aug_seed = epoch_seed * 10000 + inner_epoch
-        augment_gen = _make_device_generator(device, aug_seed)
-        mask_gen = _make_device_generator(device, aug_seed + 1000) if augment_time_mask_prob else None
-        sigma_gen = _make_device_generator(device, aug_seed + 2000) if augment_noise_std_range else None
+        # 视图 A 保留原随机序列，B 使用同一内轮中独立的种子段。
+        generators = [
+            dict(generator=_make_device_generator(device, seed),
+                 mask_generator=_make_device_generator(device, seed + 1000) if augment_time_mask_prob else None,
+                 sigma_generator=_make_device_generator(device, seed + 2000) if augment_noise_std_range else None)
+            for seed in (aug_seed, aug_seed + 5000)[:num_views]
+        ]
         sampled_indices = torch.multinomial(sample_weights, sample_count, replacement=True, generator=sampling_gen)
         draw_counts += torch.bincount(sampled_indices, minlength=sample_count)
         # 整轮采样下标仅约数十 KiB，一次性拷到 GPU 预索引标签，消除每 batch 的非锁页同步拷贝。
         sampled_indices_gpu = sampled_indices.to(device=device, dtype=torch.long)
-        epoch_targets = targets[sampled_indices_gpu]
+        epoch_targets = [t[sampled_indices_gpu] for t in targets]
         loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+        if len(heads) > 1:
+            per_head_sum = torch.zeros(len(heads), device=device)
 
         prefetched: tuple[torch.Tensor, torch.cuda.Event | None] | None = None
         if not is_resident and starts:
@@ -619,15 +630,19 @@ def _train_deepcluster_epoch(
                     prefetched = None
                 inputs = staging.consume(cur_tensor, cur_event)
 
-            inputs = _augment_stft_batch(
-                inputs, time_roll=augment_time_roll, noise_std=augment_noise_std,
-                generator=augment_gen, base_idx=base_idx, noise_std_range=augment_noise_std_range,
-                time_mask_prob=augment_time_mask_prob, time_mask_width=augment_time_mask_width,
-                mask_generator=mask_gen, sigma_generator=sigma_gen,
-            )
+            views = [_augment_stft_batch(
+                inputs, time_roll=augment_time_roll, noise_std=augment_noise_std, base_idx=base_idx,
+                noise_std_range=augment_noise_std_range, time_mask_prob=augment_time_mask_prob,
+                time_mask_width=augment_time_mask_width, **rng,
+            ) for rng in generators]
+            inputs = views[0] if num_views == 1 else torch.cat(views)
+            del views
             if use_channels_last:
                 inputs = inputs.to(memory_format=torch.channels_last)
-            labels = epoch_targets[start:end]
+            batch_targets = [t[start:end] for t in epoch_targets]
+            if num_views > 1:
+                batch_targets = [t.repeat(num_views) for t in batch_targets]
+            labels = batch_targets[0]
 
             mod_batch: torch.Tensor | None = None
             if mod_spectra is not None:
@@ -635,6 +650,8 @@ def _train_deepcluster_epoch(
                     mod_batch = mod_spectra.index_select(0, sampled_indices_gpu[start:end])
                 else:
                     mod_batch = mod_spectra.index_select(0, sampled_indices[start:end]).to(device=device, non_blocking=True)
+                if num_views > 1:
+                    mod_batch = torch.cat([mod_batch] * num_views)
                 if use_channels_last:
                     mod_batch = mod_batch.to(memory_format=torch.channels_last)
 
@@ -644,9 +661,17 @@ def _train_deepcluster_epoch(
             with autocast_ctx:
                 feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
                 logits = head(feats)
-                loss = F.cross_entropy(logits, labels, label_smoothing=label_smoothing)
+                primary_loss = F.cross_entropy(logits, labels, label_smoothing=label_smoothing)
+                loss = primary_loss
+                if len(heads) > 1:
+                    losses = torch.stack([primary_loss] + [
+                        F.cross_entropy(h(feats), y, label_smoothing=label_smoothing)
+                        for h, y in zip(heads[1:], batch_targets[1:])
+                    ])
+                    loss = losses.mean()
+                    per_head_sum.add_(losses.detach().float() * labels.numel())
             if inner_epoch == inner_epochs:
-                hard = F.cross_entropy(logits.detach().float(), labels) if label_smoothing else loss.detach()
+                hard = F.cross_entropy(logits.detach().float(), labels) if label_smoothing else primary_loss.detach()
                 hard_sum.add_(hard.float() * labels.numel())
                 correct.add_((logits.detach().argmax(dim=1) == labels).sum())
             if scaler.is_enabled():
@@ -663,11 +688,14 @@ def _train_deepcluster_epoch(
 
             loss_sum.add_(loss.detach().float() * inputs.shape[0])
 
-        mean_loss = (loss_sum / sample_count).item()
+        view_count = sample_count * num_views
+        mean_loss = (loss_sum / view_count).item()
         if not np.isfinite(mean_loss):
             raise ValueError("DeepCluster training produced non-finite loss")
         inner_losses.append(mean_loss)
-    return inner_losses[0], inner_losses[-1], (hard_sum / sample_count).item(), correct.item() / sample_count, draw_counts
+    if head_losses is not None:
+        head_losses[:] = (per_head_sum / view_count).tolist() if len(heads) > 1 else [inner_losses[-1]]
+    return inner_losses[0], inner_losses[-1], (hard_sum / view_count).item(), correct.item() / view_count, draw_counts
 
 
 def validate_training_schedule(
@@ -734,6 +762,8 @@ def train_deepcluster(
     epochs: int = 30,
     n_clusters: int = 60,
     kmeans_mode: str = "l2",
+    num_views: int = 1,
+    prototype_heads: tuple[int, ...] | None = None,
     learning_rate: float = 1e-4,
     inner_epochs: int = 3,
     cluster_sampling: str = "inverse",
@@ -767,6 +797,19 @@ def train_deepcluster(
         augment_noise_std, augment_noise_std_range, augment_time_mask_prob, augment_time_mask_width,
         label_smoothing, warmup_epochs, stft_tensors.shape[-1],
     )
+    sample_count = stft_tensors.shape[0]
+    if type(num_views) is not int or num_views not in (1, 2):
+        raise ValueError("num_views must be 1 or 2")
+    # 相同 K 可重复；首次匹配的 K 为主头，其余按输入顺序作为辅助头。
+    auxiliary_ks = list(prototype_heads) if prototype_heads is not None else []
+    if prototype_heads is not None:
+        if n_clusters not in auxiliary_ks:
+            raise ValueError("prototype_heads must include n_clusters")
+        if any(type(k) is not int or not 2 <= k <= sample_count for k in auxiliary_ks):
+            raise ValueError("prototype_heads requires 2 <= K <= active sample count")
+        auxiliary_ks.remove(n_clusters)
+        if head_lr_scale != 0:
+            raise ValueError("prototype_heads requires head_lr_scale=0")
 
     amp_dtype = _resolve_amp_dtype(device, use_amp)
     if logger is not None:
@@ -784,8 +827,9 @@ def train_deepcluster(
     else:
         model.to(device)
 
-    sample_count = stft_tensors.shape[0]
-    max_batch = min(max(batch_size, encode_batch_size), sample_count)
+    # 增强在设备端展开，只为训练激活预留多视图显存，传输缓冲仍按原始样本数分配。
+    staging_batch = min(max(batch_size, encode_batch_size), sample_count)
+    max_batch = max(staging_batch, min(batch_size, sample_count) * num_views)
     # 只有纯时间平移可复用原谱；遮挡或加噪时两路必须使用同一个增强视图。
     max_noise = augment_noise_std_range[1] if augment_noise_std_range else augment_noise_std
     mod_spectra: torch.Tensor | None = None
@@ -807,7 +851,7 @@ def train_deepcluster(
     staging = (
         None
         if train_stft.device == device
-        else _PinnedStagingQueue(max_batch, train_stft.shape[1:], train_stft.dtype, device)
+        else _PinnedStagingQueue(staging_batch, train_stft.shape[1:], train_stft.dtype, device)
     )
 
     encoder_optimizer = _make_adamw(model.parameters(), lr=learning_rate, weight_decay=1e-4, device=device)
@@ -830,16 +874,23 @@ def train_deepcluster(
             try:
                 embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
             except Exception as exc:
-                if exec_model is model:
+                if exec_model is model or isinstance(exc, torch.cuda.OutOfMemoryError):
                     raise
                 if logger is not None:
                     logger.warning("DeepCluster compiled encode failed (%s), falling back to eager mode", exc)
                 exec_model = model
                 embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
 
-            kmeans, features, assignments, _ = fit_clusters(embeddings, n_clusters=n_clusters, seed=seed + epoch - 1)
+            primary_seed = seed + epoch - 1
+            kmeans, features, assignments, _ = fit_clusters(embeddings, n_clusters=n_clusters, seed=primary_seed)
             cluster_counts = np.bincount(assignments, minlength=n_clusters)
             prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
+            auxiliary_heads = []
+            head_losses: list[float] = []
+            for index, k in enumerate(auxiliary_ks, start=1):
+                # 独立局部种子使同 K 头也能探索不同分区，主头仍决定采样和最终导出。
+                _, _, labels, _ = fit_clusters(embeddings, n_clusters=k, seed=primary_seed + 10000 * index)
+                auxiliary_heads.append((labels, _compute_cluster_prototypes(features, labels, k)))
 
             if initial_assignments is None:
                 initial_assignments = assignments.copy()
@@ -849,6 +900,7 @@ def train_deepcluster(
 
             train_kwargs = dict(
                 batch_size=batch_size, learning_rate=epoch_lr, epoch=epoch, epoch_seed=seed + epoch,
+                num_views=num_views, auxiliary_heads=auxiliary_heads, head_losses=head_losses,
                 inner_epochs=inner_epochs, cluster_sampling=cluster_sampling,
                 head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
                 augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
@@ -860,7 +912,8 @@ def train_deepcluster(
                     exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer, **train_kwargs,
                 )
             except Exception as exc:
-                if exec_model is model or isinstance(exc, ValueError):
+                # 多视图显存不足时停止，避免整轮回退重放已经完成的优化步。
+                if exec_model is model or isinstance(exc, (ValueError, torch.cuda.OutOfMemoryError)):
                     raise
                 if logger is not None:
                     logger.warning("DeepCluster compiled train failed (%s), falling back to eager mode", exc)
@@ -900,6 +953,20 @@ def train_deepcluster(
                     normalized_mutual_info_score(previous_assignments, assignments)
                 ),
             }
+            if auxiliary_heads:
+                head_metrics = []
+                for index, (labels, centers) in enumerate([(assignments, prototypes), *auxiliary_heads]):
+                    k = len(centers)
+                    head_metrics.append({
+                        "n_clusters": k,
+                        "seed": primary_seed + 10000 * index,
+                        "min_cluster_size": int(np.bincount(labels, minlength=k).min()),
+                        "loss": head_losses[index],
+                        "ari_to_primary": float(adjusted_rand_score(assignments, labels)) if index else 1.0,
+                    })
+                epoch_metrics["prototype_heads"] = head_metrics
+                if logger is not None:
+                    logger.info("DeepCluster epoch %d | prototype_heads (primary first): %s", epoch, head_metrics)
             history.append(epoch_metrics)
             previous_assignments = assignments
             if logger is not None:
