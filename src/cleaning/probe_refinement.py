@@ -22,7 +22,7 @@ from src.cleaning.manifest import (
     parse_review_boolean,
     validate_separate_dirs,
 )
-from src.cleaning.review import make_review_id, source_identity_to_key
+from src.cleaning.review import hash_json_payload, make_review_id, source_identity_to_key
 from src.cleaning.signal_band_probe import fit_band_probe
 from src.cleaning.signal_features import extract_features, load_model
 from src.cleaning.signal_images import render_signal_images
@@ -173,6 +173,53 @@ def _load_and_validate_work_dir(work_dir: Path) -> tuple[int, list[dict[str, str
     return rf_channel, assignments, clusters, hashes
 
 
+def _validate_feature_source(
+    work_dir: Path,
+    feature_work_dir: Path,
+    rf_channel: int,
+    assignments: Sequence[Mapping[str, str]],
+    hashes: Mapping[str, str],
+) -> dict[str, str]:
+    """跨目录时核对两份训练指纹及逐行身份，不使用特征目录的簇号和审核结论。"""
+    if feature_work_dir == work_dir:
+        return {f"feature_{key}": value for key, value in hashes.items()}
+
+    feature_model = feature_work_dir / "deepcluster.pt"
+    feature_csv = feature_work_dir / "deepcluster_assignments.csv"
+    load_model(feature_model, "cpu", expected_rf_channel=rf_channel)
+    identities = [source_identity_to_key(row) for row in assignments]
+    if len(set(identities)) != len(identities):
+        raise ValueError("Duplicate sample identity in review assignments")
+    feature_rows = read_csv_records(feature_csv)
+    if len(feature_rows) != len(identities) or any(
+        int(row["sample_index"]) != i or source_identity_to_key(row) != identities[i]
+        for i, row in enumerate(feature_rows)
+    ):
+        raise ValueError("Feature assignments must match review sample identities and order")
+
+    fingerprints = []
+    for directory in (work_dir, feature_work_dir):
+        report = json.loads((directory / "training_report.json").read_text(encoding="utf-8"))
+        fingerprint = report.get("dataset_fingerprint")
+        payload = report.get("fingerprint_payload")
+        checkpoint = torch.load(directory / "deepcluster.pt", map_location="cpu", weights_only=True)
+        if not fingerprint or not payload or hash_json_payload(payload) != fingerprint or (
+            checkpoint.get("dataset_fingerprint") != fingerprint
+        ):
+            raise ValueError(f"Checkpoint or training report dataset fingerprint mismatch: {directory}")
+        if [source_identity_to_key(row) for row in payload["samples"]] != identities:
+            raise ValueError(f"Training report sample identities or order mismatch: {directory}")
+        fingerprints.append(fingerprint)
+    if fingerprints[0] != fingerprints[1]:
+        raise ValueError("Feature and review dataset fingerprints differ")
+    return {
+        "dataset_fingerprint": fingerprints[0],
+        "feature_model_sha256": compute_file_sha256(feature_model),
+        "feature_assignments_sha256": compute_file_sha256(feature_csv),
+        "feature_training_report_sha256": compute_file_sha256(feature_work_dir / "training_report.json"),
+    }
+
+
 def _align_h5_samples(data_dir: Path, assignments: Sequence[Mapping[str, str]], rf_channel: int):
     """按五项样本身份将 assignments 对齐到 data_dir 中的 H5Sample 列表。"""
     labels = sorted({int(row["original_label"]) for row in assignments})
@@ -200,8 +247,49 @@ def _align_h5_samples(data_dir: Path, assignments: Sequence[Mapping[str, str]], 
     return aligned
 
 
+def _validate_cluster_reviews(
+    work_dir: Path, clusters: Sequence[Mapping[str, str]], *, require_complete: bool,
+) -> dict[int, str]:
+    """固定簇由训练报告指定，仅允许逐样本覆写。普通会话沿用原来的审核要求。"""
+    report = json.loads((work_dir / "training_report.json").read_text(encoding="utf-8"))
+    meta = report.get("training_summary", {}).get("stage2_filtering", {})
+    if meta.get("mode") != "mixed-only":
+        if require_complete and not any(parse_review_boolean(r.get("confirmed", ""), "confirmed") for r in clusters):
+            raise ValueError("cluster_review.csv has no confirmed clusters; finish cluster review before fit-and-propose")
+        return {}
+
+    by_id = {int(row["cluster_id"]): row for row in clusters}
+    original = {int(row["cluster_id"]): row for row in read_csv_records(work_dir / "cluster_review.csv")}
+    locked = {}
+    for action in ("keep", "drop"):
+        cid = meta[f"fixed_{action}_cluster_id"]
+        if cid is None:
+            continue
+        for row in (original.get(cid), by_id.get(cid)):
+            if (
+                row is None or row.get("decision", "").strip().lower() != action
+                or not parse_review_boolean(row.get("confirmed", ""), "confirmed")
+                or parse_review_boolean(row.get("mixed", ""), "mixed")
+            ):
+                raise ValueError(f"Locked cluster C{cid:02d} must remain confirmed {action}")
+        if by_id[cid].get("review_note", "") != original[cid].get("review_note", ""):
+            raise ValueError(f"Locked cluster C{cid:02d} review_note changed")
+        locked[cid] = action
+
+    if require_complete:
+        pending = [
+            f"C{cid:02d}" for cid in range(meta["train_cluster_count"])
+            if cid not in by_id or not by_id[cid].get("decision", "").strip()
+            or not parse_review_boolean(by_id[cid].get("confirmed", ""), "confirmed")
+        ]
+        if pending:
+            raise ValueError(f"Unconfirmed Stage-2 clusters: {', '.join(pending)}")
+    return locked
+
+
 def _write_cluster_review_page(output_dir: Path, work_dir: Path, clusters: Sequence[Mapping[str, str]], rf_channel: int) -> Path:
     """复用 DeepCluster 簇联系表，生成兼容任意通道的离线簇粗审 HTML。"""
+    locked = _validate_cluster_reviews(work_dir, clusters, require_complete=False)
     sheets_dir = output_dir / "cluster_review_sheets"
     sheets_dir.mkdir(parents=True, exist_ok=True)
     sheets = []
@@ -212,19 +300,22 @@ def _write_cluster_review_page(output_dir: Path, work_dir: Path, clusters: Seque
         if not src.is_file():
             raise FileNotFoundError(f"Missing cluster sheet: {src}")
         shutil.copyfile(src, output_dir / rel)
-        sheets.append([cid, size, rel])
+        initial = ""
+        if parse_review_boolean(row.get("confirmed", ""), "confirmed"):
+            initial = "mixed" if parse_review_boolean(row.get("mixed", ""), "mixed") else row["decision"].strip().lower()
+        sheets.append([cid, size, rel, initial, row.get("review_note", ""), cid in locked])
     if not sheets:
         raise ValueError("No clusters available for cluster review page")
-    storage_key = f"probe-cluster-ch{rf_channel}-{work_dir.name}-" + hashlib.sha256(
-        json.dumps([item[:2] for item in sheets]).encode("utf-8")
-    ).hexdigest()[:16]
+    # 备注可能包含 HTML 片段，且初始审核变化后不应复用旧缓存。
+    data = json.dumps(sheets).replace("<", r"\u003c")
+    storage_key = f"probe-cluster-ch{rf_channel}-{work_dir.name}-" + hashlib.sha256(data.encode()).hexdigest()[:16]
     html = (
         _CLUSTER_PAGE
         .replace("__TITLE__", f"CH{rf_channel} · {work_dir.name} 簇级粗审")
         .replace("__PREFIX__", f"CH{rf_channel}")
         .replace("__KEY__", json.dumps(storage_key))
-        .replace("__DATA__", json.dumps(sheets))
         .replace("__FIRST__", sheets[0][2])
+        .replace("__DATA__", data)
     )
     page_path = output_dir / "cluster_review.html"
     page_path.write_text(html, encoding="utf-8")
@@ -301,20 +392,25 @@ def prepare_session(
     work_dir: str | Path,
     data_dir: str | Path,
     output_dir: str | Path,
+    feature_work_dir: str | Path | None = None,
     count: int = 180,
     seed: int = 42,
 ) -> dict[str, object]:
     """为单通道 DeepCluster 目录生成簇级粗审页与探针训练分层盲审包。"""
     work_path = Path(work_dir).expanduser().resolve()
+    feature_path = Path(feature_work_dir).expanduser().resolve() if feature_work_dir is not None else work_path
     data_path = Path(data_dir).expanduser().resolve()
     out_path = Path(output_dir).expanduser().resolve()
     validate_separate_dirs(data_path, out_path)
+    if feature_path != work_path:
+        validate_separate_dirs(feature_path, out_path)
     if out_path.exists():
         raise FileExistsError(f"Refusing to overwrite existing session directory: {out_path}")
     if count < 0:
         raise ValueError("count must be non-negative")
 
     rf_channel, assignments, clusters, hashes = _load_and_validate_work_dir(work_path)
+    hashes.update(_validate_feature_source(work_path, feature_path, rf_channel, assignments, hashes))
     _align_h5_samples(data_path, assignments, rf_channel)
     if count > len(assignments):
         raise ValueError(f"Requested count={count} exceeds available samples ({len(assignments)})")
@@ -336,6 +432,7 @@ def prepare_session(
 
     session = {
         "work_dir": str(work_path),
+        "feature_work_dir": str(feature_path),
         "data_dir": str(data_path),
         "rf_channel": rf_channel,
         "sample_count": len(assignments),
@@ -352,7 +449,7 @@ def prepare_session(
 
 def _load_or_extract_band_features(
     *,
-    work_dir: Path,
+    feature_work_dir: Path,
     data_dir: Path,
     assignments: Sequence[Mapping[str, str]],
     rf_channel: int,
@@ -363,17 +460,20 @@ def _load_or_extract_band_features(
     chunk_size: int,
 ) -> tuple[str, np.ndarray, np.ndarray]:
     """冻结 D2_D3 v1 骨干，提取或复用全量样本的 F4 与调制子带（F3_gain 优先，回退 F3）。"""
-    fingerprint = json.dumps(
-        {"model": hashes["model_sha256"], "assignments": hashes["assignments_sha256"], "rf_channel": rf_channel},
-        sort_keys=True,
-    )
+    # 单目录保留原有缓存格式。跨目录按实际编码器和审核侧行顺序绑定，允许重复调阈值。
+    cache_inputs = {
+        "model": hashes["feature_model_sha256"], "assignments": hashes["assignments_sha256"], "rf_channel": rf_channel,
+    }
+    if "dataset_fingerprint" in hashes:
+        cache_inputs["dataset_fingerprint"] = hashes["dataset_fingerprint"]
+    fingerprint = json.dumps(cache_inputs, sort_keys=True)
     if cache_path.is_file():
         with np.load(cache_path) as saved:
             if saved["fingerprint"].item() != fingerprint:
                 raise ValueError(f"Feature cache fingerprint mismatch: {cache_path}")
             return str(saved["mod_layer"].item()), saved["F4"], saved["mod"]
 
-    model = load_model(work_dir / "deepcluster.pt", device, expected_rf_channel=rf_channel)
+    model = load_model(feature_work_dir / "deepcluster.pt", device, expected_rf_channel=rf_channel)
     mod_layer = "F3_gain" if (model.periodicity_alpha > 0 and model.periodicity_target == "modulation") else "F3"
     samples = _align_h5_samples(data_dir, assignments, rf_channel)
 
@@ -525,10 +625,14 @@ def _render_proposal_report(summary: Mapping[str, object]) -> str:
     lines = [
         f"# CH{summary['rf_channel']} 冻结子带 MIL 探针精筛与保护提案",
         "",
-        f"- 工作目录：`{summary['work_dir']}`",
+        f"- 审核目录：`{summary['work_dir']}`",
+        f"- 特征目录：`{summary['feature_work_dir']}`",
+        f"- 特征模型 SHA-256：`{summary['feature_model_sha256']}`",
+        f"- 审核分配表 SHA-256：`{summary['assignments_sha256']}`",
         f"- 探针双分支：`F4` + `{summary['mod_layer']}`（阈值：`F4 >= {summary['f4_threshold']}` OR `{summary['mod_layer']} >= {summary['mod_threshold']}`）",
         f"- 样本总数：{summary['sample_count']}（基线处置：{summary['base_decision_counts']}）",
         f"- 触发候选复核总数：**{summary['candidate_count']}**（Drop 误删保护 {summary['drop_protection_count']}，Mixed/Quarantine 精筛 {summary['mixed_rescue_count']}）",
+        f"- 各审核簇候选数：{summary['candidate_by_cluster']}",
         "",
     ]
     metrics = summary["probe_test_metrics"]
@@ -579,22 +683,32 @@ def fit_and_propose(
     session_path = Path(session_dir).expanduser().resolve()
     session = json.loads((session_path / "session.json").read_text(encoding="utf-8"))
     work_path = Path(session["work_dir"]).resolve()
+    feature_path = Path(session.get("feature_work_dir", work_path)).resolve()
     data_path = Path(session["data_dir"]).resolve()
     out_path = Path(output_dir).expanduser().resolve() if output_dir else (session_path / "proposal")
     validate_separate_dirs(data_path, out_path)
+    if feature_path != work_path:
+        validate_separate_dirs(feature_path, out_path)
+        validate_separate_dirs(feature_path, session_path)
     if out_path.exists():
         raise FileExistsError(f"Refusing to overwrite existing proposal directory: {out_path}")
     if not (0.0 <= f4_threshold <= 1.0 and 0.0 <= mod_threshold <= 1.0):
         raise ValueError("Thresholds must be within [0, 1]")
 
     rf_channel, assignments, _, hashes = _load_and_validate_work_dir(work_path)
-    if rf_channel != int(session["rf_channel"]) or hashes["model_sha256"] != session["model_sha256"] or hashes["assignments_sha256"] != session["assignments_sha256"]:
+    if rf_channel != int(session["rf_channel"]) or any(session.get(key) != value for key, value in hashes.items()):
         raise ValueError("Work directory artifacts changed since prepare-probe")
+    feature_hashes = _validate_feature_source(work_path, feature_path, rf_channel, assignments, hashes)
+    if "feature_work_dir" in session and any(session.get(key) != value for key, value in feature_hashes.items()):
+        raise ValueError("Feature directory artifacts changed since prepare-probe")
+    hashes.update(feature_hashes)
 
     cluster_csv = Path(cluster_review_path).expanduser().resolve()
+    # 浏览器导出的结论可能不同于原目录，分别固定提案输入和回写前的文件版本。
+    work_cluster_hash = compute_file_sha256(work_path / "cluster_review.csv")
+    work_sample_hash = compute_file_sha256(work_path / "sample_review.csv")
     cluster_rows = _read_csv_strict(cluster_csv)
-    if not any(parse_review_boolean(row.get("confirmed", ""), "confirmed") for row in cluster_rows):
-        raise ValueError("cluster_review.csv has no confirmed clusters; finish cluster review before fit-and-propose")
+    _validate_cluster_reviews(work_path, cluster_rows, require_complete=True)
     existing_sample_reviews = read_csv_records(work_path / "sample_review.csv")
     base_decisions = resolve_deepcluster_decisions(assignments, cluster_rows, existing_sample_reviews)
 
@@ -602,7 +716,7 @@ def fit_and_propose(
     usable_labels = _load_probe_labels(probe_csv, session_path, assignments, data_path, rf_channel)
 
     mod_layer, f4_feats, mod_feats = _load_or_extract_band_features(
-        work_dir=work_path,
+        feature_work_dir=feature_path,
         data_dir=data_path,
         assignments=assignments,
         rf_channel=rf_channel,
@@ -667,7 +781,8 @@ def fit_and_propose(
             candidates.append(record)
 
     out_path.mkdir(parents=True)
-    shutil.copyfile(cluster_csv, out_path / "cluster_review_snapshot.csv")
+    # 特征提取期间外部 CSV 可能被重新导出，快照只使用本次评分读取的记录。
+    write_csv(out_path / "cluster_review_snapshot.csv", cluster_rows, tuple(cluster_rows[0]))
     write_csv(out_path / "probe_scores.csv", score_rows, tuple(score_rows[0]))
     if candidates:
         _write_candidate_review_pack(data_path, out_path / "candidate_review", candidates, rf_channel=rf_channel, seed=seed)
@@ -676,6 +791,7 @@ def fit_and_propose(
     summary = {
         "session_dir": str(session_path),
         "work_dir": str(work_path),
+        "feature_work_dir": str(feature_path),
         "data_dir": str(data_path),
         "rf_channel": rf_channel,
         "sample_count": len(assignments),
@@ -691,6 +807,8 @@ def fit_and_propose(
         "mixed_rescue_count": role_counts.get("probe_mixed_rescue", 0),
         "candidate_by_cluster": dict(sorted(Counter(str(row["cluster_id"]) for row in candidates).items(), key=lambda kv: int(kv[0]))),
         "cluster_review_sha256": compute_file_sha256(out_path / "cluster_review_snapshot.csv"),
+        "work_cluster_review_sha256": work_cluster_hash,
+        "work_sample_review_sha256": work_sample_hash,
         "probe_labels_sha256": compute_file_sha256(probe_csv),
         **hashes,
     }
@@ -713,16 +831,22 @@ def apply_reviews(
     data_path = Path(proposal["data_dir"]).resolve()
     out_path = Path(output_dir).expanduser().resolve() if output_dir else (prop_path / "applied")
     validate_separate_dirs(data_path, out_path)
+    feature_path = Path(proposal.get("feature_work_dir", work_path)).resolve()
+    if feature_path != work_path:
+        validate_separate_dirs(feature_path, out_path)
+        if write_work_dir:
+            validate_separate_dirs(feature_path, work_path)
     if out_path.exists():
         raise FileExistsError(f"Refusing to overwrite existing applied directory: {out_path}")
 
     rf_channel, assignments, _, hashes = _load_and_validate_work_dir(work_path)
-    if rf_channel != int(proposal["rf_channel"]) or hashes["assignments_sha256"] != proposal["assignments_sha256"]:
-        raise ValueError("Work directory assignments changed since fit-and-propose")
+    if rf_channel != int(proposal["rf_channel"]) or any(proposal.get(key) != value for key, value in hashes.items()):
+        raise ValueError("Work directory artifacts changed since fit-and-propose")
     snapshot_path = prop_path / "cluster_review_snapshot.csv"
     if compute_file_sha256(snapshot_path) != proposal["cluster_review_sha256"]:
         raise ValueError("cluster_review_snapshot.csv fingerprint mismatch")
     cluster_rows = _read_csv_strict(snapshot_path)
+    _validate_cluster_reviews(work_path, cluster_rows, require_complete=True)
 
     existing_samples = read_csv_records(work_path / "sample_review.csv")
     existing_fields = list(existing_samples[0]) if existing_samples else [
@@ -793,6 +917,12 @@ def apply_reviews(
     # 合并后立即走正式 resolve_deepcluster_decisions 严格校验，确保可直接对接 export_deepcluster_manifest.py。
     after_decisions = resolve_deepcluster_decisions(assignments, cluster_rows, merged_samples)
 
+    if write_work_dir:
+        for stem in ("cluster_review", "sample_review"):
+            expected = proposal.get(f"work_{stem}_sha256")
+            if expected is not None and compute_file_sha256(work_path / f"{stem}.csv") != expected:
+                raise ValueError(f"{stem}.csv changed since fit-and-propose; regenerate the proposal before writing")
+
     out_path.mkdir(parents=True)
     cluster_fields = tuple(cluster_rows[0]) if cluster_rows else CLUSTER_REVIEW_FIELDS
     write_csv(out_path / "cluster_review.csv", cluster_rows, cluster_fields)
@@ -831,27 +961,34 @@ _CLUSTER_PAGE = r"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>
 body{font:16px system-ui;color:#163342;margin:0;background:#f4f7f8}
 header{position:sticky;top:0;background:white;padding:12px;line-height:2.5;border-bottom:1px solid #d8e2e4}
 button{padding:7px 12px;margin:2px;border:1px solid #91a4ac;border-radius:5px;cursor:pointer;background:white}
-.active{background:#12645b;color:white}img{display:block;width:100%}span{color:#176157}
+.active{background:#12645b;color:white}button:disabled{cursor:not-allowed}img{display:block;width:100%}span{color:#176157}
 </style>
 <header><b id="status"></b> <button onclick="move(-1)">←</button><button onclick="move(1)">→</button>
 <button onclick="save()">导出 cluster_review.csv</button> <span id="msg"></span><br>
 <button data-v="keep">1 保留图传</button><button data-v="drop">2 剔除非图传</button>
 <button data-v="mixed">3 混合簇</button><button data-v="quarantine">4 无法判断</button>
-<button data-v="">0 待审</button>　混合或无法判断均隔离，后续由双探针精筛。点击图片查看原图。</header>
+<button data-v="">0 待审</button>　混合或无法判断均隔离，后续由双探针精筛。点击图片查看原图。<div id="note"></div></header>
 <a id="link" target="_blank"><img id="sheet" src="__FIRST__" alt="簇图加载失败，请检查同目录 cluster_review_sheets"></a>
 <script>
 const rows=__DATA__, key=__KEY__;
-let answers={},i=0;
+const answers={};
+let i=0;
 const el=id=>document.getElementById(id), buttons=document.querySelectorAll('[data-v]');
-try{answers=JSON.parse(localStorage.getItem(key)||'{}')}catch{el('msg').textContent='缓存不可用，请及时导出'}
+let cached={};
+try{cached=JSON.parse(localStorage.getItem(key)||'{}')||{}}catch{el('msg').textContent='缓存不可用，请及时导出'}
+for(const [id,,,initial,,locked] of rows){
+ answers[id]=!locked&&['','keep','drop','mixed','quarantine'].includes(cached[id])?cached[id]:initial;
+}
 function show(){
- const [id,n,src]=rows[i], done=rows.filter(r=>answers[r[0]]).length;
+ const [id,n,src,,note,locked]=rows[i], done=rows.filter(r=>answers[r[0]]).length;
  el('status').textContent='__PREFIX__ / C'+String(id).padStart(2,'0')+' · '+n+' 张　'+(i+1)+' / '+rows.length+'　已审 '+done;
+ el('note').textContent=(locked?'整簇结论已锁定，仅允许逐样本覆写。 ':'')+note;
  el('sheet').src=el('link').href=src;
- buttons.forEach(b=>b.classList.toggle('active',b.dataset.v===(answers[id]||'')));
+ buttons.forEach(b=>{b.disabled=locked;b.classList.toggle('active',b.dataset.v===answers[id])});
 }
 function move(d){i=Math.max(0,Math.min(rows.length-1,i+d));show();window.scrollTo(0,0)}
 function choose(v){
+ if(rows[i][5])return;
  answers[rows[i][0]]=v;
  try{localStorage.setItem(key,JSON.stringify(answers))}catch{el('msg').textContent='缓存不可用，请及时导出'}
  move(v?1:0)
@@ -864,8 +1001,10 @@ document.onkeydown=e=>{
 };
 function save(){
  const lines=['cluster_id,cluster_size,sheet_path,decision,confirmed,mixed,review_note'];
- for(const [id,n,path] of rows){
-  const v=answers[id];lines.push([id,n,path,!v||v==='mixed'?'quarantine':v,!!v,v==='mixed',''].join(','));
+ for(const [id,n,path,initial,note,locked] of rows){
+  const v=locked?initial:answers[id];
+  const quotedNote='"'+note.replace(/"/g,'""')+'"';
+  lines.push([id,n,path,!v||v==='mixed'?'quarantine':v,!!v,v==='mixed',quotedNote].join(','));
  }
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([lines.join('\r\n')],{type:'text/csv'}));
  a.download='cluster_review.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)

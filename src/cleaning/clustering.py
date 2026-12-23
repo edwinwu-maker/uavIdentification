@@ -502,8 +502,13 @@ def _train_deepcluster_epoch(
     with torch.no_grad():
         head.weight.copy_(torch.from_numpy(prototypes))
     head.to(device)
-    # 分类头权重前向已做行归一化，不施加 weight decay。
-    head_optimizer = _make_adamw(head.parameters(), lr=learning_rate * head_lr_scale, weight_decay=0.0, device=device)
+    if head_lr_scale == 0:
+        # 每个外轮重新计算原型，内轮只冻结权重，保留分类损失到编码器的梯度。
+        head.weight.requires_grad_(False)
+        head_optimizer = None
+    else:
+        # 分类头权重前向已做行归一化，不施加 weight decay。
+        head_optimizer = _make_adamw(head.parameters(), lr=learning_rate * head_lr_scale, weight_decay=0.0, device=device)
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
     autocast_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if amp_dtype is not None else nullcontext()
     model.train()
@@ -576,7 +581,8 @@ def _train_deepcluster_epoch(
                     mod_batch = mod_batch.to(memory_format=torch.channels_last)
 
             encoder_optimizer.zero_grad(set_to_none=True)
-            head_optimizer.zero_grad(set_to_none=True)
+            if head_optimizer is not None:
+                head_optimizer.zero_grad(set_to_none=True)
             with autocast_ctx:
                 feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
                 logits = head(feats)
@@ -588,12 +594,14 @@ def _train_deepcluster_epoch(
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.step(encoder_optimizer)
-                scaler.step(head_optimizer)
+                if head_optimizer is not None:
+                    scaler.step(head_optimizer)
                 scaler.update()
             else:
                 loss.backward()
                 encoder_optimizer.step()
-                head_optimizer.step()
+                if head_optimizer is not None:
+                    head_optimizer.step()
 
             loss_sum.add_(loss.detach().float() * inputs.shape[0])
 
@@ -618,9 +626,11 @@ def validate_training_schedule(
     """在读取训练数据或分配设备内存前检查轮次、批量与学习率。"""
     if n_clusters < 2:
         raise ValueError("n_clusters must be >= 2")
+    if not np.isfinite(head_lr_scale) or head_lr_scale < 0:
+        raise ValueError("DeepCluster head_lr_scale must be finite and non-negative")
     for name, val in (
         ("batch_size", batch_size), ("epochs", epochs), ("inner_epochs", inner_epochs),
-        ("learning_rate", learning_rate), ("head_lr_scale", head_lr_scale), ("cosine_scale", cosine_scale),
+        ("learning_rate", learning_rate), ("cosine_scale", cosine_scale),
     ):
         if not np.isfinite(val) or val <= 0:
             raise ValueError(f"DeepCluster {name} must be positive")

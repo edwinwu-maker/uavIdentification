@@ -1,6 +1,7 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_frozen --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_sqrt --n-clusters 40 --cluster-sampling inverse-sqrt --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/p0 --augment-noise-std-range 0 0.05 --augment-time-mask-prob 0.7 --augment-time-mask-width 24 64 --label-smoothing 0.1 --warmup-epochs 5
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0
@@ -95,7 +96,8 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--cluster-sampling", choices=("inverse", "inverse-sqrt"), default="inverse",
                        help="Sample weights by cluster size n: 1/n (default) or 1/sqrt(n)")
     train.add_argument("--learning-rate", type=float, default=1e-4)
-    train.add_argument("--head-lr-scale", type=float, default=5.0, help="Cosine head LR multiplier")
+    train.add_argument("--head-lr-scale", type=float, default=5.0,
+                       help="Cosine head LR multiplier (0 freezes the prototypes within each round)")
     train.add_argument("--cosine-scale", type=float, default=10.0, help="Cosine classifier logit scale")
     train.add_argument("--label-smoothing", type=float, default=0.0, help="Pseudo-label CE smoothing in [0, 1)")
     train.add_argument("--warmup-epochs", type=int, default=0, help="Linear LR warmup in outer epochs (0 disables)")
@@ -194,7 +196,16 @@ def _select_samples(args: argparse.Namespace) -> list[H5Sample]:
     return samples
 
 
-def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.device) -> DeepClusterResult:
+def _training_clock(device: torch.device) -> float:
+    """等待设备完成异步任务，确保训练计时不跨越预加载和审核阶段。"""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+    return time.perf_counter()
+
+
+def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.device) -> tuple[DeepClusterResult, float]:
     # 预加载张量只在训练期间持有，生成审核图与 t-SNE 前即可释放。
     preload_start = time.perf_counter()
     stft_tensors = preload_pooled_stft(samples, output_size=StftCNN.input_size, device=device)
@@ -214,7 +225,8 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
         args.periodicity_target, args.mod_embedding_beta, model.latent_dim, sum(p.numel() for p in model.parameters()),
     )
 
-    return train_deepcluster(
+    start = _training_clock(device)
+    result = train_deepcluster(
         model, stft_tensors, device=device, **_training_schedule(args),
         augment_time_roll=args.augment_time_roll, augment_noise_std=args.augment_noise_std,
         augment_noise_std_range=args.augment_noise_std_range, augment_time_mask_prob=args.augment_time_mask_prob,
@@ -222,6 +234,7 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
         warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
         use_amp=args.amp, seed=args.seed, logger=logger,
     )
+    return result, _training_clock(device) - start
 
 
 def _merge_sample_reviews(
@@ -495,6 +508,7 @@ def _save_results(
     cluster_centers: np.ndarray,
     fingerprint: str,
     fingerprint_payload: dict[str, object],
+    training_seconds: float,
     split: Stage2Split | None = None,
 ) -> None:
     # 训练期间目录可能已被其他任务写入，落盘前再次检查。
@@ -520,11 +534,13 @@ def _save_results(
     )
     architecture = _architecture(train_result.model)
     summary = _training_summary(train_result, args.epochs)
+    summary["training_seconds"] = training_seconds
     if split is not None:
         summary["stage2_filtering"] = split.metadata
     metadata = {
         **architecture, "model_variant": "d2_d3_v1", "in_channels": 1,
-        "model_type": "stft_light_cnn", "algorithm": "deepcluster_v1", "feature_transform": "l2",
+        "model_type": "stft_light_cnn", "feature_transform": "l2",
+        "algorithm": "deepcluster_v2" if args.head_lr_scale == 0 else "deepcluster_v1",
         "encode_batch_size": args.encode_batch_size,
         "dataset_fingerprint": fingerprint,
         "fingerprint_payload": fingerprint_payload,
@@ -588,7 +604,7 @@ def main(argv: list[str] | None = None) -> None:
 
     work_dir.mkdir(parents=True, exist_ok=True)
     train_samples = samples if split is None else [samples[idx] for idx in split.active_indices]
-    train_result = _train(args, train_samples, device)
+    train_result, training_seconds = _train(args, train_samples, device)
     if split is not None:
         output_result, cluster_centers = _merge_stage2_samples(
             args, samples, train_result, split, device,
@@ -598,7 +614,7 @@ def main(argv: list[str] | None = None) -> None:
         cluster_centers = train_result.kmeans.cluster_centers_
     _save_results(
         args, work_dir, samples, train_result, output_result, cluster_centers,
-        fingerprint, fingerprint_payload, split=split,
+        fingerprint, fingerprint_payload, training_seconds, split=split,
     )
 
 
