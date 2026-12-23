@@ -11,6 +11,7 @@ Usage:
   python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_al --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_stage2_K30 --exclude-drop-work-dir outputs/CH0_AL_f512_t512_K60_ep30_seed43 --retain-drop-boundary-ratio 0.03 --n-clusters 30 --warmup-epochs 2 --label-smoothing 0 --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/CH1_AL_stage2_mixed_K15_ep30_seed43 --exclude-drop-work-dir outputs/CH1_AL_f512_t512_K40_ep30_seed43 --stage2-mode mixed-only --n-clusters 15 --cluster-sampling inverse-sqrt --warmup-epochs 2 --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_bg_damped --bg-suppression-mode damped-subspace --bg-inloop-apply kmeans-and-head --bg-subspace-rank 16 --bg-damped-eps 0.15 --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
 """
 
 from __future__ import annotations
@@ -26,14 +27,17 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+import h5py
 import numpy as np
 import torch
 
 from src.cleaning.clustering import (
     DeepClusterResult,
+    apply_background_transform_numpy,
     compute_mod_distance_share,
     stft_embedding_encoder,
     train_deepcluster,
+    validate_bg_suppression_options,
     validate_training_options,
     validate_training_schedule,
 )
@@ -51,10 +55,11 @@ from src.cleaning.review import (
 )
 from src.cleaning.visualization import write_deepcluster_tsne
 from src.data.h5_index import H5Sample
-from src.data.labels import UAV_LABELS
+from src.data.h5_schema import feature_settings, read_h5_metadata
+from src.data.labels import BACKGROUND_LABEL, UAV_LABELS
 from src.models import StftCNN
 from src.utils.device import default_device, set_random_seed, setup_device
-from src.utils.files import read_csv_records, write_json
+from src.utils.files import list_files_by_suffix, read_csv_records, write_json
 from src.utils.logger import log_current_command, logger
 
 
@@ -119,6 +124,18 @@ def _build_parser() -> argparse.ArgumentParser:
                          help="Probability of masking one time interval per sample with per-row P20")
     augment.add_argument("--augment-time-mask-width", type=int, nargs=2, default=(24, 64), metavar=("MIN", "MAX"),
                          help="Inclusive time mask width range in frames (default: 24 64)")
+
+    bg = parser.add_argument_group("Background suppression")
+    bg.add_argument("--bg-suppression-mode", choices=("none", "whiten", "damped-subspace"), default="none",
+                    help="In-loop T0000 background feature suppression mode (default: none)")
+    bg.add_argument("--bg-inloop-apply", choices=("kmeans-only", "kmeans-and-head"), default="kmeans-and-head",
+                    help="Apply background transform only to KMeans or to both KMeans and cosine head")
+    bg.add_argument("--bg-whiten-eta", type=float, default=0.60,
+                    help="Covariance shrinkage factor in (0, 1] for whiten mode (default: 0.60)")
+    bg.add_argument("--bg-subspace-rank", type=int, default=16,
+                    help="Top-r singular directions of T0000 to project out in damped-subspace mode (default: 16)")
+    bg.add_argument("--bg-damped-eps", type=float, default=0.15,
+                    help="Positive damping constant appended in damped-subspace mode (default: 0.15)")
     return parser
 
 
@@ -146,6 +163,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         validate_training_options(
             args.augment_noise_std, args.augment_noise_std_range, args.augment_time_mask_prob,
             args.augment_time_mask_width, args.label_smoothing, args.warmup_epochs, StftCNN.input_size[-1],
+        )
+        validate_bg_suppression_options(
+            args.bg_suppression_mode, args.bg_inloop_apply,
+            args.bg_whiten_eta, args.bg_subspace_rank, args.bg_damped_eps,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -199,6 +220,75 @@ def _select_samples(args: argparse.Namespace) -> list[H5Sample]:
     return samples
 
 
+_CLUSTERING_STFT_SHAPES = ((512, 512), (1024, 1024))
+
+
+def _select_bg_samples(
+    args: argparse.Namespace,
+    uav_reference_path: str | None = None,
+) -> list[H5Sample]:
+    """扫描目录中 T0000*.h5 的单通道背景样本，严禁混入 UAV 列表或数据指纹。"""
+    root = Path(args.data_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"H5 directory does not exist: {root}")
+    target_channel = args.rf_channels[0]
+    bg_paths = [
+        Path(file_path)
+        for file_path in list_files_by_suffix(str(root), ".h5")
+        if Path(file_path).stem.split("_")[0] == "T0000"
+    ]
+    if not bg_paths:
+        raise ValueError(f"No T0000*.h5 background files found in {root}")
+
+    reference: dict[str, tuple[Path, object]] = {}
+    if uav_reference_path is not None:
+        ref_path = Path(uav_reference_path)
+        with h5py.File(ref_path, "r", rdcc_nbytes=0) as h5f:
+            ref_meta = read_h5_metadata(h5f, "stft", require_indices=True)
+            ref_settings = feature_settings(h5f, "stft")
+        if ref_meta.rf_mode is not None:
+            ref_settings["rf_mode"] = ref_meta.rf_mode
+        for key, value in ref_settings.items():
+            reference[key] = (ref_path, value)
+
+    bg_samples: list[H5Sample] = []
+    for path in bg_paths:
+        with h5py.File(path, "r", rdcc_nbytes=0) as h5f:
+            meta = read_h5_metadata(h5f, "stft", require_indices=True)
+            settings = feature_settings(h5f, "stft")
+            if meta.rf_mode != "independent":
+                raise ValueError(f"Background H5 must use rf_mode='independent', got {meta.rf_mode!r}: {path}")
+            if "cleaning_manifest_sha256" in h5f.attrs:
+                raise ValueError(f"Expected uncleaned independent candidates for background H5: {path}")
+        if settings["spatial_shape"] not in _CLUSTERING_STFT_SHAPES:
+            h, w = settings["spatial_shape"]
+            allowed = ", ".join(f"{f}x{t}" for f, t in _CLUSTERING_STFT_SHAPES)
+            raise ValueError(f"Expected {allowed} STFT in {path}, got {h}x{w}")
+        settings["rf_mode"] = meta.rf_mode
+        for key, value in settings.items():
+            source, expected = reference.setdefault(key, (path, value))
+            if not np.array_equal(value, expected):
+                raise ValueError(f"Inconsistent background H5 {key}: {source} = {expected}, {path} = {value}")
+        filename = str(path)
+        for row, label in enumerate(meta.labels):
+            if int(label) == BACKGROUND_LABEL and int(meta.rf_channels[row]) == target_channel:
+                bg_samples.append(H5Sample(
+                    filename,
+                    row,
+                    BACKGROUND_LABEL,
+                    target_channel,
+                    None if meta.source_indices is None else int(meta.source_indices[row]),
+                ))
+
+    if len(bg_samples) < 2:
+        raise ValueError(
+            f"Background suppression requires at least 2 T0000 samples on rf_channel={target_channel}, "
+            f"found {len(bg_samples)} in {root}"
+        )
+    logger.info("Selected %d background T0000 samples for rf_channel=%d", len(bg_samples), target_channel)
+    return bg_samples
+
+
 def _training_clock(device: torch.device) -> float:
     """等待设备完成异步任务，确保训练计时不跨越预加载和审核阶段。"""
     if device.type == "cuda":
@@ -208,7 +298,12 @@ def _training_clock(device: torch.device) -> float:
     return time.perf_counter()
 
 
-def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.device) -> tuple[DeepClusterResult, float]:
+def _train(
+    args: argparse.Namespace,
+    samples: list[H5Sample],
+    device: torch.device,
+    bg_samples: list[H5Sample] | None = None,
+) -> tuple[DeepClusterResult, float]:
     # 预加载张量只在训练期间持有，生成审核图与 t-SNE 前即可释放。
     preload_start = time.perf_counter()
     stft_tensors = preload_pooled_stft(samples, output_size=StftCNN.input_size, device=device)
@@ -216,6 +311,14 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
         "Preloaded %d pooled STFT tensors into RAM (%.1f MiB) in %.2fs",
         len(samples), stft_tensors.nbytes / (1024 * 1024), time.perf_counter() - preload_start,
     )
+    bg_stft_tensors: torch.Tensor | None = None
+    if bg_samples:
+        bg_preload_start = time.perf_counter()
+        bg_stft_tensors = preload_pooled_stft(bg_samples, output_size=StftCNN.input_size, device=device)
+        logger.info(
+            "Preloaded %d background T0000 STFT tensors into RAM (%.1f MiB) in %.2fs",
+            len(bg_samples), bg_stft_tensors.nbytes / (1024 * 1024), time.perf_counter() - bg_preload_start,
+        )
 
     model = StftCNN(
         mod_tau=args.mod_tau, stft_time_topk=args.stft_time_topk, periodicity_alpha=args.periodicity_alpha,
@@ -238,6 +341,12 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
         augment_time_mask_width=args.augment_time_mask_width, label_smoothing=args.label_smoothing,
         warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
         use_amp=args.amp, seed=args.seed, logger=logger,
+        bg_stft_tensors=bg_stft_tensors,
+        bg_suppression_mode=args.bg_suppression_mode,
+        bg_inloop_apply=args.bg_inloop_apply,
+        bg_whiten_eta=args.bg_whiten_eta,
+        bg_subspace_rank=args.bg_subspace_rank,
+        bg_damped_eps=args.bg_damped_eps,
     )
     return result, _training_clock(device) - start
 
@@ -452,10 +561,15 @@ def _merge_stage2_samples(
             )
             embeddings = encode(inputs)
             del inputs
-            norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-            if not np.isfinite(norms).all() or np.any(norms <= 1e-12):
-                raise ValueError("Stage-2 model produced non-finite or zero-norm features on excluded samples")
-            full_features[indices] = embeddings / norms
+            bg_transform = getattr(result, "bg_transform", None)
+            if bg_transform is not None:
+                # 启用背景抑制时同步对固定组施加最终背景变换，保持全量审核特征维度一致。
+                full_features[indices] = apply_background_transform_numpy(embeddings, bg_transform)
+            else:
+                norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+                if not np.isfinite(norms).all() or np.any(norms <= 1e-12):
+                    raise ValueError("Stage-2 model produced non-finite or zero-norm features on excluded samples")
+                full_features[indices] = embeddings / norms
 
     # 追加中心仅用于审核距离，不参与 KMeans 预测。
     assignments = np.empty(total, dtype=np.int64)
@@ -516,6 +630,7 @@ def _save_results(
     training_seconds: float,
     split: Stage2Split | None = None,
     peak_cuda_memory_mb: float | None = None,
+    bg_sample_count: int = 0,
 ) -> None:
     # 训练期间目录可能已被其他任务写入，落盘前再次检查。
     _check_work_dir(work_dir)
@@ -545,6 +660,17 @@ def _save_results(
     summary["max_forward_batch"] = min(args.batch_size, len(train_result.assignments)) * args.num_views
     if split is not None:
         summary["stage2_filtering"] = split.metadata
+    bg_transform = getattr(train_result, "bg_transform", None)
+    bg_suppression = {
+        "mode": args.bg_suppression_mode,
+        "inloop_apply": args.bg_inloop_apply,
+        "whiten_eta": float(args.bg_whiten_eta),
+        "subspace_rank": int(args.bg_subspace_rank),
+        "damped_eps": float(args.bg_damped_eps),
+        "bg_sample_count": int(bg_sample_count),
+        "bg_effective_rank": None if bg_transform is None else float(bg_transform.effective_rank),
+        "output_dim": int(train_result.model.latent_dim if bg_transform is None else bg_transform.output_dim),
+    }
     metadata = {
         **architecture, "model_variant": "d2_d3_v1", "in_channels": 1,
         "model_type": "stft_light_cnn", "feature_transform": "l2",
@@ -552,6 +678,7 @@ def _save_results(
         "encode_batch_size": args.encode_batch_size,
         "dataset_fingerprint": fingerprint,
         "fingerprint_payload": fingerprint_payload,
+        "bg_suppression": bg_suppression,
         "parameters": vars(args) | architecture | {
             "reuse_review_dir": str(args.reuse_review_dir) if args.reuse_review_dir else None,
             "exclude_drop_work_dir": str(args.exclude_drop_work_dir) if args.exclude_drop_work_dir else None,
@@ -596,6 +723,11 @@ def main(argv: list[str] | None = None) -> None:
     set_random_seed(args.seed)
     device = setup_device(args.device, logger)
     samples = _select_samples(args)
+    bg_samples = (
+        _select_bg_samples(args, uav_reference_path=samples[0].path)
+        if args.bg_suppression_mode != "none"
+        else None
+    )
     fingerprint, fingerprint_payload = compute_dataset_fingerprint(samples, logger, input_size=StftCNN.input_size)
     if args.reuse_review_dir is not None:
         validate_review_fingerprint(args.reuse_review_dir.expanduser(), fingerprint)
@@ -612,7 +744,7 @@ def main(argv: list[str] | None = None) -> None:
 
     work_dir.mkdir(parents=True, exist_ok=True)
     train_samples = samples if split is None else [samples[idx] for idx in split.active_indices]
-    train_result, training_seconds = _train(args, train_samples, device)
+    train_result, training_seconds = _train(args, train_samples, device, bg_samples=bg_samples)
     peak_mb = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else None
     if split is not None:
         output_result, cluster_centers = _merge_stage2_samples(
@@ -624,6 +756,7 @@ def main(argv: list[str] | None = None) -> None:
     _save_results(
         args, work_dir, samples, train_result, output_result, cluster_centers,
         fingerprint, fingerprint_payload, training_seconds, split=split, peak_cuda_memory_mb=peak_mb,
+        bg_sample_count=len(bg_samples) if bg_samples else 0,
     )
 
 

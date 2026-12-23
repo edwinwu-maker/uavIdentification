@@ -20,6 +20,21 @@ from src.models import StftCNN
 
 
 @dataclass
+class BackgroundTransform:
+    """背景（T0000）特征空间抑制变换参数，支持正则化白化与阻尼子空间投影。"""
+
+    mode: str
+    mean: np.ndarray | None = None
+    whitening_matrix: np.ndarray | None = None
+    subspace_basis: np.ndarray | None = None
+    damped_eps: float = 0.15
+    whiten_eta: float = 0.60
+    subspace_rank: int = 16
+    effective_rank: float = 0.0
+    output_dim: int = 0
+
+
+@dataclass
 class DeepClusterResult:
     """保存训练后的编码器、特征、聚类结果及训练历史。"""
 
@@ -32,6 +47,7 @@ class DeepClusterResult:
     history: list[dict]
     final_initial_nmi: float
     final_reassignment_nmi: float
+    bg_transform: BackgroundTransform | None = None
 
 
 def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | None:
@@ -307,7 +323,206 @@ def compute_mod_distance_share(
     total = float(variance.sum())
     if total <= 0.0:
         return 0.0
-    return float(variance[fused_embedding_dim:].sum() / total)
+    # 精准切片调制分支区间，避免 385 维阻尼扩展维被计入调制分支。
+    return float(variance[fused_embedding_dim : fused_embedding_dim + mod_embedding_dim].sum() / total)
+
+
+def validate_bg_suppression_options(
+    mode: str,
+    inloop_apply: str,
+    whiten_eta: float,
+    subspace_rank: int,
+    damped_eps: float,
+) -> None:
+    """校验背景抑制模式与超参数边界，供 CLI 和训练入口共用。"""
+    if mode not in ("none", "whiten", "damped-subspace"):
+        raise ValueError(f"Unknown bg_suppression_mode: {mode!r}")
+    if inloop_apply not in ("kmeans-only", "kmeans-and-head"):
+        raise ValueError(f"Unknown bg_inloop_apply: {inloop_apply!r}")
+    if isinstance(whiten_eta, bool) or not np.isfinite(whiten_eta) or not (0.0 < whiten_eta <= 1.0):
+        raise ValueError("bg_whiten_eta must be finite and in (0, 1]")
+    if isinstance(subspace_rank, bool) or not isinstance(subspace_rank, int) or subspace_rank < 1:
+        raise ValueError("bg_subspace_rank must be an integer >= 1")
+    if isinstance(damped_eps, bool) or not np.isfinite(damped_eps) or damped_eps <= 0.0:
+        raise ValueError("bg_damped_eps must be finite and > 0")
+
+
+def _compute_shannon_effective_rank(centered_unit_bg: np.ndarray) -> float:
+    """计算中心化单位背景特征的 Shannon 熵有效秩（Roy & Vetterli）。"""
+    singular_values = np.linalg.svd(centered_unit_bg, compute_uv=False)
+    singular_values = singular_values[singular_values > 1e-12]
+    if singular_values.size == 0:
+        return 0.0
+    probs = singular_values / singular_values.sum()
+    return float(np.exp(-np.sum(probs * np.log(probs))))
+
+
+def fit_background_transform(
+    bg_embeddings: np.ndarray,
+    *,
+    mode: str,
+    whiten_eta: float = 0.60,
+    subspace_rank: int = 16,
+    damped_eps: float = 0.15,
+) -> BackgroundTransform:
+    """在 float64 单位球面上拟合背景（T0000）特征抑制变换。"""
+    if mode not in ("whiten", "damped-subspace"):
+        raise ValueError(f"fit_background_transform requires mode 'whiten' or 'damped-subspace', got {mode!r}")
+    validate_bg_suppression_options(mode, "kmeans-and-head", whiten_eta, subspace_rank, damped_eps)
+    _validate_embeddings(bg_embeddings)
+
+    raw = np.asarray(bg_embeddings, dtype=np.float64)
+    norms = np.linalg.norm(raw, axis=1, keepdims=True)
+    if not np.isfinite(norms).all() or np.any(norms <= 1e-12):
+        raise ValueError("Background embeddings contain non-finite or zero-norm rows")
+    unit_bg = raw / norms
+
+    mu = unit_bg.mean(axis=0, keepdims=True)
+    bc = unit_bg - mu
+    eff_rank = _compute_shannon_effective_rank(bc)
+
+    if mode == "whiten":
+        cov = (bc.T @ bc) / max(len(bc) - 1, 1)
+        avg_var = float(np.trace(cov) / cov.shape[0])
+        cov_reg = (1.0 - whiten_eta) * cov + whiten_eta * avg_var * np.eye(cov.shape[0], dtype=np.float64)
+        eigvals, eigvecs = np.linalg.eigh(cov_reg)
+        eigvals = np.maximum(eigvals, 1e-12)
+        w = (eigvecs * (1.0 / np.sqrt(eigvals))) @ eigvecs.T
+        return BackgroundTransform(
+            mode="whiten",
+            mean=mu,
+            whitening_matrix=w,
+            whiten_eta=float(whiten_eta),
+            subspace_rank=int(subspace_rank),
+            damped_eps=float(damped_eps),
+            effective_rank=eff_rank,
+            output_dim=int(unit_bg.shape[1]),
+        )
+
+    if subspace_rank > min(unit_bg.shape):
+        raise ValueError(
+            f"subspace_rank ({subspace_rank}) exceeds min(bg_embeddings.shape) ({min(unit_bg.shape)})"
+        )
+    # 阻尼子空间直接在非中心化单位背景矩阵上提取主方向，覆盖背景均值与主漂移方向。
+    _, _, vt = np.linalg.svd(unit_bg, full_matrices=False)
+    ur = vt[:subspace_rank].copy()
+    return BackgroundTransform(
+        mode="damped-subspace",
+        subspace_basis=ur,
+        whiten_eta=float(whiten_eta),
+        subspace_rank=int(subspace_rank),
+        damped_eps=float(damped_eps),
+        effective_rank=eff_rank,
+        output_dim=int(unit_bg.shape[1] + 1),
+    )
+
+
+def apply_background_transform_numpy(
+    embeddings: np.ndarray,
+    transform: BackgroundTransform,
+) -> np.ndarray:
+    """在 float64 下施加背景抑制并 L2 归一化，返回 float32 单位特征矩阵。"""
+    arr = np.asarray(embeddings, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0 or not np.isfinite(arr).all():
+        raise ValueError("embeddings must be a non-empty finite 2D array")
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    if not np.isfinite(norms).all() or np.any(norms <= 1e-12):
+        raise ValueError("embeddings contain non-finite or zero-norm rows")
+    u = arr / norms
+
+    if transform.mode == "whiten":
+        if transform.mean is None or transform.whitening_matrix is None:
+            raise ValueError("Whiten BackgroundTransform requires mean and whitening_matrix")
+        if u.shape[1] != transform.whitening_matrix.shape[0]:
+            raise ValueError(
+                f"Embedding dim {u.shape[1]} does not match whitening_matrix dim {transform.whitening_matrix.shape[0]}"
+            )
+        y = (u - transform.mean) @ transform.whitening_matrix
+        y_norms = np.linalg.norm(y, axis=1, keepdims=True)
+        if not np.isfinite(y_norms).all() or np.any(y_norms <= 1e-12):
+            raise ValueError("Whitening transform produced non-finite or zero-norm features")
+        return (y / y_norms).astype(np.float32)
+
+    if transform.mode == "damped-subspace":
+        if transform.subspace_basis is None:
+            raise ValueError("Damped-subspace BackgroundTransform requires subspace_basis")
+        if u.shape[1] != transform.subspace_basis.shape[1]:
+            raise ValueError(
+                f"Embedding dim {u.shape[1]} does not match subspace_basis dim {transform.subspace_basis.shape[1]}"
+            )
+        ur = transform.subspace_basis
+        u_perp = u - (u @ ur.T) @ ur
+        eps = float(transform.damped_eps)
+        denom = np.sqrt(np.sum(u_perp * u_perp, axis=1, keepdims=True) + eps * eps)
+        eps_col = np.full((u.shape[0], 1), eps, dtype=np.float64)
+        return (np.concatenate((u_perp, eps_col), axis=1) / denom).astype(np.float32)
+
+    raise ValueError(f"Unsupported BackgroundTransform mode: {transform.mode!r}")
+
+
+class _FrozenBgTransformModule(nn.Module):
+    """将冻结的背景抑制矩阵以 buffer 形式预置到目标设备，避免训练内循环重复 H2D 拷贝。"""
+
+    def __init__(self, transform: BackgroundTransform, *, device: torch.device, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.mode = transform.mode
+        self.damped_eps = float(transform.damped_eps)
+        self.eps = float(eps)
+        if self.mode == "whiten":
+            if transform.mean is None or transform.whitening_matrix is None:
+                raise ValueError("Whiten BackgroundTransform requires mean and whitening_matrix")
+            self.expected_in_dim = int(transform.whitening_matrix.shape[0])
+            self.register_buffer("mean", torch.as_tensor(transform.mean, dtype=torch.float32, device=device))
+            self.register_buffer(
+                "whitening_matrix",
+                torch.as_tensor(transform.whitening_matrix, dtype=torch.float32, device=device),
+            )
+            self.register_buffer("subspace_basis", None)
+        elif self.mode == "damped-subspace":
+            if transform.subspace_basis is None:
+                raise ValueError("Damped-subspace BackgroundTransform requires subspace_basis")
+            self.expected_in_dim = int(transform.subspace_basis.shape[1])
+            self.register_buffer("mean", None)
+            self.register_buffer("whitening_matrix", None)
+            self.register_buffer(
+                "subspace_basis",
+                torch.as_tensor(transform.subspace_basis, dtype=torch.float32, device=device),
+            )
+        else:
+            raise ValueError(f"Unsupported BackgroundTransform mode: {self.mode!r}")
+
+    def forward(self, embeddings: torch.Tensor) -> torch.Tensor:
+        if embeddings.ndim != 2:
+            raise ValueError(f"Expected 2D embeddings tensor, got shape {tuple(embeddings.shape)}")
+        if embeddings.shape[1] != self.expected_in_dim:
+            raise ValueError(
+                f"Embedding dim {embeddings.shape[1]} does not match transform input dim {self.expected_in_dim}"
+            )
+        # 强制在 FP32 下执行投影与归一化，防止 CUDA AMP 将矩阵乘法降精度并确保梯度稳定回传。
+        amp_off = torch.amp.autocast("cuda", enabled=False) if embeddings.device.type == "cuda" else nullcontext()
+        with amp_off:
+            u = F.normalize(embeddings.float(), dim=-1, eps=self.eps)
+            if self.mode == "whiten":
+                assert self.mean is not None and self.whitening_matrix is not None
+                y = (u - self.mean) @ self.whitening_matrix
+                return F.normalize(y, dim=-1, eps=self.eps)
+            assert self.subspace_basis is not None
+            u_perp = u - (u @ self.subspace_basis.T) @ self.subspace_basis
+            eps_col = torch.full((u.shape[0], 1), self.damped_eps, dtype=torch.float32, device=u.device)
+            denom = torch.sqrt(u_perp.square().sum(dim=-1, keepdim=True) + self.damped_eps * self.damped_eps)
+            return torch.cat((u_perp, eps_col), dim=-1) / denom
+
+
+def apply_background_transform_torch(
+    embeddings: torch.Tensor,
+    transform: BackgroundTransform,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """在 FP32 下对 PyTorch 特征施加冻结背景抑制变换，梯度干净回传至输入特征。"""
+    if not isinstance(embeddings, torch.Tensor):
+        raise TypeError("embeddings must be a torch.Tensor")
+    return _FrozenBgTransformModule(transform, device=embeddings.device, eps=eps)(embeddings)
 
 
 @contextmanager
@@ -487,6 +702,7 @@ def _train_deepcluster_epoch(
     use_channels_last: bool = False,
     mod_spectra: torch.Tensor | None = None,
     staging: _PinnedStagingQueue | None = None,
+    bg_transform: BackgroundTransform | None = None,
 ) -> tuple[float, float, float, float, torch.Tensor]:
     """返回首末内轮损失、末内轮硬 CE 和伪标签准确率，以及各样本在全部内轮的抽取次数。"""
     sample_count = stft_tensors.shape[0]
@@ -498,11 +714,15 @@ def _train_deepcluster_epoch(
     draw_counts = torch.zeros(sample_count, dtype=torch.long, device="cpu")
     targets = torch.from_numpy(assignments).to(device=device, dtype=torch.long)
 
-    dim = model.latent_dim if latent_dim is None else latent_dim
-    head = _CosineClassifier(dim, len(cluster_counts), scale=cosine_scale)
+    # 分类头输入维度随原型决定（原空间 D 或阻尼子空间 D+1）。
+    head_in_dim = int(prototypes.shape[1])
+    head = _CosineClassifier(head_in_dim, len(cluster_counts), scale=cosine_scale)
     with torch.no_grad():
         head.weight.copy_(torch.from_numpy(prototypes))
     head.to(device)
+    bg_transform_module = (
+        _FrozenBgTransformModule(bg_transform, device=device) if bg_transform is not None else None
+    )
     if head_lr_scale == 0:
         # 每个外轮重新计算原型，内轮只冻结权重，保留分类损失到编码器的梯度。
         head.weight.requires_grad_(False)
@@ -593,10 +813,18 @@ def _train_deepcluster_epoch(
             encoder_optimizer.zero_grad(set_to_none=True)
             if head_optimizer is not None:
                 head_optimizer.zero_grad(set_to_none=True)
-            with autocast_ctx:
-                feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
-                logits = head(feats)
+            if bg_transform_module is not None:
+                with autocast_ctx:
+                    feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
+                # 背景变换与余弦分类头均在 autocast 外以 FP32 运行，保证小方差方向数值稳定。
+                head_feats = bg_transform_module(feats)
+                logits = head(head_feats)
                 loss = F.cross_entropy(logits, labels, label_smoothing=label_smoothing)
+            else:
+                with autocast_ctx:
+                    feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
+                    logits = head(feats)
+                    loss = F.cross_entropy(logits, labels, label_smoothing=label_smoothing)
             if inner_epoch == inner_epochs:
                 hard = F.cross_entropy(logits.detach().float(), labels) if label_smoothing else loss.detach()
                 hard_sum.add_(hard.float() * labels.numel())
@@ -702,6 +930,12 @@ def train_deepcluster(
     use_amp: bool = True,
     seed: int = 42,
     logger: Logger | None = None,
+    bg_stft_tensors: torch.Tensor | None = None,
+    bg_suppression_mode: str = "none",
+    bg_inloop_apply: str = "kmeans-and-head",
+    bg_whiten_eta: float = 0.60,
+    bg_subspace_rank: int = 16,
+    bg_damped_eps: float = 0.15,
 ) -> DeepClusterResult:
     """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
@@ -717,15 +951,38 @@ def train_deepcluster(
         augment_noise_std, augment_noise_std_range, augment_time_mask_prob, augment_time_mask_width,
         label_smoothing, warmup_epochs, stft_tensors.shape[-1],
     )
+    validate_bg_suppression_options(
+        bg_suppression_mode, bg_inloop_apply, bg_whiten_eta, bg_subspace_rank, bg_damped_eps,
+    )
+    use_bg_suppression = bg_suppression_mode != "none"
+    if use_bg_suppression:
+        if not isinstance(bg_stft_tensors, torch.Tensor) or bg_stft_tensors.ndim != 4 or bg_stft_tensors.shape[0] < 2:
+            raise ValueError("bg_stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2 when bg suppression is enabled")
+        if bg_stft_tensors.shape[1:] != stft_tensors.shape[1:]:
+            raise ValueError(
+                f"bg_stft_tensors shape {tuple(bg_stft_tensors.shape[1:])} does not match "
+                f"stft_tensors shape {tuple(stft_tensors.shape[1:])}"
+            )
+        if bg_suppression_mode == "damped-subspace":
+            max_rank = min(int(bg_stft_tensors.shape[0]), int(model.latent_dim))
+            if bg_subspace_rank > max_rank:
+                raise ValueError(
+                    f"bg_subspace_rank ({bg_subspace_rank}) exceeds min(bg_count, latent_dim) ({max_rank})"
+                )
     sample_count = stft_tensors.shape[0]
     if type(num_views) is not int or num_views not in (1, 2):
         raise ValueError("num_views must be 1 or 2")
 
     amp_dtype = _resolve_amp_dtype(device, use_amp)
     if logger is not None:
+        bg_desc = (
+            f", bg_suppression={bg_suppression_mode}({bg_inloop_apply}, n={bg_stft_tensors.shape[0]})"
+            if use_bg_suppression and bg_stft_tensors is not None
+            else ""
+        )
         logger.info(
-            "DeepCluster batch_size=%d, encode_batch_size=%d, amp_dtype=%s, cluster_sampling=%s",
-            batch_size, encode_batch_size, amp_dtype, cluster_sampling,
+            "DeepCluster batch_size=%d, encode_batch_size=%d, amp_dtype=%s, cluster_sampling=%s%s",
+            batch_size, encode_batch_size, amp_dtype, cluster_sampling, bg_desc,
         )
     # 实测 cuDNN 在单通道轻量 CNN 上仅 bfloat16 受益于 channels_last；fp32/fp16 会退化。
     use_channels_last = device.type == "cuda" and amp_dtype == torch.bfloat16
@@ -738,15 +995,21 @@ def train_deepcluster(
         model.to(device)
 
     # 增强在设备端展开，只为训练激活预留多视图显存，传输缓冲仍按原始样本数分配。
-    staging_batch = min(max(batch_size, encode_batch_size), sample_count)
+    bg_count = bg_stft_tensors.shape[0] if use_bg_suppression and bg_stft_tensors is not None else 0
+    staging_batch = min(max(batch_size, encode_batch_size), max(sample_count, bg_count))
     max_batch = max(staging_batch, min(batch_size, sample_count) * num_views)
     # 只有纯时间平移可复用原谱；遮挡或加噪时两路必须使用同一个增强视图。
     max_noise = augment_noise_std_range[1] if augment_noise_std_range else augment_noise_std
     mod_spectra: torch.Tensor | None = None
+    bg_mod_spectra: torch.Tensor | None = None
     if max_noise == 0.0 and augment_time_mask_prob == 0.0 and hasattr(model, "modulation"):
         mod_spectra = _precompute_modulation_spectra(
             model, stft_tensors, batch_size=encode_batch_size, device=device, use_channels_last=use_channels_last,
         )
+        if use_bg_suppression and bg_stft_tensors is not None:
+            bg_mod_spectra = _precompute_modulation_spectra(
+                model, bg_stft_tensors, batch_size=encode_batch_size, device=device, use_channels_last=use_channels_last,
+            )
         if logger is not None:
             logger.info(
                 "DeepCluster precomputed FP32 modulation spectra on %s (%.1f MiB)",
@@ -757,11 +1020,18 @@ def train_deepcluster(
         stft_tensors, device=device, amp_dtype=amp_dtype,
         has_precomputed_mod=mod_spectra is not None, max_batch=max_batch, logger=logger,
     )
+    bg_stft: torch.Tensor | None = None
+    if use_bg_suppression and bg_stft_tensors is not None:
+        bg_stft = _try_pin_dataset_to_cuda(
+            bg_stft_tensors, device=device, amp_dtype=amp_dtype,
+            has_precomputed_mod=bg_mod_spectra is not None, max_batch=max_batch, logger=None,
+        )
     # 仅在流式传输路径创建一次锁页双缓冲并跨全部轮次复用，避免重复 cudaHostAlloc。
+    need_staging = train_stft.device != device or (bg_stft is not None and bg_stft.device != device)
     staging = (
-        None
-        if train_stft.device == device
-        else _PinnedStagingQueue(staging_batch, train_stft.shape[1:], train_stft.dtype, device)
+        _PinnedStagingQueue(staging_batch, train_stft.shape[1:], train_stft.dtype, device)
+        if need_staging
+        else None
     )
 
     encoder_optimizer = _make_adamw(model.parameters(), lr=learning_rate, weight_decay=1e-4, device=device)
@@ -770,12 +1040,21 @@ def train_deepcluster(
     history: list[dict] = []
     initial_assignments: np.ndarray | None = None
     previous_assignments: np.ndarray | None = None
+    final_bg_transform: BackgroundTransform | None = None
     runtime_kwargs = dict(
         latent_dim=model.latent_dim,
         device=device,
         amp_dtype=amp_dtype,
         use_channels_last=use_channels_last,
         mod_spectra=mod_spectra,
+        staging=staging,
+    )
+    bg_runtime_kwargs = dict(
+        latent_dim=model.latent_dim,
+        device=device,
+        amp_dtype=amp_dtype,
+        use_channels_last=use_channels_last,
+        mod_spectra=bg_mod_spectra,
         staging=staging,
     )
 
@@ -791,9 +1070,38 @@ def train_deepcluster(
                 exec_model = model
                 embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
 
-            kmeans, features, assignments, _ = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epoch - 1)
+            bg_transform: BackgroundTransform | None = None
+            if use_bg_suppression:
+                assert bg_stft is not None
+                bg_embeddings = _extract_embeddings(
+                    exec_model, bg_stft, batch_size=encode_batch_size, **bg_runtime_kwargs,
+                )
+                bg_transform = fit_background_transform(
+                    bg_embeddings,
+                    mode=bg_suppression_mode,
+                    whiten_eta=bg_whiten_eta,
+                    subspace_rank=bg_subspace_rank,
+                    damped_eps=bg_damped_eps,
+                )
+                cluster_input = apply_background_transform_numpy(embeddings, bg_transform)
+            else:
+                cluster_input = embeddings
+
+            kmeans, features, assignments, _ = _fit_l2_kmeans(
+                cluster_input, n_clusters=n_clusters, seed=seed + epoch - 1,
+            )
             cluster_counts = np.bincount(assignments, minlength=n_clusters)
-            prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
+            if bg_transform is not None and bg_inloop_apply == "kmeans-only":
+                # kmeans-only 仅在聚类阶段抑制背景，内轮分类头仍在原始 L2 特征空间训练。
+                raw_norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+                if not np.isfinite(raw_norms).all() or np.any(raw_norms <= 1e-12):
+                    raise ValueError("DeepCluster embeddings contain non-finite or zero-norm rows")
+                raw_l2 = (embeddings / raw_norms).astype(np.float32, copy=False)
+                prototypes = _compute_cluster_prototypes(raw_l2, assignments, n_clusters)
+                epoch_bg_transform = None
+            else:
+                prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
+                epoch_bg_transform = bg_transform
 
             if initial_assignments is None:
                 initial_assignments = assignments.copy()
@@ -808,7 +1116,8 @@ def train_deepcluster(
                 head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
                 augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
                 augment_noise_std_range=augment_noise_std_range, augment_time_mask_prob=augment_time_mask_prob,
-                augment_time_mask_width=augment_time_mask_width, label_smoothing=label_smoothing, **runtime_kwargs,
+                augment_time_mask_width=augment_time_mask_width, label_smoothing=label_smoothing,
+                bg_transform=epoch_bg_transform, **runtime_kwargs,
             )
             try:
                 metrics = _train_deepcluster_epoch(
@@ -856,29 +1165,62 @@ def train_deepcluster(
                     normalized_mutual_info_score(previous_assignments, assignments)
                 ),
             }
+            if bg_transform is not None:
+                # 阻尼子空间扩展为 D+1 维时，bg_mod_distance_share 统计前 D=fused+mod 维中的调制占比。
+                bg_mod_features = (
+                    features[:, : fused_dim + mod_dim]
+                    if mod_dim > 0 and features.shape[1] >= fused_dim + mod_dim
+                    else features
+                )
+                epoch_metrics["bg_effective_rank"] = float(bg_transform.effective_rank)
+                epoch_metrics["bg_mod_distance_share"] = compute_mod_distance_share(
+                    bg_mod_features, fused_dim, mod_dim,
+                )
             history.append(epoch_metrics)
             previous_assignments = assignments
             if logger is not None:
                 mod_suffix = f" | mod_share: {mod_distance_share:.4f}" if mod_dim > 0 else ""
+                bg_suffix = (
+                    f" | bg_erank: {epoch_metrics['bg_effective_rank']:.2f}"
+                    if bg_transform is not None
+                    else ""
+                )
                 logger.info(
                     "DeepCluster epoch %d | loss: %.6f -> %.6f | largest_cluster: %.3f | feat_norm: %.3f | NMI: %s"
                     " | hard_ce: %.6f | acc: %.4f | initial_NMI: %.4f | encoder_lr: %g | head_lr: %g"
-                    " | sampling_coverage: %.4f | max_sample_draws: %d | unseen_sample_count: %d | min_cluster_size: %d%s",
+                    " | sampling_coverage: %.4f | max_sample_draws: %d | unseen_sample_count: %d | min_cluster_size: %d%s%s",
                     epoch, inner_loss_start, epoch_loss,
                     epoch_metrics["largest_cluster_fraction"], epoch_metrics["feature_norm_mean"],
                     epoch_metrics["reassignment_nmi"], hard_ce, accuracy, epoch_metrics["initial_nmi"],
                     epoch_lr, epoch_metrics["head_lr"],
                     epoch_metrics["sampling_coverage"], epoch_metrics["max_sample_draws"],
                     epoch_metrics["unseen_sample_count"], epoch_metrics["min_cluster_size"],
-                    mod_suffix,
+                    mod_suffix, bg_suffix,
                 )
 
         # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
         embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
-        kmeans, features, assignments, distances = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epochs)
+        if use_bg_suppression:
+            assert bg_stft is not None
+            bg_embeddings = _extract_embeddings(
+                exec_model, bg_stft, batch_size=encode_batch_size, **bg_runtime_kwargs,
+            )
+            final_bg_transform = fit_background_transform(
+                bg_embeddings,
+                mode=bg_suppression_mode,
+                whiten_eta=bg_whiten_eta,
+                subspace_rank=bg_subspace_rank,
+                damped_eps=bg_damped_eps,
+            )
+            final_cluster_input = apply_background_transform_numpy(embeddings, final_bg_transform)
+        else:
+            final_cluster_input = embeddings
+        kmeans, features, assignments, distances = _fit_l2_kmeans(
+            final_cluster_input, n_clusters=n_clusters, seed=seed + epochs,
+        )
     finally:
         # 显式释放常驻显存缓冲与预计算调制谱，避免影响后续脚本阶段。
-        del train_stft, mod_spectra, staging, exec_model
+        del train_stft, mod_spectra, bg_stft, bg_mod_spectra, staging, exec_model
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -888,5 +1230,6 @@ def train_deepcluster(
     final_initial_nmi = float(normalized_mutual_info_score(initial_assignments, assignments))
     final_reassignment_nmi = float(normalized_mutual_info_score(previous_assignments, assignments))
     return DeepClusterResult(
-        model, kmeans, embeddings, features, assignments, distances, history, final_initial_nmi, final_reassignment_nmi,
+        model, kmeans, embeddings, features, assignments, distances, history,
+        final_initial_nmi, final_reassignment_nmi, bg_transform=final_bg_transform,
     )
