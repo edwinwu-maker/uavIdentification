@@ -1,9 +1,9 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
+  python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_cosine --head-lr-scale 0 --lr-schedule cosine --cluster-sampling inverse-sqrt --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_views --head-lr-scale 0 --num-views 2 --augment-noise-std 0.01
-  python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_heads --head-lr-scale 0 --prototype-heads 40 60 80
-  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_spherical --kmeans-mode spherical --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_frozen --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_sqrt --n-clusters 40 --cluster-sampling inverse-sqrt --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/p0 --augment-noise-std-range 0 0.05 --augment-time-mask-prob 0.7 --augment-time-mask-width 24 64 --label-smoothing 0.1 --warmup-epochs 5
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0
@@ -97,18 +97,16 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--n-clusters", type=int, default=60)
     train.add_argument("--num-views", type=int, choices=(1, 2), default=1,
                        help="Independent full-size views per sampled STFT")
-    train.add_argument("--prototype-heads", type=int, nargs="+", metavar="K",
-                       help="Frozen training partitions including --n-clusters, e.g. 40 60 80")
     train.add_argument("--cluster-sampling", choices=("inverse", "inverse-sqrt"), default="inverse",
                        help="Sample weights by cluster size n: 1/n (default) or 1/sqrt(n)")
     train.add_argument("--learning-rate", type=float, default=1e-4)
-    train.add_argument("--kmeans-mode", choices=("l2", "spherical"), default="l2",
-                       help="Clustering for pseudo-labels and final refit (default: l2)")
     train.add_argument("--head-lr-scale", type=float, default=5.0,
                        help="Cosine head LR multiplier (0 freezes the prototypes within each round)")
     train.add_argument("--cosine-scale", type=float, default=10.0, help="Cosine classifier logit scale")
     train.add_argument("--label-smoothing", type=float, default=0.0, help="Pseudo-label CE smoothing in [0, 1)")
     train.add_argument("--warmup-epochs", type=int, default=0, help="Linear LR warmup in outer epochs (0 disables)")
+    train.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant",
+                       help="Outer-epoch LR after warmup (cosine decays to 10%% of peak)")
     train.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True,
                        help="Enable CUDA automatic mixed precision (bf16/fp16)")
     train.add_argument("--seed", type=int, default=42)
@@ -143,9 +141,6 @@ def _training_schedule(args: argparse.Namespace) -> dict[str, int | float]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    if args.prototype_heads is not None:
-        if args.head_lr_scale != 0 or args.n_clusters not in args.prototype_heads or min(args.prototype_heads) < 2:
-            parser.error("--prototype-heads requires --head-lr-scale 0, K >= 2 and inclusion of --n-clusters")
     if args.augment_noise_std_range is not None:
         args.augment_noise_std_range = tuple(args.augment_noise_std_range)
     args.augment_time_mask_width = tuple(args.augment_time_mask_width)
@@ -240,12 +235,11 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
         torch.cuda.reset_peak_memory_stats(device)
     start = _training_clock(device)
     result = train_deepcluster(
-        model, stft_tensors, device=device, kmeans_mode=args.kmeans_mode, **_training_schedule(args),
-        num_views=args.num_views, prototype_heads=tuple(args.prototype_heads) if args.prototype_heads else None,
+        model, stft_tensors, device=device, num_views=args.num_views, **_training_schedule(args),
         augment_time_roll=args.augment_time_roll, augment_noise_std=args.augment_noise_std,
         augment_noise_std_range=args.augment_noise_std_range, augment_time_mask_prob=args.augment_time_mask_prob,
         augment_time_mask_width=args.augment_time_mask_width, label_smoothing=args.label_smoothing,
-        warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
+        warmup_epochs=args.warmup_epochs, lr_schedule=args.lr_schedule, cluster_sampling=args.cluster_sampling,
         use_amp=args.amp, seed=args.seed, logger=logger,
     )
     return result, _training_clock(device) - start

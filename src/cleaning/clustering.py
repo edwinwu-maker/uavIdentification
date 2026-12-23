@@ -7,24 +7,17 @@ from functools import partial
 from dataclasses import dataclass
 import importlib.util
 from logging import Logger
+import math
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.cluster import KMeans, kmeans_plusplus
-from threadpoolctl import threadpool_limits
-from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
+from sklearn.cluster import KMeans
+from sklearn.metrics import normalized_mutual_info_score
 from tqdm import tqdm
 
 from src.models import StftCNN
-
-
-@dataclass
-class _SphericalFit:
-    n_clusters: int
-    cluster_centers_: np.ndarray
-    inertia_: float
 
 
 @dataclass
@@ -32,7 +25,7 @@ class DeepClusterResult:
     """保存训练后的编码器、特征、聚类结果及训练历史。"""
 
     model: StftCNN
-    kmeans: KMeans | _SphericalFit
+    kmeans: KMeans
     embeddings: np.ndarray
     features: np.ndarray
     assignments: np.ndarray
@@ -358,7 +351,10 @@ def _validate_embeddings(embeddings: np.ndarray) -> np.ndarray:
     return embeddings
 
 
-def _unit_features(features: np.ndarray, n_clusters: int) -> np.ndarray:
+def _fit_l2_kmeans(
+    features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
+) -> tuple[KMeans, np.ndarray, np.ndarray, np.ndarray]:
+    """L2 归一化后拟合 KMeans，返回 (kmeans, 归一化特征, 簇标签, 所属中心距离)。"""
     features = _validate_embeddings(features).copy()
     if not 2 <= n_clusters <= len(features):
         raise ValueError("DeepCluster requires 2 <= n_clusters <= sample count")
@@ -368,59 +364,6 @@ def _unit_features(features: np.ndarray, n_clusters: int) -> np.ndarray:
         raise ValueError("DeepCluster preprocessing produced non-finite or zero-norm features")
     features /= norms[:, None]
 
-    return features
-
-
-def _fit_spherical_kmeans(
-    features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
-) -> tuple[_SphericalFit, np.ndarray, np.ndarray, np.ndarray]:
-    """球面 Lloyd 迭代，取十次初始化中总余弦相似度最高的收敛解。"""
-    features = _unit_features(features, n_clusters)
-    rng = np.random.RandomState(seed)
-    best = None
-    best_score = -np.inf
-    # 小矩阵频繁相乘，避免 BLAS 多线程调度开销；退出后恢复原设置。
-    with threadpool_limits(limits=1, user_api="blas"):
-        for _ in range(10):
-            centers, _ = kmeans_plusplus(features, n_clusters, random_state=rng)
-            previous = None
-            for _ in range(300):
-                similarities = features @ centers.T
-                labels = similarities.argmax(axis=1)
-                if np.array_equal(labels, previous):
-                    score = similarities.max(axis=1).sum(dtype=np.float64)
-                    if score > best_score:
-                        best_score = score
-                        best = centers, labels
-                    break
-
-                counts = np.bincount(labels, minlength=n_clusters)
-                # 空簇或相互抵消的向量使球面均值无定义，放弃该次初始化。
-                if counts.min() == 0:
-                    break
-                starts = np.cumsum(counts) - counts
-                ordered = features[np.argsort(labels, kind="stable")]
-                sums = np.add.reduceat(ordered, starts, axis=0, dtype=np.float64)
-                norms = np.linalg.norm(sums, axis=1)
-                if np.any(norms <= 1e-12):
-                    break
-                centers = (sums / norms[:, None]).astype(features.dtype)
-                previous = labels
-
-    if best is None:
-        raise ValueError("No converged spherical K-Means fit with non-empty clusters and nonzero centers")
-    centers, labels = best
-    # 审核继续使用欧氏弦长，保持与原距离字段的契约一致。
-    distances = np.linalg.norm(features - centers[labels], axis=1)
-    inertia = float(np.sum(distances ** 2, dtype=np.float64))
-    return _SphericalFit(n_clusters, centers, inertia), features, labels.astype(np.int64), distances
-
-
-def _fit_l2_kmeans(
-    features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
-) -> tuple[KMeans, np.ndarray, np.ndarray, np.ndarray]:
-    """L2 归一化后拟合 KMeans，返回 (kmeans, 归一化特征, 簇标签, 所属中心距离)。"""
-    features = _unit_features(features, n_clusters)
     kmeans = KMeans(n_clusters=n_clusters, n_init=10, random_state=seed)
     assignments = kmeans.fit_predict(features).astype(np.int64)
     if np.any(np.bincount(assignments, minlength=n_clusters) == 0):
@@ -530,8 +473,6 @@ def _train_deepcluster_epoch(
     epoch: int,
     epoch_seed: int,
     num_views: int = 1,
-    auxiliary_heads: list[tuple[np.ndarray, np.ndarray]] | None = None,
-    head_losses: list[float] | None = None,
     latent_dim: int | None = None,
     inner_epochs: int = 3,
     cluster_sampling: str = "inverse",
@@ -556,18 +497,16 @@ def _train_deepcluster_epoch(
         sample_sizes = np.sqrt(sample_sizes)
     sample_weights = torch.from_numpy(1.0 / sample_sizes)
     draw_counts = torch.zeros(sample_count, dtype=torch.long, device="cpu")
+    targets = torch.from_numpy(assignments).to(device=device, dtype=torch.long)
+
     dim = model.latent_dim if latent_dim is None else latent_dim
-    heads, targets = [], []
-    for partition, centers in [(assignments, prototypes), *(auxiliary_heads or ())]:
-        targets.append(torch.as_tensor(partition, device=device, dtype=torch.long))
-        classifier = _CosineClassifier(dim, len(centers), scale=cosine_scale)
-        classifier.requires_grad_(head_lr_scale != 0)
-        with torch.no_grad():
-            classifier.weight.copy_(torch.from_numpy(centers))
-        heads.append(classifier.to(device))
-    head = heads[0]
+    head = _CosineClassifier(dim, len(cluster_counts), scale=cosine_scale)
+    with torch.no_grad():
+        head.weight.copy_(torch.from_numpy(prototypes))
+    head.to(device)
     if head_lr_scale == 0:
         # 每个外轮重新计算原型，内轮只冻结权重，保留分类损失到编码器的梯度。
+        head.weight.requires_grad_(False)
         head_optimizer = None
     else:
         # 分类头权重前向已做行归一化，不施加 weight decay。
@@ -600,10 +539,8 @@ def _train_deepcluster_epoch(
         draw_counts += torch.bincount(sampled_indices, minlength=sample_count)
         # 整轮采样下标仅约数十 KiB，一次性拷到 GPU 预索引标签，消除每 batch 的非锁页同步拷贝。
         sampled_indices_gpu = sampled_indices.to(device=device, dtype=torch.long)
-        epoch_targets = [t[sampled_indices_gpu] for t in targets]
+        epoch_targets = targets[sampled_indices_gpu]
         loss_sum = torch.zeros((), device=device, dtype=torch.float32)
-        if len(heads) > 1:
-            per_head_sum = torch.zeros(len(heads), device=device)
 
         prefetched: tuple[torch.Tensor, torch.cuda.Event | None] | None = None
         if not is_resident and starts:
@@ -639,10 +576,9 @@ def _train_deepcluster_epoch(
             del views
             if use_channels_last:
                 inputs = inputs.to(memory_format=torch.channels_last)
-            batch_targets = [t[start:end] for t in epoch_targets]
+            labels = epoch_targets[start:end]
             if num_views > 1:
-                batch_targets = [t.repeat(num_views) for t in batch_targets]
-            labels = batch_targets[0]
+                labels = labels.repeat(num_views)
 
             mod_batch: torch.Tensor | None = None
             if mod_spectra is not None:
@@ -661,17 +597,9 @@ def _train_deepcluster_epoch(
             with autocast_ctx:
                 feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
                 logits = head(feats)
-                primary_loss = F.cross_entropy(logits, labels, label_smoothing=label_smoothing)
-                loss = primary_loss
-                if len(heads) > 1:
-                    losses = torch.stack([primary_loss] + [
-                        F.cross_entropy(h(feats), y, label_smoothing=label_smoothing)
-                        for h, y in zip(heads[1:], batch_targets[1:])
-                    ])
-                    loss = losses.mean()
-                    per_head_sum.add_(losses.detach().float() * labels.numel())
+                loss = F.cross_entropy(logits, labels, label_smoothing=label_smoothing)
             if inner_epoch == inner_epochs:
-                hard = F.cross_entropy(logits.detach().float(), labels) if label_smoothing else primary_loss.detach()
+                hard = F.cross_entropy(logits.detach().float(), labels) if label_smoothing else loss.detach()
                 hard_sum.add_(hard.float() * labels.numel())
                 correct.add_((logits.detach().argmax(dim=1) == labels).sum())
             if scaler.is_enabled():
@@ -693,8 +621,6 @@ def _train_deepcluster_epoch(
         if not np.isfinite(mean_loss):
             raise ValueError("DeepCluster training produced non-finite loss")
         inner_losses.append(mean_loss)
-    if head_losses is not None:
-        head_losses[:] = (per_head_sum / view_count).tolist() if len(heads) > 1 else [inner_losses[-1]]
     return inner_losses[0], inner_losses[-1], (hard_sum / view_count).item(), correct.item() / view_count, draw_counts
 
 
@@ -752,6 +678,17 @@ def validate_training_options(
         raise ValueError("warmup_epochs must be a non-negative integer")
 
 
+def _epoch_lr(learning_rate: float, epoch: int, epochs: int, warmup_epochs: int, schedule: str) -> float:
+    # 外轮从 1 开始，预热最后一轮（无预热时为首轮）达到峰值。
+    peak = max(1, warmup_epochs)
+    if epoch <= peak:
+        return learning_rate * (epoch / peak)
+    if schedule == "constant":
+        return learning_rate
+    progress = (epoch - peak) / (epochs - peak)
+    return learning_rate * (0.55 + 0.45 * math.cos(math.pi * progress))
+
+
 def train_deepcluster(
     model: StftCNN,
     stft_tensors: torch.Tensor,
@@ -761,9 +698,7 @@ def train_deepcluster(
     encode_batch_size: int = 64,
     epochs: int = 30,
     n_clusters: int = 60,
-    kmeans_mode: str = "l2",
     num_views: int = 1,
-    prototype_heads: tuple[int, ...] | None = None,
     learning_rate: float = 1e-4,
     inner_epochs: int = 3,
     cluster_sampling: str = "inverse",
@@ -776,18 +711,18 @@ def train_deepcluster(
     augment_time_mask_width: tuple[int, int] = (24, 64),
     label_smoothing: float = 0.0,
     warmup_epochs: int = 0,
+    lr_schedule: str = "constant",
     use_amp: bool = True,
     seed: int = 42,
     logger: Logger | None = None,
 ) -> DeepClusterResult:
-    """基于预加载 STFT 张量交替执行编码、聚类伪标签与余弦分类头训练。"""
-    if kmeans_mode not in ("l2", "spherical"):
-        raise ValueError(f"Unknown kmeans_mode: {kmeans_mode}")
-    fit_clusters = _fit_spherical_kmeans if kmeans_mode == "spherical" else _fit_l2_kmeans
+    """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
     if cluster_sampling not in ("inverse", "inverse-sqrt"):
         raise ValueError(f"Unknown cluster_sampling: {cluster_sampling}")
+    if lr_schedule not in ("constant", "cosine"):
+        raise ValueError(f"Unknown lr_schedule: {lr_schedule}")
     validate_training_schedule(
         batch_size=batch_size, encode_batch_size=encode_batch_size, epochs=epochs,
         inner_epochs=inner_epochs, n_clusters=n_clusters, learning_rate=learning_rate,
@@ -800,16 +735,6 @@ def train_deepcluster(
     sample_count = stft_tensors.shape[0]
     if type(num_views) is not int or num_views not in (1, 2):
         raise ValueError("num_views must be 1 or 2")
-    # 相同 K 可重复；首次匹配的 K 为主头，其余按输入顺序作为辅助头。
-    auxiliary_ks = list(prototype_heads) if prototype_heads is not None else []
-    if prototype_heads is not None:
-        if n_clusters not in auxiliary_ks:
-            raise ValueError("prototype_heads must include n_clusters")
-        if any(type(k) is not int or not 2 <= k <= sample_count for k in auxiliary_ks):
-            raise ValueError("prototype_heads requires 2 <= K <= active sample count")
-        auxiliary_ks.remove(n_clusters)
-        if head_lr_scale != 0:
-            raise ValueError("prototype_heads requires head_lr_scale=0")
 
     amp_dtype = _resolve_amp_dtype(device, use_amp)
     if logger is not None:
@@ -881,26 +806,19 @@ def train_deepcluster(
                 exec_model = model
                 embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
 
-            primary_seed = seed + epoch - 1
-            kmeans, features, assignments, _ = fit_clusters(embeddings, n_clusters=n_clusters, seed=primary_seed)
+            kmeans, features, assignments, _ = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epoch - 1)
             cluster_counts = np.bincount(assignments, minlength=n_clusters)
             prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
-            auxiliary_heads = []
-            head_losses: list[float] = []
-            for index, k in enumerate(auxiliary_ks, start=1):
-                # 独立局部种子使同 K 头也能探索不同分区，主头仍决定采样和最终导出。
-                _, _, labels, _ = fit_clusters(embeddings, n_clusters=k, seed=primary_seed + 10000 * index)
-                auxiliary_heads.append((labels, _compute_cluster_prototypes(features, labels, k)))
 
             if initial_assignments is None:
                 initial_assignments = assignments.copy()
-            epoch_lr = learning_rate * min(epoch / warmup_epochs, 1.0) if warmup_epochs else learning_rate
+            epoch_lr = _epoch_lr(learning_rate, epoch, epochs, warmup_epochs, lr_schedule)
             for group in encoder_optimizer.param_groups:
                 group["lr"] = epoch_lr
 
             train_kwargs = dict(
                 batch_size=batch_size, learning_rate=epoch_lr, epoch=epoch, epoch_seed=seed + epoch,
-                num_views=num_views, auxiliary_heads=auxiliary_heads, head_losses=head_losses,
+                num_views=num_views,
                 inner_epochs=inner_epochs, cluster_sampling=cluster_sampling,
                 head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
                 augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
@@ -953,20 +871,6 @@ def train_deepcluster(
                     normalized_mutual_info_score(previous_assignments, assignments)
                 ),
             }
-            if auxiliary_heads:
-                head_metrics = []
-                for index, (labels, centers) in enumerate([(assignments, prototypes), *auxiliary_heads]):
-                    k = len(centers)
-                    head_metrics.append({
-                        "n_clusters": k,
-                        "seed": primary_seed + 10000 * index,
-                        "min_cluster_size": int(np.bincount(labels, minlength=k).min()),
-                        "loss": head_losses[index],
-                        "ari_to_primary": float(adjusted_rand_score(assignments, labels)) if index else 1.0,
-                    })
-                epoch_metrics["prototype_heads"] = head_metrics
-                if logger is not None:
-                    logger.info("DeepCluster epoch %d | prototype_heads (primary first): %s", epoch, head_metrics)
             history.append(epoch_metrics)
             previous_assignments = assignments
             if logger is not None:
@@ -986,7 +890,7 @@ def train_deepcluster(
 
         # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
         embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
-        kmeans, features, assignments, distances = fit_clusters(embeddings, n_clusters=n_clusters, seed=seed + epochs)
+        kmeans, features, assignments, distances = _fit_l2_kmeans(embeddings, n_clusters=n_clusters, seed=seed + epochs)
     finally:
         # 显式释放常驻显存缓冲与预计算调制谱，避免影响后续脚本阶段。
         del train_stft, mod_spectra, staging, exec_model
