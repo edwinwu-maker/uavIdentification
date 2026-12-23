@@ -1,7 +1,6 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
-  python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_cosine --head-lr-scale 0 --lr-schedule cosine --cluster-sampling inverse-sqrt --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_views --head-lr-scale 0 --num-views 2 --augment-noise-std 0.01
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_frozen --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_sqrt --n-clusters 40 --cluster-sampling inverse-sqrt --seed 43
@@ -105,8 +104,6 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--cosine-scale", type=float, default=10.0, help="Cosine classifier logit scale")
     train.add_argument("--label-smoothing", type=float, default=0.0, help="Pseudo-label CE smoothing in [0, 1)")
     train.add_argument("--warmup-epochs", type=int, default=0, help="Linear LR warmup in outer epochs (0 disables)")
-    train.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant",
-                       help="Outer-epoch LR after warmup (cosine decays to 10%% of peak)")
     train.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True,
                        help="Enable CUDA automatic mixed precision (bf16/fp16)")
     train.add_argument("--seed", type=int, default=42)
@@ -239,7 +236,7 @@ def _train(args: argparse.Namespace, samples: list[H5Sample], device: torch.devi
         augment_time_roll=args.augment_time_roll, augment_noise_std=args.augment_noise_std,
         augment_noise_std_range=args.augment_noise_std_range, augment_time_mask_prob=args.augment_time_mask_prob,
         augment_time_mask_width=args.augment_time_mask_width, label_smoothing=args.label_smoothing,
-        warmup_epochs=args.warmup_epochs, lr_schedule=args.lr_schedule, cluster_sampling=args.cluster_sampling,
+        warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
         use_amp=args.amp, seed=args.seed, logger=logger,
     )
     return result, _training_clock(device) - start

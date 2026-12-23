@@ -7,7 +7,6 @@ from functools import partial
 from dataclasses import dataclass
 import importlib.util
 from logging import Logger
-import math
 
 import numpy as np
 import torch
@@ -678,17 +677,6 @@ def validate_training_options(
         raise ValueError("warmup_epochs must be a non-negative integer")
 
 
-def _epoch_lr(learning_rate: float, epoch: int, epochs: int, warmup_epochs: int, schedule: str) -> float:
-    # 外轮从 1 开始，预热最后一轮（无预热时为首轮）达到峰值。
-    peak = max(1, warmup_epochs)
-    if epoch <= peak:
-        return learning_rate * (epoch / peak)
-    if schedule == "constant":
-        return learning_rate
-    progress = (epoch - peak) / (epochs - peak)
-    return learning_rate * (0.55 + 0.45 * math.cos(math.pi * progress))
-
-
 def train_deepcluster(
     model: StftCNN,
     stft_tensors: torch.Tensor,
@@ -711,7 +699,6 @@ def train_deepcluster(
     augment_time_mask_width: tuple[int, int] = (24, 64),
     label_smoothing: float = 0.0,
     warmup_epochs: int = 0,
-    lr_schedule: str = "constant",
     use_amp: bool = True,
     seed: int = 42,
     logger: Logger | None = None,
@@ -721,8 +708,6 @@ def train_deepcluster(
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
     if cluster_sampling not in ("inverse", "inverse-sqrt"):
         raise ValueError(f"Unknown cluster_sampling: {cluster_sampling}")
-    if lr_schedule not in ("constant", "cosine"):
-        raise ValueError(f"Unknown lr_schedule: {lr_schedule}")
     validate_training_schedule(
         batch_size=batch_size, encode_batch_size=encode_batch_size, epochs=epochs,
         inner_epochs=inner_epochs, n_clusters=n_clusters, learning_rate=learning_rate,
@@ -812,7 +797,7 @@ def train_deepcluster(
 
             if initial_assignments is None:
                 initial_assignments = assignments.copy()
-            epoch_lr = _epoch_lr(learning_rate, epoch, epochs, warmup_epochs, lr_schedule)
+            epoch_lr = learning_rate * min(epoch / warmup_epochs, 1.0) if warmup_epochs else learning_rate
             for group in encoder_optimizer.param_groups:
                 group["lr"] = epoch_lr
 
