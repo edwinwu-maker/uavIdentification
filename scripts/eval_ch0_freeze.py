@@ -100,7 +100,6 @@ def _metrics(directory, mode, seed, baseline, original, labels, risk):
     params = report["parameters"]
     expected = baseline["parameters"] | {
         "seed": seed, "head_lr_scale": SCALES[mode], "cluster_sampling": "inverse-sqrt",
-        "exclude_drop_work_dir": None,
     }
     for field, value in expected.items():
         if field not in ("device", "data_dir", "work_dir") and params[field] != value:

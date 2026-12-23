@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
-from functools import partial
+from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
 from logging import Logger
@@ -523,31 +522,6 @@ def apply_background_transform_torch(
     if not isinstance(embeddings, torch.Tensor):
         raise TypeError("embeddings must be a torch.Tensor")
     return _FrozenBgTransformModule(transform, device=embeddings.device, eps=eps)(embeddings)
-
-
-@contextmanager
-def stft_embedding_encoder(
-    model: nn.Module, *, device: torch.device, batch_size: int, use_amp: bool,
-):
-    """多个输入块共用编码配置，只在进入和退出时调整模型内存格式。"""
-    if batch_size <= 0:
-        raise ValueError("batch_size must be positive")
-    amp_dtype = _resolve_amp_dtype(device, use_amp)
-    use_channels_last = device.type == "cuda" and amp_dtype == torch.bfloat16
-    if use_channels_last:
-        model.to(device=device, memory_format=torch.channels_last)
-    else:
-        model.to(device)
-    try:
-        yield partial(
-            _extract_embeddings, model, batch_size=batch_size, device=device,
-            amp_dtype=amp_dtype, use_channels_last=use_channels_last,
-        )
-    finally:
-        if use_channels_last:
-            model.to(memory_format=torch.contiguous_format)
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
 
 
 def _validate_embeddings(embeddings: np.ndarray) -> np.ndarray:

@@ -1,11 +1,9 @@
 """无监督 DeepCluster 粗分簇 + 冻结子带 MIL 双探针（F4 / F3_gain）精筛与保护流水线。
 
 Usage:
-  # 1. 在 K15 审核，用 K40 的冻结编码器提取特征。单目录模式可省略 --feature-work-dir。
+  # 1. 为任意单通道（CH0/CH1）D2_D3 v1 目录生成簇级粗审页与探针分层盲审包
   ~/venv-3.12/bin/python scripts/refine_deepcluster_probe.py prepare-probe \
-    --work-dir outputs/CH1_AL_stage2_mixed_K15_ep30_seed43 \
-    --feature-work-dir outputs/CH1_AL_f512_t512_K40_ep30_seed43 \
-    --data-dir ~/dataSet/DroneRFa_stft_512_512 \
+    --work-dir outputs/D2_D3_rf1 --data-dir ~/dataSet/DroneRFa_stft_512_512 \
     --output-dir outputs/probe_ch1 --count 180 --seed 42
 
   # 2. 人工完成 cluster_review.html 与 probe_labels/public/review.html 后，拟合双探针并生成候选复核包
@@ -41,8 +39,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_prep = sub.add_parser("prepare-probe", help="生成离线簇粗审页与探针分层盲审包")
-    p_prep.add_argument("--work-dir", required=True, help="单通道 DeepCluster 分簇、审核及可选回写目录")
-    p_prep.add_argument("--feature-work-dir", type=Path, help="冻结编码器来源目录，默认使用 --work-dir")
+    p_prep.add_argument("--work-dir", required=True, help="单通道 D2_D3 v1 DeepCluster 输出目录")
     p_prep.add_argument("--data-dir", required=True, help="原始 STFT H5 目录")
     p_prep.add_argument("--output-dir", required=True, help="新建会话目录（拒绝覆盖）")
     p_prep.add_argument("--count", type=int, default=180, help="探针分层盲抽样本数（0 表示跳过抽样，后续直接复用已有 usable.csv）")
@@ -77,7 +74,6 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "prepare-probe":
         result = prepare_session(
             work_dir=args.work_dir,
-            feature_work_dir=args.feature_work_dir,
             data_dir=args.data_dir,
             output_dir=args.output_dir,
             count=args.count,
