@@ -1,6 +1,7 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_cyclic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy cyclic --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_views --head-lr-scale 0 --num-views 2 --augment-noise-std 0.01
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_frozen --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_sqrt --n-clusters 40 --cluster-sampling inverse-sqrt --seed 43
@@ -29,6 +30,7 @@ import torch
 
 from src.cleaning.clustering import (
     DeepClusterResult,
+    resolve_sampling_alpha,
     compute_mod_distance_share,
     train_deepcluster,
     validate_bg_suppression_options,
@@ -83,8 +85,10 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--n-clusters", type=int, default=60)
     train.add_argument("--num-views", type=int, choices=(1, 2), default=1,
                        help="Independent full-size views per sampled STFT")
-    train.add_argument("--cluster-sampling", choices=("inverse", "inverse-sqrt"), default="inverse",
-                       help="Sample weights by cluster size n: 1/n (default) or 1/sqrt(n)")
+    train.add_argument("--cluster-sampling", choices=("inverse", "inverse-sqrt", "power"), default="inverse")
+    train.add_argument("--cluster-sampling-alpha", type=float, choices=(0.5, 0.75, 1.0),
+                       help="Exponent in n^(-alpha), required only for power")
+    train.add_argument("--cluster-sampling-policy", choices=("replacement", "cyclic"), default="replacement")
     train.add_argument("--learning-rate", type=float, default=1e-4)
     train.add_argument("--head-lr-scale", type=float, default=5.0,
                        help="Cosine head LR multiplier (0 freezes the prototypes within each round)")
@@ -141,6 +145,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.augment_noise_std_range = tuple(args.augment_noise_std_range)
     args.augment_time_mask_width = tuple(args.augment_time_mask_width)
     try:
+        resolve_sampling_alpha(args.cluster_sampling, args.cluster_sampling_alpha)
         validate_training_schedule(**_training_schedule(args))
         validate_training_options(
             args.augment_noise_std, args.augment_noise_std_range, args.augment_time_mask_prob,
@@ -312,6 +317,7 @@ def _train(
         augment_noise_std_range=args.augment_noise_std_range, augment_time_mask_prob=args.augment_time_mask_prob,
         augment_time_mask_width=args.augment_time_mask_width, label_smoothing=args.label_smoothing,
         warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
+        cluster_sampling_alpha=args.cluster_sampling_alpha, cluster_sampling_policy=args.cluster_sampling_policy,
         use_amp=args.amp, seed=args.seed, logger=logger,
         bg_stft_tensors=bg_stft_tensors,
         bg_suppression_mode=args.bg_suppression_mode,
@@ -398,6 +404,7 @@ def _save_results(
         "fingerprint_payload": fingerprint_payload,
         "bg_suppression": bg_suppression,
         "parameters": vars(args) | architecture | {
+            "cluster_sampling_alpha": resolve_sampling_alpha(args.cluster_sampling, args.cluster_sampling_alpha),
             "reuse_review_dir": str(args.reuse_review_dir) if args.reuse_review_dir else None,
         },
         "training_summary": summary,

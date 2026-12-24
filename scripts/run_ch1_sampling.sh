@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# 仓库根目录执行 bash scripts/run_ch1_sampling.sh [screen|confirm]。
+# 仓库根目录执行 bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen]。
 # screen 用 seed 43 初筛，confirm 用 seed 42 和 44 复验。可通过 PY、DATA_DIR、DEVICE 覆盖服务器配置。
+# power-screen 仅训练 B0/B2/B1/B3，BASELINES 可指定历史 A0/A1 根目录。
 set -euo pipefail
 
 stage=${1:-screen}
-if [[ $# -gt 1 || ( "$stage" != screen && "$stage" != confirm ) ]]; then
-    echo "用法: bash scripts/run_ch1_sampling.sh [screen|confirm]" >&2
+if [[ $# -gt 1 || ( "$stage" != screen && "$stage" != confirm && "$stage" != power-screen ) ]]; then
+    echo "用法: bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen]" >&2
     exit 2
 fi
 seeds=(43)
@@ -23,12 +24,28 @@ command -v "$PY" >/dev/null || { echo "找不到 Python 可执行文件 $PY" >&2
 help_text=$("$PY" "$train" --help)
 [[ "$help_text" == *--cluster-sampling* ]] || { echo "训练入口缺少 --cluster-sampling，请先更新代码" >&2; exit 1; }
 
+runs=(inverse inverse-sqrt)
+if [[ "$stage" == power-screen ]]; then
+    [[ "$help_text" == *--cluster-sampling-policy* && -f scripts/eval_ch1_sampling.py ]] || {
+        echo "请更新采样训练与评估脚本" >&2; exit 1;
+    }
+    runs=(B0_power075_replacement B2_power075_cyclic B1_power050_cyclic B3_power100_cyclic)
+fi
+
 mkdir -p outputs
-root=$(mktemp -d "outputs/CH1_AL_K40_${stage}_XXXXXXXX")
+root=$(mktemp -d "outputs/CH1_AL_K40_${stage//-/_}_XXXXXXXX")
 echo "实验目录 $root"
 for seed in "${seeds[@]}"; do
-    # 同一 seed 的两组仅改变簇采样权重，保持原 CH1 AL K40 配置。
-    for sampling in inverse inverse-sqrt; do
+    for sampling in "${runs[@]}"; do
+        options=(--cluster-sampling "$sampling")
+        if [[ "$stage" == power-screen ]]; then
+            case "$sampling" in
+                *_power075_*) alpha=0.75 ;;
+                *_power050_*) alpha=0.5 ;;
+                *_power100_*) alpha=1.0 ;;
+            esac
+            options=(--cluster-sampling power --cluster-sampling-alpha "$alpha" --cluster-sampling-policy "${sampling##*_}")
+        fi
         dir="$root/${sampling}_seed${seed}"
         mkdir "$dir"
         echo "开始训练 $dir"
@@ -36,11 +53,16 @@ for seed in "${seeds[@]}"; do
             --data-dir "$DATA_DIR" --work-dir "$dir" --rf-channels 1 --labels {1..16} \
             --device "$DEVICE" --amp --batch-size 64 --encode-batch-size 64 \
             --epochs 30 --inner-epochs 3 --n-clusters 40 --seed "$seed" \
-            --cluster-sampling "$sampling" --learning-rate 1e-4 --head-lr-scale 5 --cosine-scale 10 \
+            "${options[@]}" --learning-rate 1e-4 --head-lr-scale 5 --cosine-scale 10 \
             --mod-tau 0.15 --stft-time-topk 4 --periodicity-alpha 1 \
             --periodicity-target modulation --mod-embedding-beta 0.5 \
             --augment-time-roll --augment-noise-std 0.01 --augment-time-mask-prob 0 \
             --label-smoothing 0 --warmup-epochs 0 2>&1 | tee "$dir/train.log"
     done
 done
+if [[ "$stage" == power-screen ]]; then
+    "$PY" scripts/eval_ch1_sampling.py "$root" --power-screen --allow-missing-reference \
+        --baselines "${BASELINES:-outputs/CH1_AL_K40_screen_HGTYDapZ}"
+    touch "$root/DONE"
+fi
 echo "实验完成 $root"

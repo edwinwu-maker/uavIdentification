@@ -1,6 +1,7 @@
 """对照 CH1 K40 的两种采样策略，复验时按固定样本集合计算跨种子 ARI。
 
 Usage:
+  ~/venv-3.12/bin/python scripts/eval_ch1_sampling.py "$POWER_SCREEN" --power-screen
   ~/venv-3.12/bin/python scripts/eval_ch1_sampling.py "$SCREEN"
   ~/venv-3.12/bin/python scripts/eval_ch1_sampling.py "$SCREEN" "$CONFIRM"
 """
@@ -18,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sklearn.metrics import adjusted_rand_score
 
 from src.cleaning.review import source_identity_to_key
-from src.utils.files import read_csv_records
+from src.utils.files import read_csv_records, write_csv
 
 
 def _baseline(k):
@@ -57,7 +58,8 @@ def _metrics(directory, mode, seed, baseline, keys):
     report = _report(directory)
     params = report["parameters"]
     for name, value in baseline["parameters"].items():
-        if name not in ("work_dir", "data_dir", "device", "seed", "cluster_sampling") and params[name] != value:
+        if name not in ("work_dir", "data_dir", "device", "seed", "cluster_sampling",
+                        "cluster_sampling_alpha", "cluster_sampling_policy") and params[name] != value:
             raise ValueError(f"{directory} 参数 {name} 与 K40 基线不同")
     if params["cluster_sampling"] != mode or params["seed"] != seed:
         raise ValueError(f"{directory} 采样策略或 seed 与目录不符")
@@ -82,11 +84,146 @@ def _metrics(directory, mode, seed, baseline, keys):
     return labels, (coverage, peak, nmi, largest)
 
 
+def _review_sets(keys, fingerprint):
+    root = _baseline(40)
+    if _report(root)["dataset_fingerprint"] != fingerprint:
+        raise ValueError("历史审核集指纹不一致")
+    reviews = {int(r["cluster_id"]): r["decision"] for r in read_csv_records(root / "cluster_review.csv")}
+    original = {k: int(r["cluster_id"]) for k, r in _rows(root, keys).items()}
+    groups = {k: reviews[c] for k, c in original.items()}
+    weak = {k for k, c in original.items() if c in (3, 26, 30, 31)}
+    if (Counter(groups.values()) != Counter(keep=1680, drop=5096, quarantine=1039)
+            or len(weak) != 339 or any(groups[k] != "keep" for k in weak)):
+        raise ValueError("历史审核分组与 CH1 K40 参考集不一致")
+    return groups, weak
+
+
+def _review_metrics(run, labels, groups, weak, conflicts):
+    counts = defaultdict(Counter)
+    for key, c in labels.items():
+        counts[c][groups[key]] += 1
+    majority = {}
+    e = x = 0
+    for c, n in sorted(counts.items()):
+        group, count = n.most_common(1)[0]
+        majority[c] = group if 2 * count > sum(n.values()) else "none"
+        k, d = n["keep"], n["drop"]
+        if k and d:
+            conflicts.append(dict(run=run, cluster=c, keep=k, drop=d, mixed=n["quarantine"]))
+            e += min(k, d)
+            x += k * d
+    result = dict(E=e, X=x)
+    for name, subset in (("weak", weak), ("keep", [k for k in groups if groups[k] == "keep"]),
+                         ("mixed", [k for k in groups if groups[k] == "quarantine"])):
+        flow = Counter(majority[labels[k]] for k in subset)
+        for group in ("keep", "drop", "quarantine", "none"):
+            result[f"{name}_to_{group}"] = flow[group]
+    result["weak_rate"] = result["weak_to_keep"] / len(weak)
+    return result
+
+
+def _power_screen(args):
+    root = args.screen
+    runs = {
+        "A0": (args.baselines / "inverse_seed43", "inverse", 1.0, "replacement"),
+        "A1": (args.baselines / "inverse-sqrt_seed43", "inverse-sqrt", 0.5, "replacement"),
+        "B0": (root / "B0_power075_replacement_seed43", "power", 0.75, "replacement"),
+        "B1": (root / "B1_power050_cyclic_seed43", "power", 0.5, "cyclic"),
+        "B2": (root / "B2_power075_cyclic_seed43", "power", 0.75, "cyclic"),
+        "B3": (root / "B3_power100_cyclic_seed43", "power", 1.0, "cyclic"),
+    }
+    reference = _baseline(40)
+    complete = all((d / f).is_file() for d in (args.baselines / "inverse_seed43",
+                   args.baselines / "inverse-sqrt_seed43", reference)
+                   for f in ("training_report.json", "deepcluster_assignments.csv"))
+    complete = complete and (reference / "cluster_review.csv").is_file()
+    if not complete:
+        if not args.allow_missing_reference:
+            raise FileNotFoundError("需要 A0、A1 和历史 K40 审核集，使用 --baselines 指定 A0/A1 目录")
+        runs = {k: v for k, v in runs.items() if k.startswith("B")}
+    first = next(iter(runs.values()))[0]
+    baseline, keys = _report(first), set(_rows(first))
+    if len(keys) != 7815:
+        raise ValueError("CH1 样本数量应为 7815")
+    if complete:
+        groups, weak = _review_sets(keys, baseline["dataset_fingerprint"])
+    results, history, conflicts = {}, [], []
+    for run, (directory, mode, alpha, policy) in runs.items():
+        labels, (coverage, peak, nmi, largest) = _metrics(directory, mode, 43, baseline, keys)
+        report = _report(directory)
+        params, summary = report["parameters"], report["training_summary"]
+        if (params.get("cluster_sampling_alpha", None if mode == "power" else alpha) != alpha
+                or params.get("cluster_sampling_policy", "replacement") != policy
+                or params.get("num_views", 1) != 1 or params.get("bg_suppression_mode", "none") != "none"):
+            raise ValueError(f"{run} 采样或特征配置不符")
+        for row in report["history"]:
+            if mode == "power":
+                totals = row["cluster_draw_counts"]
+                expected = sum(map(min, row["cluster_counts"], totals)) - (len(keys) - row["unseen_sample_count"])
+                if len(totals) != 40 or sum(totals) != 23445 or expected != row["avoidable_repeat_count"]:
+                    raise ValueError(f"{run} 采样统计异常")
+                if policy == "cyclic" and (expected or row["max_intra_cluster_draw_gap"] > 1):
+                    raise ValueError(f"{run} 循环采样未通过检查")
+            history.append({"run": run, **row})
+        sizes = summary["final_cluster_counts"]
+        item = dict(run=run, alpha=alpha, policy=policy, coverage=coverage, peak=peak, nmi=nmi,
+                    final_nmi=summary["final_reassignment_nmi"], largest=largest, smallest=min(sizes),
+                    below50=sum(n < 50 for n in sizes), mod_share=summary["mod_distance_share"],
+                    unseen=mean(r["unseen_sample_count"] for r in report["history"][:10]))
+        if complete:
+            item.update(_review_metrics(run, labels, groups, weak, conflicts))
+            item["passed"] = coverage >= .85 and nmi >= .935 and item["weak_rate"] >= .88 and not item["keep_to_drop"]
+        results[run] = item
+
+    rows = list(results.values())
+    write_csv(root / "comparison.csv", rows, rows[0].keys())
+    write_csv(root / "sampling_history.csv", history, dict.fromkeys(k for r in history for k in r))
+    lines = ["# CH1 K40 采样初筛", "", "|组别|覆盖率|峰值|末5轮 NMI|最大簇|弱图传代理比例|E|X|通过|",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for run, r in results.items():
+        review = (f"{r['weak_rate']:.2%}|{r['E']}|{r['X']}|{r['passed']}" if complete else "—|—|—|—")
+        lines.append(f"|{run}|{r['coverage']:.2%}|{r['peak']}|{r['nmi']:.4f}|{r['largest']:.2%}|{review}|")
+    if complete:
+        write_csv(root / "conflicts.csv", conflicts, ["run", "cluster", "keep", "drop", "mixed"])
+        lines += ["", "以下差值为循环组减有放回组，弱图传比例来自历史簇级审核。", ""]
+        for new, old in (("B3", "A0"), ("B1", "A1"), ("B2", "B0")):
+            a, b = results[new], results[old]
+            lines.append(f"- {new} − {old} 覆盖率 {a['coverage']-b['coverage']:+.2%}，"
+                         f"NMI {a['nmi']-b['nmi']:+.4f}，弱图传比例 {a['weak_rate']-b['weak_rate']:+.2%}")
+        passed = [r for r in rows if r["run"].startswith("B") and r["passed"]]
+        passed.sort(key=lambda r: (-r["weak_rate"], r["E"], -r["nmi"], -r["coverage"]))
+        lines += ["", "推荐复验 " + passed[0]["run"] if passed else "未通过初筛，保留 A0、A1。"]
+    else:
+        lines += ["", "缺少历史资料，仅检查四组训练。请在资料齐全后重新运行 --power-screen。"]
+    content = "\n".join(lines) + "\n"
+    (root / "comparison.md").write_text(content, encoding="utf-8")
+    print(content)
+
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
+    for ax, metric in zip(axes, ("sampling_coverage", "max_sample_draws", "unseen_sample_count")):
+        for run in runs:
+            ax.plot(range(1, 31), [r[metric] for r in history if r["run"] == run], label=run)
+        ax.set_ylabel(metric)
+    axes[0].legend(ncol=len(runs))
+    axes[-1].set_xlabel("Outer epoch")
+    fig.tight_layout()
+    fig.savefig(root / "sampling_history.png")
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("screen", type=Path, help="seed 43 初筛根目录")
     parser.add_argument("confirm", nargs="?", type=Path, help="seed 42 和 44 复验根目录")
+    parser.add_argument("--power-screen", action="store_true", help="评估 CH1 幂次采样矩阵")
+    parser.add_argument("--baselines", type=Path, default=Path("outputs/CH1_AL_K40_screen_HGTYDapZ"))
+    parser.add_argument("--allow-missing-reference", action="store_true", help="历史资料缺失时仅检查四组新训练")
     args = parser.parse_args()
+    if args.power_screen:
+        if args.confirm:
+            parser.error("--power-screen 仅用于 seed 43 初筛")
+        return _power_screen(args)
     baseline = _report(_baseline(40))
     keys = set(_rows(_baseline(40)))
     runs = {"inverse": {}, "inverse-sqrt": {}}

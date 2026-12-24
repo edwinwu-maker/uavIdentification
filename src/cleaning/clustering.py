@@ -647,6 +647,61 @@ def _augment_stft_batch(
     return augmented
 
 
+def resolve_sampling_alpha(mode: str, alpha: float | None) -> float:
+    if mode == "power" and alpha in (0.5, 0.75, 1.0):
+        return alpha
+    if mode in ("inverse", "inverse-sqrt") and alpha is None:
+        return 1.0 if mode == "inverse" else 0.5
+    raise ValueError("cluster_sampling: only power requires and accepts --cluster-sampling-alpha (0.5, 0.75, 1)")
+
+
+class _CyclicSampler:
+    """每个外轮创建一次，各簇独立洗牌，跨内轮保留未消费的下标。"""
+
+    def __init__(self, labels: np.ndarray, seed: int):
+        self.labels = labels
+        self.members = {c: np.flatnonzero(labels == c) for c in np.unique(labels)}
+        self.remaining = {c: ids[:0] for c, ids in self.members.items()}
+        self.rng = {c: np.random.default_rng([seed, int(c)]) for c in self.members}
+
+    def remap(self, draws: torch.Tensor) -> torch.Tensor:
+        clusters = self.labels[draws.numpy()]
+        result = np.empty(len(clusters), dtype=np.int64)
+        for c, members in self.members.items():
+            positions = np.flatnonzero(clusters == c)
+            if len(members) == 1:
+                result[positions] = members[0]
+                continue
+            queue = self.remaining[c]
+            while len(positions):
+                if not len(queue):
+                    queue = self.rng[c].permutation(members)
+                n = min(len(queue), len(positions))
+                result[positions[:n]] = queue[:n]
+                positions, queue = positions[n:], queue[n:]
+            self.remaining[c] = queue
+        return torch.from_numpy(result)
+
+
+def _sampling_stats(labels, sizes, draw_counts):
+    draws = draw_counts.numpy()
+    totals = np.bincount(labels, weights=draws, minlength=len(sizes)).astype(np.int64)
+    seen = np.bincount(labels[draws > 0], minlength=len(sizes))
+    low = np.full(len(sizes), draws.max())
+    high = np.zeros_like(low)
+    np.minimum.at(low, labels, draws)
+    np.maximum.at(high, labels, draws)
+    p95, p99 = np.percentile(draws, [95, 99])
+    return {
+        "sample_draws_p95": float(p95),
+        "sample_draws_p99": float(p99),
+        "cluster_draw_counts": totals.tolist(),
+        "cluster_sampling_coverage": (seen / np.maximum(sizes, 1)).tolist(),
+        "max_intra_cluster_draw_gap": int((high - low).max()),
+        "avoidable_repeat_count": int((np.minimum(sizes, totals) - seen).sum()),
+    }
+
+
 def _train_deepcluster_epoch(
     model: nn.Module,
     stft_tensors: torch.Tensor,
@@ -664,6 +719,8 @@ def _train_deepcluster_epoch(
     latent_dim: int | None = None,
     inner_epochs: int = 3,
     cluster_sampling: str = "inverse",
+    cluster_sampling_alpha: float | None = None,
+    cluster_sampling_policy: str = "replacement",
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
@@ -681,9 +738,13 @@ def _train_deepcluster_epoch(
     """返回首末内轮损失、末内轮硬 CE 和伪标签准确率，以及各样本在全部内轮的抽取次数。"""
     sample_count = stft_tensors.shape[0]
     sample_sizes = cluster_counts[assignments]
-    if cluster_sampling == "inverse-sqrt":
-        # 降低极小簇的重复抽取次数，同时保留对小簇的偏重。
+    alpha = resolve_sampling_alpha(cluster_sampling, cluster_sampling_alpha)
+    # 保留两个历史配置的浮点计算和抽样序列。
+    if alpha == 0.5:
         sample_sizes = np.sqrt(sample_sizes)
+    elif alpha == 0.75:
+        sample_sizes = np.power(sample_sizes, alpha)
+    cyclic = _CyclicSampler(assignments, epoch_seed) if cluster_sampling_policy == "cyclic" else None
     sample_weights = torch.from_numpy(1.0 / sample_sizes)
     draw_counts = torch.zeros(sample_count, dtype=torch.long, device="cpu")
     targets = torch.from_numpy(assignments).to(device=device, dtype=torch.long)
@@ -729,6 +790,8 @@ def _train_deepcluster_epoch(
             for seed in (aug_seed, aug_seed + 5000)[:num_views]
         ]
         sampled_indices = torch.multinomial(sample_weights, sample_count, replacement=True, generator=sampling_gen)
+        if cyclic is not None:
+            sampled_indices = cyclic.remap(sampled_indices)
         draw_counts += torch.bincount(sampled_indices, minlength=sample_count)
         # 整轮采样下标仅约数十 KiB，一次性拷到 GPU 预索引标签，消除每 batch 的非锁页同步拷贝。
         sampled_indices_gpu = sampled_indices.to(device=device, dtype=torch.long)
@@ -892,6 +955,8 @@ def train_deepcluster(
     learning_rate: float = 1e-4,
     inner_epochs: int = 3,
     cluster_sampling: str = "inverse",
+    cluster_sampling_alpha: float | None = None,
+    cluster_sampling_policy: str = "replacement",
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
@@ -914,8 +979,9 @@ def train_deepcluster(
     """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
-    if cluster_sampling not in ("inverse", "inverse-sqrt"):
-        raise ValueError(f"Unknown cluster_sampling: {cluster_sampling}")
+    resolve_sampling_alpha(cluster_sampling, cluster_sampling_alpha)
+    if cluster_sampling_policy not in ("replacement", "cyclic"):
+        raise ValueError(f"Unknown cluster_sampling_policy: {cluster_sampling_policy}")
     validate_training_schedule(
         batch_size=batch_size, encode_batch_size=encode_batch_size, epochs=epochs,
         inner_epochs=inner_epochs, n_clusters=n_clusters, learning_rate=learning_rate,
@@ -1087,6 +1153,7 @@ def train_deepcluster(
                 batch_size=batch_size, learning_rate=epoch_lr, epoch=epoch, epoch_seed=seed + epoch,
                 num_views=num_views,
                 inner_epochs=inner_epochs, cluster_sampling=cluster_sampling,
+                cluster_sampling_alpha=cluster_sampling_alpha, cluster_sampling_policy=cluster_sampling_policy,
                 head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
                 augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
                 augment_noise_std_range=augment_noise_std_range, augment_time_mask_prob=augment_time_mask_prob,
@@ -1129,6 +1196,7 @@ def train_deepcluster(
                 "cluster_counts": cluster_counts.tolist(),
                 "min_cluster_size": int(cluster_counts.min()),
                 "largest_cluster_fraction": float(cluster_counts.max() / sample_count),
+                **_sampling_stats(assignments, cluster_counts, draw_counts),
                 "sampling_coverage": seen_count / sample_count,
                 "max_sample_draws": draw_counts.max().item(),
                 "unseen_sample_count": sample_count - seen_count,
