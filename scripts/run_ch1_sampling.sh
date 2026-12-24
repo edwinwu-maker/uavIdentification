@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 仓库根目录执行 bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen|schedule-screen|redundancy-audit]。
+# 仓库根目录执行 bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen|schedule-screen|redundancy-audit|stability-screen]。
 # screen 用 seed 43 初筛，confirm 用 seed 42 和 44 复验。可通过 PY、DATA_DIR、DEVICE 覆盖服务器配置。
 # power-screen 仅训练 B0/B2/B1/B3，BASELINES 可指定历史 A0/A1 根目录。
 # schedule-screen 训练 C0–C3，可用 B0_DIR 指定已有 B0 训练目录。
 set -euo pipefail
 
 stage=${1:-screen}
-if [[ $# -gt 1 || ( "$stage" != screen && "$stage" != confirm && "$stage" != power-screen && "$stage" != schedule-screen && "$stage" != redundancy-audit ) ]]; then
-    echo "用法: bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen|schedule-screen|redundancy-audit]" >&2
+if [[ $# -gt 1 || ( "$stage" != screen && "$stage" != confirm && "$stage" != power-screen && "$stage" != schedule-screen && "$stage" != redundancy-audit && "$stage" != stability-screen ) ]]; then
+    echo "用法: bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen|schedule-screen|redundancy-audit|stability-screen]" >&2
     exit 2
 fi
 seeds=(43)
@@ -26,7 +26,12 @@ help_text=$("$PY" "$train" --help)
 [[ "$help_text" == *--cluster-sampling* ]] || { echo "训练入口缺少 --cluster-sampling，请先更新代码" >&2; exit 1; }
 
 runs=(inverse inverse-sqrt)
-if [[ "$stage" == redundancy-audit ]]; then
+if [[ "$stage" == stability-screen ]]; then
+    [[ "$help_text" == *--save-stability-trace* ]] || { echo "请更新训练脚本"; exit 1; }
+    runs=(S0A_default S0B_default S1A_deterministic S1B_deterministic)
+    strict_env=(OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 BLIS_NUM_THREADS=1 CUBLAS_WORKSPACE_CONFIG=:4096:8)
+    env "${strict_env[@]}" "$PY" scripts/analyze_ch1_stability.py preflight --device "$DEVICE"
+elif [[ "$stage" == redundancy-audit ]]; then
     [[ "$help_text" == *--save-sampling-trace* ]] || { echo "请更新采样记录功能"; exit 1; }
     runs=(R0_power075_trace)
 elif [[ "$stage" == schedule-screen ]]; then
@@ -48,7 +53,12 @@ for seed in "${seeds[@]}"; do
     for sampling in "${runs[@]}"; do
         options=(--cluster-sampling "$sampling")
         head_scale=5
-        if [[ "$stage" == redundancy-audit ]]; then
+        runner=("$PY")
+        if [[ "$stage" == stability-screen ]]; then
+            options=(--cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy replacement
+                     --execution-mode "${sampling##*_}" --save-stability-trace)
+            if [[ "$sampling" == S1* ]]; then runner=(env "${strict_env[@]}" "$PY"); fi
+        elif [[ "$stage" == redundancy-audit ]]; then
             options=(--cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy replacement --save-sampling-trace)
         elif [[ "$stage" == schedule-screen ]]; then
             options=(--cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy replacement)
@@ -70,7 +80,7 @@ for seed in "${seeds[@]}"; do
         dir="$root/${sampling}_seed${seed}"
         mkdir "$dir"
         echo "开始训练 $dir"
-        "$PY" -u "$train" \
+        "${runner[@]}" -u "$train" \
             --data-dir "$DATA_DIR" --work-dir "$dir" --rf-channels 1 --labels {1..16} \
             --device "$DEVICE" --amp --batch-size 64 --encode-batch-size 64 \
             --epochs 30 --inner-epochs 3 --n-clusters 40 --seed "$seed" \
@@ -81,7 +91,9 @@ for seed in "${seeds[@]}"; do
             --label-smoothing 0 --warmup-epochs 0 2>&1 | tee "$dir/train.log"
     done
 done
-if [[ "$stage" == schedule-screen ]]; then
+if [[ "$stage" == stability-screen ]]; then
+    "$PY" scripts/analyze_ch1_stability.py replay "$root"
+elif [[ "$stage" == schedule-screen ]]; then
     "$PY" scripts/eval_ch1_sampling.py "$root" --schedule-screen --allow-missing-reference \
         --b0-dir "${B0_DIR:-outputs/CH1_AL_K40_power_screen_LQFSHHBG/B0_power075_replacement_seed43}"
 elif [[ "$stage" == power-screen ]]; then

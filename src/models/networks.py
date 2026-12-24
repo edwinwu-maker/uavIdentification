@@ -99,10 +99,16 @@ class _SubbandProjection(nn.Module):
         self.norm = nn.GroupNorm(1, 128)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        avg = F.adaptive_avg_pool2d(features, (8, 1))
+        # CUDA 自适应池化反传可能不支持严格确定性。等宽分带后显式归约，max 保留首个峰值。
+        strict = torch.are_deterministic_algorithms_enabled() and features.size(2) % 8 == 0
+        if strict:
+            blocks = features.flatten(2).unflatten(2, (8, -1))
+            avg = blocks.mean(-1, keepdim=True)
+        else:
+            avg = F.adaptive_avg_pool2d(features, (8, 1))
         if self.time_topk == 1:
             # 沿用 v1 的联合最大池化，保留并列峰值的梯度分配。
-            peak = F.adaptive_max_pool2d(features, (8, 1))
+            peak = blocks.max(-1, keepdim=True).values if strict else F.adaptive_max_pool2d(features, (8, 1))
         else:
             # STFT 主干的 16 行每两行组成一带，同一时刻的峰值只计一次。
             per_time = F.max_pool2d(features, (2, 1))
@@ -184,7 +190,10 @@ class _SubbandMILHead(nn.Module):
         if gain is not None:
             bands = bands * gain.to(bands.dtype)
         # 最大值与均值汇总各带响应，另保留 4 个粗频段的位置特征。
-        coarse = self.coarse(bands).flatten(1)
+        if torch.are_deterministic_algorithms_enabled() and bands.size(-1) == 8:
+            coarse = self.coarse[0](bands).unflatten(-1, (4, 2)).mean(-1).flatten(1)
+        else:
+            coarse = self.coarse(bands).flatten(1)
         return torch.cat((bands.amax(dim=-1), bands.mean(dim=-1), coarse), dim=1)
 
 

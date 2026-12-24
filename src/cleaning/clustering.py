@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+import hashlib
 import importlib.util
 from logging import Logger
 
@@ -48,6 +49,8 @@ class DeepClusterResult:
     final_reassignment_nmi: float
     bg_transform: BackgroundTransform | None = None
     sampling_trace: dict[str, np.ndarray] | None = None
+    stability: dict | None = None
+    execution: dict | None = None
 
 
 def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | None:
@@ -56,20 +59,29 @@ def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | Non
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
-def _enable_cuda_tf32() -> None:
-    """启用 CUDA matmul/cuDNN 卷积 TF32；优先使用 PyTorch 2.9+ 新接口避免弃用告警。"""
+def _digest(*arrays) -> str:
+    digest = hashlib.sha256()
+    for a in arrays:
+        if isinstance(a, torch.Tensor):
+            a = a.detach().cpu().contiguous().numpy()
+        digest.update(memoryview(np.ascontiguousarray(a)).cast("B"))
+    return digest.hexdigest()
+
+
+def _set_cuda_tf32(enabled: bool) -> None:
+    """设置 CUDA matmul/cuDNN 卷积 TF32；优先使用 PyTorch 2.9+ 新接口避免弃用告警。"""
     matmul = torch.backends.cuda.matmul
     if hasattr(matmul, "fp32_precision"):
-        matmul.fp32_precision = "tf32"
+        matmul.fp32_precision = "tf32" if enabled else "ieee"
     else:
-        matmul.allow_tf32 = True
+        matmul.allow_tf32 = enabled
 
     cudnn = torch.backends.cudnn
     cudnn_conv = getattr(cudnn, "conv", None)
     if cudnn_conv is not None and hasattr(cudnn_conv, "fp32_precision"):
-        cudnn_conv.fp32_precision = "tf32"
+        cudnn_conv.fp32_precision = "tf32" if enabled else "ieee"
     else:
-        cudnn.allow_tf32 = True
+        cudnn.allow_tf32 = enabled
 
 
 def _make_adamw(params, *, lr: float, weight_decay: float, device: torch.device) -> torch.optim.AdamW:
@@ -747,6 +759,7 @@ def _train_deepcluster_epoch(
     mod_spectra: torch.Tensor | None = None,
     staging: _PinnedStagingQueue | None = None,
     bg_transform: BackgroundTransform | None = None,
+    sequence: list | None = None,
 ) -> tuple[float, float, float, float, torch.Tensor]:
     """返回首末内轮损失、末内轮硬 CE 和伪标签准确率，以及各样本在全部内轮的抽取次数。"""
     sample_count = stft_tensors.shape[0]
@@ -805,6 +818,8 @@ def _train_deepcluster_epoch(
         sampled_indices = torch.multinomial(sample_weights, sample_count, replacement=True, generator=sampling_gen)
         if cyclic is not None:
             sampled_indices = cyclic.remap(sampled_indices)
+        if sequence is not None:
+            sequence.append(_digest(sampled_indices))
         draw_counts += torch.bincount(sampled_indices, minlength=sample_count)
         # 整轮采样下标仅约数十 KiB，一次性拷到 GPU 预索引标签，消除每 batch 的非锁页同步拷贝。
         sampled_indices_gpu = sampled_indices.to(device=device, dtype=torch.long)
@@ -992,6 +1007,8 @@ def train_deepcluster(
     bg_subspace_rank: int = 16,
     bg_damped_eps: float = 0.15,
     save_sampling_trace: bool = False,
+    stability: dict | None = None,
+    deterministic: bool = False,
 ) -> DeepClusterResult:
     """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
@@ -1046,8 +1063,8 @@ def train_deepcluster(
     # 实测 cuDNN 在单通道轻量 CNN 上仅 bfloat16 受益于 channels_last；fp32/fp16 会退化。
     use_channels_last = device.type == "cuda" and amp_dtype == torch.bfloat16
     if device.type == "cuda":
-        _enable_cuda_tf32()
-        torch.backends.cudnn.benchmark = True
+        _set_cuda_tf32(not deterministic)
+        torch.backends.cudnn.benchmark = not deterministic
     if use_channels_last:
         model.to(device=device, memory_format=torch.channels_last)
     else:
@@ -1095,7 +1112,10 @@ def train_deepcluster(
 
     encoder_optimizer = _make_adamw(model.parameters(), lr=learning_rate, weight_decay=1e-4, device=device)
     # 编译局部执行引用而保留原始 model，避免 checkpoint state_dict 出现 _orig_mod. 前缀。
-    exec_model: nn.Module = _maybe_compile_model(model, device, logger)
+    exec_model: nn.Module = model if deterministic else _maybe_compile_model(model, device, logger)
+    if stability is not None:
+        stability["input"] = _digest(stft_tensors)
+        stability.update({name: [] for name in ("before", "raw", "normalized", "centers", "sequence", "after", "compiled")})
     history: list[dict] = []
     trace = None
     if save_sampling_trace:
@@ -1123,6 +1143,8 @@ def train_deepcluster(
 
     try:
         for epoch in range(1, epochs + 1):
+            if stability is not None:
+                stability["before"].append(_digest(*model.state_dict().values()))
             try:
                 embeddings = _extract_embeddings(exec_model, train_stft, batch_size=encode_batch_size, **runtime_kwargs)
             except Exception as exc:
@@ -1153,6 +1175,12 @@ def train_deepcluster(
             kmeans, features, assignments, _ = _fit_l2_kmeans(
                 cluster_input, n_clusters=n_clusters, seed=seed + epoch - 1,
             )
+            if stability is not None:
+                stability["raw"].append(_digest(embeddings))
+                stability["normalized"].append(_digest(features))
+                stability["centers"].append(kmeans.cluster_centers_.copy())
+                if epoch in (1, 2, 3, 5, 10, 15, 20, 25, 30):
+                    stability[f"features_{epoch}"] = features.copy()
             cluster_counts = np.bincount(assignments, minlength=n_clusters)
             if bg_transform is not None and bg_inloop_apply == "kmeans-only":
                 # kmeans-only 仅在聚类阶段抑制背景，内轮分类头仍在原始 L2 特征空间训练。
@@ -1186,13 +1214,15 @@ def train_deepcluster(
                 augment_time_mask_width=augment_time_mask_width, label_smoothing=label_smoothing,
                 bg_transform=epoch_bg_transform, **runtime_kwargs,
             )
+            if stability is not None:
+                train_kwargs["sequence"] = []
             try:
                 metrics = _train_deepcluster_epoch(
                     exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer, **train_kwargs,
                 )
             except Exception as exc:
                 # 多视图显存不足时停止，避免整轮回退重放已经完成的优化步。
-                if exec_model is model or isinstance(exc, (ValueError, torch.cuda.OutOfMemoryError)):
+                if stability is not None or exec_model is model or isinstance(exc, (ValueError, torch.cuda.OutOfMemoryError)):
                     raise
                 if logger is not None:
                     logger.warning("DeepCluster compiled train failed (%s), falling back to eager mode", exc)
@@ -1201,6 +1231,10 @@ def train_deepcluster(
                     exec_model, train_stft, assignments, cluster_counts, prototypes, encoder_optimizer, **train_kwargs,
                 )
             inner_loss_start, epoch_loss, hard_ce, accuracy, draw_counts = metrics
+            if stability is not None:
+                stability["sequence"].append(train_kwargs["sequence"])
+                stability["after"].append(_digest(*model.state_dict().values()))
+                stability["compiled"].append(exec_model is not model)
             seen_count = torch.count_nonzero(draw_counts).item()
 
             mod_dim = int(getattr(model, "mod_embedding_dim", 0))
@@ -1292,6 +1326,8 @@ def train_deepcluster(
         kmeans, features, assignments, distances = _fit_l2_kmeans(
             final_cluster_input, n_clusters=n_clusters, seed=seed + epochs,
         )
+        if stability is not None:
+            stability.update(features_final=features, final_centers=kmeans.cluster_centers_, final_labels=assignments)
     finally:
         # 显式释放常驻显存缓冲与预计算调制谱，避免影响后续脚本阶段。
         del train_stft, mod_spectra, bg_stft, bg_mod_spectra, staging, exec_model

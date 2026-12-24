@@ -1,7 +1,7 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
-  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_dynamic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-start-alpha 0.5 --cluster-sampling-start-epochs 5 --head-freeze-epochs 5 --seed 43 --save-sampling-trace
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_dynamic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-start-alpha 0.5 --cluster-sampling-start-epochs 5 --head-freeze-epochs 5 --seed 43 --execution-mode default --save-stability-trace
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_cyclic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy cyclic --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_views --head-lr-scale 0 --num-views 2 --augment-noise-std 0.01
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_frozen --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -92,6 +94,8 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="Exponent in n^(-alpha), required only for power")
     train.add_argument("--cluster-sampling-start-alpha", type=float, choices=(0.5, 0.75, 1.0))
     train.add_argument("--cluster-sampling-start-epochs", type=int, default=0, help="Initial power sampling outer epochs")
+    train.add_argument("--execution-mode", choices=("default", "deterministic"), default="default")
+    train.add_argument("--save-stability-trace", action="store_true", help="保存稳定性诊断及逐样本抽取记录")
     train.add_argument("--save-sampling-trace", action="store_true", help="保存逐轮伪标签及样本抽取次数")
     train.add_argument("--head-freeze-epochs", type=int, default=0, help="Initial frozen-head outer epochs")
     train.add_argument("--cluster-sampling-policy", choices=("replacement", "cyclic"), default="replacement")
@@ -147,6 +151,8 @@ def _training_schedule(args: argparse.Namespace) -> dict[str, int | float]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.save_stability_trace:
+        args.save_sampling_trace = True
     if args.augment_noise_std_range is not None:
         args.augment_noise_std_range = tuple(args.augment_noise_std_range)
     args.augment_time_mask_width = tuple(args.augment_time_mask_width)
@@ -187,7 +193,7 @@ def _check_work_dir(work_dir: Path) -> None:
     for path in work_dir.iterdir():
         if path.name.startswith("deepcluster_tsne") or path.name in {
             "deepcluster.pt", "deepcluster_assignments.csv", "deepcluster_review_images",
-            "sampling_trace.npz", "training_report.json", "cluster_review.csv", "sample_review.csv", "cluster_review_sheets",
+            "stability_trace.npz", "execution.json", "sampling_trace.npz", "training_report.json", "cluster_review.csv", "sample_review.csv", "cluster_review_sheets",
         }:
             raise FileExistsError(f"Refusing to overwrite {path}. Choose a new --work-dir.")
 
@@ -318,6 +324,7 @@ def _train(
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
+    stability = {} if args.save_stability_trace else None
     start = _training_clock(device)
     result = train_deepcluster(
         model, stft_tensors, device=device, num_views=args.num_views, **_training_schedule(args),
@@ -327,7 +334,8 @@ def _train(
         warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
         cluster_sampling_alpha=args.cluster_sampling_alpha, cluster_sampling_policy=args.cluster_sampling_policy,
         cluster_sampling_start_alpha=args.cluster_sampling_start_alpha,
-        save_sampling_trace=args.save_sampling_trace,
+        save_sampling_trace=args.save_sampling_trace, stability=stability,
+        deterministic=args.execution_mode == "deterministic",
         cluster_sampling_start_epochs=args.cluster_sampling_start_epochs, head_freeze_epochs=args.head_freeze_epochs,
         use_amp=args.amp, seed=args.seed, logger=logger,
         bg_stft_tensors=bg_stft_tensors,
@@ -337,7 +345,28 @@ def _train(
         bg_subspace_rank=args.bg_subspace_rank,
         bg_damped_eps=args.bg_damped_eps,
     )
-    return result, _training_clock(device) - start
+    elapsed = _training_clock(device) - start
+    if stability is not None:
+        import sklearn
+        from threadpoolctl import threadpool_info
+        from src.utils.files import compute_file_sha256
+
+        # 留到输出目录二次检查之后再落盘。
+        result.stability = stability
+        try:
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        except (OSError, subprocess.CalledProcessError):
+            revision = "unknown"
+        result.execution = dict(
+            revision=revision, code={f: compute_file_sha256(REPO_ROOT / f) for f in
+                                     ("scripts/train_stft_deepcluster.py", "src/cleaning/clustering.py", "src/models/networks.py")},
+            python=sys.version, torch=str(torch.__version__), cuda=torch.version.cuda, cudnn=torch.backends.cudnn.version(),
+            gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else str(device),
+            numpy=np.__version__, sklearn=sklearn.__version__, threads=threadpool_info(),
+            benchmark=torch.backends.cudnn.benchmark, deterministic=torch.are_deterministic_algorithms_enabled(),
+            compiled=stability["compiled"], cublas=os.getenv("CUBLAS_WORKSPACE_CONFIG"),
+            mode=args.execution_mode, tf32=device.type == "cuda" and args.execution_mode == "default")
+    return result, elapsed
 
 
 def _training_summary(result: DeepClusterResult, epochs: int) -> dict[str, object]:
@@ -394,6 +423,9 @@ def _save_results(
         np.savez_compressed(work_dir / "sampling_trace.npz", **result.sampling_trace,
                             sampling_alpha=[row["sampling_alpha"] for row in result.history],
                             sample_index=np.arange(len(samples)), dataset_fingerprint=fingerprint)
+    if args.save_stability_trace:
+        np.savez(work_dir / "stability_trace.npz", **result.stability, dataset_fingerprint=fingerprint)
+        write_json(work_dir / "execution.json", result.execution)
     architecture = _architecture(result.model)
     summary = _training_summary(result, args.epochs)
     summary["training_seconds"] = training_seconds
@@ -453,12 +485,25 @@ def _save_results(
     logger.info("DeepCluster checkpoint and review materials saved to %s", work_dir)
 
 
+def configure_determinism():
+    # 训练入口为独立进程，在线程池初始化后也显式限制原生库。
+    from threadpoolctl import threadpool_limits
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    threadpool_limits(limits=1)
+    torch.set_num_threads(1)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(True)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     log_current_command(logger)
     work_dir = Path(args.work_dir).expanduser()
     _check_work_dir(work_dir)
 
+    if args.execution_mode == "deterministic":
+        configure_determinism()
     set_random_seed(args.seed)
     device = setup_device(args.device, logger)
     samples = _select_samples(args)
