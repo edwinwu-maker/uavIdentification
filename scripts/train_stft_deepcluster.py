@@ -1,7 +1,7 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
-  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_dynamic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-start-alpha 0.5 --cluster-sampling-start-epochs 5 --head-freeze-epochs 5 --seed 43
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_dynamic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-start-alpha 0.5 --cluster-sampling-start-epochs 5 --head-freeze-epochs 5 --seed 43 --save-sampling-trace
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_cyclic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy cyclic --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_views --head-lr-scale 0 --num-views 2 --augment-noise-std 0.01
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_frozen --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
@@ -92,6 +92,7 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="Exponent in n^(-alpha), required only for power")
     train.add_argument("--cluster-sampling-start-alpha", type=float, choices=(0.5, 0.75, 1.0))
     train.add_argument("--cluster-sampling-start-epochs", type=int, default=0, help="Initial power sampling outer epochs")
+    train.add_argument("--save-sampling-trace", action="store_true", help="保存逐轮伪标签及样本抽取次数")
     train.add_argument("--head-freeze-epochs", type=int, default=0, help="Initial frozen-head outer epochs")
     train.add_argument("--cluster-sampling-policy", choices=("replacement", "cyclic"), default="replacement")
     train.add_argument("--learning-rate", type=float, default=1e-4)
@@ -186,7 +187,7 @@ def _check_work_dir(work_dir: Path) -> None:
     for path in work_dir.iterdir():
         if path.name.startswith("deepcluster_tsne") or path.name in {
             "deepcluster.pt", "deepcluster_assignments.csv", "deepcluster_review_images",
-            "training_report.json", "cluster_review.csv", "sample_review.csv", "cluster_review_sheets",
+            "sampling_trace.npz", "training_report.json", "cluster_review.csv", "sample_review.csv", "cluster_review_sheets",
         }:
             raise FileExistsError(f"Refusing to overwrite {path}. Choose a new --work-dir.")
 
@@ -326,6 +327,7 @@ def _train(
         warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
         cluster_sampling_alpha=args.cluster_sampling_alpha, cluster_sampling_policy=args.cluster_sampling_policy,
         cluster_sampling_start_alpha=args.cluster_sampling_start_alpha,
+        save_sampling_trace=args.save_sampling_trace,
         cluster_sampling_start_epochs=args.cluster_sampling_start_epochs, head_freeze_epochs=args.head_freeze_epochs,
         use_amp=args.amp, seed=args.seed, logger=logger,
         bg_stft_tensors=bg_stft_tensors,
@@ -388,6 +390,10 @@ def _save_results(
         work_dir, samples, result, fingerprint=fingerprint, seed=args.seed,
         reuse_review_dir=args.reuse_review_dir,
     )
+    if args.save_sampling_trace:
+        np.savez_compressed(work_dir / "sampling_trace.npz", **result.sampling_trace,
+                            sampling_alpha=[row["sampling_alpha"] for row in result.history],
+                            sample_index=np.arange(len(samples)), dataset_fingerprint=fingerprint)
     architecture = _architecture(result.model)
     summary = _training_summary(result, args.epochs)
     summary["training_seconds"] = training_seconds

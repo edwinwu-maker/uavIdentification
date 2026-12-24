@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 仓库根目录执行 bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen|schedule-screen]。
+# 仓库根目录执行 bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen|schedule-screen|redundancy-audit]。
 # screen 用 seed 43 初筛，confirm 用 seed 42 和 44 复验。可通过 PY、DATA_DIR、DEVICE 覆盖服务器配置。
 # power-screen 仅训练 B0/B2/B1/B3，BASELINES 可指定历史 A0/A1 根目录。
 # schedule-screen 训练 C0–C3，可用 B0_DIR 指定已有 B0 训练目录。
 set -euo pipefail
 
 stage=${1:-screen}
-if [[ $# -gt 1 || ( "$stage" != screen && "$stage" != confirm && "$stage" != power-screen && "$stage" != schedule-screen ) ]]; then
-    echo "用法: bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen|schedule-screen]" >&2
+if [[ $# -gt 1 || ( "$stage" != screen && "$stage" != confirm && "$stage" != power-screen && "$stage" != schedule-screen && "$stage" != redundancy-audit ) ]]; then
+    echo "用法: bash scripts/run_ch1_sampling.sh [screen|confirm|power-screen|schedule-screen|redundancy-audit]" >&2
     exit 2
 fi
 seeds=(43)
@@ -26,7 +26,10 @@ help_text=$("$PY" "$train" --help)
 [[ "$help_text" == *--cluster-sampling* ]] || { echo "训练入口缺少 --cluster-sampling，请先更新代码" >&2; exit 1; }
 
 runs=(inverse inverse-sqrt)
-if [[ "$stage" == schedule-screen ]]; then
+if [[ "$stage" == redundancy-audit ]]; then
+    [[ "$help_text" == *--save-sampling-trace* ]] || { echo "请更新采样记录功能"; exit 1; }
+    runs=(R0_power075_trace)
+elif [[ "$stage" == schedule-screen ]]; then
     [[ "$help_text" == *--head-freeze-epochs* && -f scripts/eval_ch1_sampling.py ]] || {
         echo "请更新调度训练与评估脚本" >&2; exit 1;
     }
@@ -45,7 +48,9 @@ for seed in "${seeds[@]}"; do
     for sampling in "${runs[@]}"; do
         options=(--cluster-sampling "$sampling")
         head_scale=5
-        if [[ "$stage" == schedule-screen ]]; then
+        if [[ "$stage" == redundancy-audit ]]; then
+            options=(--cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy replacement --save-sampling-trace)
+        elif [[ "$stage" == schedule-screen ]]; then
             options=(--cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy replacement)
             if [[ "$sampling" == *dynamic* ]]; then
                 options+=(--cluster-sampling-start-alpha 0.5 --cluster-sampling-start-epochs 5)

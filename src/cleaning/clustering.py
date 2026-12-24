@@ -47,6 +47,7 @@ class DeepClusterResult:
     final_initial_nmi: float
     final_reassignment_nmi: float
     bg_transform: BackgroundTransform | None = None
+    sampling_trace: dict[str, np.ndarray] | None = None
 
 
 def _resolve_amp_dtype(device: torch.device, use_amp: bool) -> torch.dtype | None:
@@ -990,6 +991,7 @@ def train_deepcluster(
     bg_whiten_eta: float = 0.60,
     bg_subspace_rank: int = 16,
     bg_damped_eps: float = 0.15,
+    save_sampling_trace: bool = False,
 ) -> DeepClusterResult:
     """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
@@ -1095,6 +1097,10 @@ def train_deepcluster(
     # 编译局部执行引用而保留原始 model，避免 checkpoint state_dict 出现 _orig_mod. 前缀。
     exec_model: nn.Module = _maybe_compile_model(model, device, logger)
     history: list[dict] = []
+    trace = None
+    if save_sampling_trace:
+        trace = {key: np.empty((epochs, len(stft_tensors)), dtype=np.int64)
+                 for key in ("assignments", "draw_counts")}
     initial_assignments: np.ndarray | None = None
     previous_assignments: np.ndarray | None = None
     final_bg_transform: BackgroundTransform | None = None
@@ -1240,6 +1246,10 @@ def train_deepcluster(
                 epoch_metrics["bg_mod_distance_share"] = compute_mod_distance_share(
                     bg_mod_features, fused_dim, mod_dim,
                 )
+            # 保存本轮训练使用的伪标签，最后一次重新聚类不参与抽样。
+            if trace is not None:
+                trace["assignments"][epoch - 1] = assignments
+                trace["draw_counts"][epoch - 1] = draw_counts.numpy()
             history.append(epoch_metrics)
             previous_assignments = assignments
             if logger is not None:
@@ -1296,4 +1306,5 @@ def train_deepcluster(
     return DeepClusterResult(
         model, kmeans, embeddings, features, assignments, distances, history,
         final_initial_nmi, final_reassignment_nmi, bg_transform=final_bg_transform,
+        sampling_trace=trace,
     )
