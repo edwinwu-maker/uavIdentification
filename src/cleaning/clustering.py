@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.cluster import KMeans
 from sklearn.metrics import normalized_mutual_info_score
+from threadpoolctl import threadpool_info, threadpool_limits
 from tqdm import tqdm
 
 from src.models import StftCNN
@@ -554,6 +555,7 @@ def _validate_embeddings(embeddings: np.ndarray) -> np.ndarray:
 
 def _fit_l2_kmeans(
     features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
+    single_thread: bool = False, thread_log: list | None = None,
 ) -> tuple[KMeans, np.ndarray, np.ndarray, np.ndarray]:
     """L2 归一化后拟合 KMeans，返回 (kmeans, 归一化特征, 簇标签, 所属中心距离)。"""
     features = _validate_embeddings(features).copy()
@@ -566,7 +568,11 @@ def _fit_l2_kmeans(
     features /= norms[:, None]
 
     kmeans = KMeans(n_clusters=n_clusters, n_init=10, random_state=seed)
-    assignments = kmeans.fit_predict(features).astype(np.int64)
+    # 仅限制拟合期间的 OpenMP 和 BLAS，离开后恢复原线程设置。
+    with threadpool_limits(limits=1) if single_thread else nullcontext():
+        if thread_log is not None:
+            thread_log.append(max(t["num_threads"] for t in threadpool_info()))
+        assignments = kmeans.fit_predict(features).astype(np.int64)
     if np.any(np.bincount(assignments, minlength=n_clusters) == 0):
         raise ValueError("DeepCluster produced empty clusters; reduce n_clusters or inspect feature collapse")
 
@@ -1009,6 +1015,7 @@ def train_deepcluster(
     save_sampling_trace: bool = False,
     stability: dict | None = None,
     deterministic: bool = False,
+    kmeans_single: bool = False,
 ) -> DeepClusterResult:
     """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
@@ -1173,7 +1180,8 @@ def train_deepcluster(
                 cluster_input = embeddings
 
             kmeans, features, assignments, _ = _fit_l2_kmeans(
-                cluster_input, n_clusters=n_clusters, seed=seed + epoch - 1,
+                cluster_input, n_clusters=n_clusters, seed=seed + epoch - 1, single_thread=kmeans_single,
+                thread_log=stability.setdefault("fit_threads", []) if stability is not None and kmeans_single else None,
             )
             if stability is not None:
                 stability["raw"].append(_digest(embeddings))
@@ -1324,7 +1332,8 @@ def train_deepcluster(
         else:
             final_cluster_input = embeddings
         kmeans, features, assignments, distances = _fit_l2_kmeans(
-            final_cluster_input, n_clusters=n_clusters, seed=seed + epochs,
+            final_cluster_input, n_clusters=n_clusters, seed=seed + epochs, single_thread=kmeans_single,
+            thread_log=stability.setdefault("fit_threads", []) if stability is not None and kmeans_single else None,
         )
         if stability is not None:
             stability.update(features_final=features, final_centers=kmeans.cluster_centers_, final_labels=assignments)

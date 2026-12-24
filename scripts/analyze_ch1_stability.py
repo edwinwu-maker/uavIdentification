@@ -106,7 +106,7 @@ def group_masks(h):
 
 def purity(y, h, g):
     n = np.bincount(y)[y]
-    k, d, m = [np.bincount(y[g == s], minlength=40)[y] for s in ("keep", "drop", "quarantine")]
+    k, d, m = [np.bincount(y[g == s], minlength=int(y.max())+1)[y] for s in ("keep", "drop", "quarantine")]
     for name, mask in group_masks(h).items():
         valid = mask & (n > 1)
         rates = [(v[valid] / (n[valid]-1)).mean() if valid.any() else np.nan for v in (k-1, d, m)]
@@ -187,13 +187,14 @@ def ablate(run, trace, h, g, files, tables):
     return nearest, scores
 
 
-def load_run(path, fp, y, tables):
+def load_run(path, fp, y, tables, *, seed=43, mode=None):
     name = path.name.split("_")[0]
     report = _report(path)
     params, hist = report["parameters"], report["history"]
     env = json.loads((path / "execution.json").read_text())
-    strict = name.startswith("S1")
-    expected = dict(seed=43, epochs=30, inner_epochs=3, n_clusters=40, cluster_sampling="power",
+    mode = mode or ("deterministic" if name.startswith("S1") else "default")
+    strict = mode == "deterministic"
+    expected = dict(execution_mode=mode, seed=seed, epochs=30, inner_epochs=3, n_clusters=40, cluster_sampling="power",
                     cluster_sampling_alpha=.75, cluster_sampling_policy="replacement", batch_size=64,
                     head_freeze_epochs=0, head_lr_scale=5, cluster_sampling_start_epochs=0,
                     mod_embedding_beta=.5, stft_time_topk=4, amp=True, learning_rate=.0001)
