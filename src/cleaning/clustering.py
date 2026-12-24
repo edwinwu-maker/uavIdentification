@@ -655,6 +655,18 @@ def resolve_sampling_alpha(mode: str, alpha: float | None) -> float:
     raise ValueError("cluster_sampling: only power requires and accepts --cluster-sampling-alpha (0.5, 0.75, 1)")
 
 
+def validate_outer_schedule(mode, start_alpha, start_epochs, freeze_epochs, epochs, head_lr_scale):
+    for name, count in (("cluster_sampling_start_epochs", start_epochs), ("head_freeze_epochs", freeze_epochs)):
+        if type(count) is not int or not 0 <= count <= epochs:
+            raise ValueError(f"{name} must be an integer between 0 and epochs")
+    if (start_alpha is None) != (start_epochs == 0):
+        raise ValueError("Set --cluster-sampling-start-alpha and positive --cluster-sampling-start-epochs together")
+    if start_epochs:
+        resolve_sampling_alpha(mode, start_alpha)
+    if freeze_epochs and head_lr_scale == 0:
+        raise ValueError("--head-freeze-epochs conflicts with --head-lr-scale 0")
+
+
 class _CyclicSampler:
     """每个外轮创建一次，各簇独立洗牌，跨内轮保留未消费的下标。"""
 
@@ -957,6 +969,9 @@ def train_deepcluster(
     cluster_sampling: str = "inverse",
     cluster_sampling_alpha: float | None = None,
     cluster_sampling_policy: str = "replacement",
+    cluster_sampling_start_alpha: float | None = None,
+    cluster_sampling_start_epochs: int = 0,
+    head_freeze_epochs: int = 0,
     head_lr_scale: float = 5.0,
     cosine_scale: float = 10.0,
     augment_time_roll: bool = True,
@@ -980,6 +995,8 @@ def train_deepcluster(
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
     resolve_sampling_alpha(cluster_sampling, cluster_sampling_alpha)
+    validate_outer_schedule(cluster_sampling, cluster_sampling_start_alpha, cluster_sampling_start_epochs,
+                            head_freeze_epochs, epochs, head_lr_scale)
     if cluster_sampling_policy not in ("replacement", "cyclic"):
         raise ValueError(f"Unknown cluster_sampling_policy: {cluster_sampling_policy}")
     validate_training_schedule(
@@ -1149,12 +1166,15 @@ def train_deepcluster(
             for group in encoder_optimizer.param_groups:
                 group["lr"] = epoch_lr
 
+            # 外轮从 1 开始，前期采样和分类头冻结独立切换，不重置编码器优化器。
+            epoch_alpha = cluster_sampling_start_alpha if epoch <= cluster_sampling_start_epochs else cluster_sampling_alpha
+            epoch_head_scale = 0.0 if epoch <= head_freeze_epochs else head_lr_scale
             train_kwargs = dict(
                 batch_size=batch_size, learning_rate=epoch_lr, epoch=epoch, epoch_seed=seed + epoch,
                 num_views=num_views,
                 inner_epochs=inner_epochs, cluster_sampling=cluster_sampling,
-                cluster_sampling_alpha=cluster_sampling_alpha, cluster_sampling_policy=cluster_sampling_policy,
-                head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
+                cluster_sampling_alpha=epoch_alpha, cluster_sampling_policy=cluster_sampling_policy,
+                head_lr_scale=epoch_head_scale, cosine_scale=cosine_scale,
                 augment_time_roll=augment_time_roll, augment_noise_std=augment_noise_std,
                 augment_noise_std_range=augment_noise_std_range, augment_time_mask_prob=augment_time_mask_prob,
                 augment_time_mask_width=augment_time_mask_width, label_smoothing=label_smoothing,
@@ -1186,7 +1206,9 @@ def train_deepcluster(
                 "hard_ce": hard_ce,
                 "pseudo_label_accuracy": accuracy,
                 "encoder_lr": epoch_lr,
-                "head_lr": epoch_lr * head_lr_scale,
+                "head_lr": epoch_lr * epoch_head_scale,
+                "head_frozen": epoch_head_scale == 0,
+                "sampling_alpha": resolve_sampling_alpha(cluster_sampling, epoch_alpha),
                 # 步数截至本轮训练结束，聚类指标对应本轮更新前。
                 "optimizer_steps": epoch * inner_epochs * len(range(0, sample_count, batch_size)),
                 "initial_nmi": float(normalized_mutual_info_score(initial_assignments, assignments)),
@@ -1229,12 +1251,12 @@ def train_deepcluster(
                 )
                 logger.info(
                     "DeepCluster epoch %d | loss: %.6f -> %.6f | largest_cluster: %.3f | feat_norm: %.3f | NMI: %s"
-                    " | hard_ce: %.6f | acc: %.4f | initial_NMI: %.4f | encoder_lr: %g | head_lr: %g"
+                    " | hard_ce: %.6f | acc: %.4f | initial_NMI: %.4f | encoder_lr: %g | head_lr: %g | sampling_alpha: %g | head_frozen: %s"
                     " | sampling_coverage: %.4f | max_sample_draws: %d | unseen_sample_count: %d | min_cluster_size: %d%s%s",
                     epoch, inner_loss_start, epoch_loss,
                     epoch_metrics["largest_cluster_fraction"], epoch_metrics["feature_norm_mean"],
                     epoch_metrics["reassignment_nmi"], hard_ce, accuracy, epoch_metrics["initial_nmi"],
-                    epoch_lr, epoch_metrics["head_lr"],
+                    epoch_lr, epoch_metrics["head_lr"], epoch_metrics["sampling_alpha"], epoch_metrics["head_frozen"],
                     epoch_metrics["sampling_coverage"], epoch_metrics["max_sample_draws"],
                     epoch_metrics["unseen_sample_count"], epoch_metrics["min_cluster_size"],
                     mod_suffix, bg_suffix,

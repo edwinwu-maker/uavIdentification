@@ -1,6 +1,7 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_dynamic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-start-alpha 0.5 --cluster-sampling-start-epochs 5 --head-freeze-epochs 5 --seed 43
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_cyclic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy cyclic --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_views --head-lr-scale 0 --num-views 2 --augment-noise-std 0.01
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_al_frozen --head-lr-scale 0 --cluster-sampling inverse-sqrt --periodicity-target modulation --stft-time-topk 4 --periodicity-alpha 1 --mod-embedding-beta 0.5 --augment-noise-std 0.01 --seed 43
@@ -31,6 +32,7 @@ import torch
 from src.cleaning.clustering import (
     DeepClusterResult,
     resolve_sampling_alpha,
+    validate_outer_schedule,
     compute_mod_distance_share,
     train_deepcluster,
     validate_bg_suppression_options,
@@ -88,6 +90,9 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--cluster-sampling", choices=("inverse", "inverse-sqrt", "power"), default="inverse")
     train.add_argument("--cluster-sampling-alpha", type=float, choices=(0.5, 0.75, 1.0),
                        help="Exponent in n^(-alpha), required only for power")
+    train.add_argument("--cluster-sampling-start-alpha", type=float, choices=(0.5, 0.75, 1.0))
+    train.add_argument("--cluster-sampling-start-epochs", type=int, default=0, help="Initial power sampling outer epochs")
+    train.add_argument("--head-freeze-epochs", type=int, default=0, help="Initial frozen-head outer epochs")
     train.add_argument("--cluster-sampling-policy", choices=("replacement", "cyclic"), default="replacement")
     train.add_argument("--learning-rate", type=float, default=1e-4)
     train.add_argument("--head-lr-scale", type=float, default=5.0,
@@ -146,6 +151,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.augment_time_mask_width = tuple(args.augment_time_mask_width)
     try:
         resolve_sampling_alpha(args.cluster_sampling, args.cluster_sampling_alpha)
+        validate_outer_schedule(args.cluster_sampling, args.cluster_sampling_start_alpha,
+                                args.cluster_sampling_start_epochs, args.head_freeze_epochs, args.epochs, args.head_lr_scale)
         validate_training_schedule(**_training_schedule(args))
         validate_training_options(
             args.augment_noise_std, args.augment_noise_std_range, args.augment_time_mask_prob,
@@ -318,6 +325,8 @@ def _train(
         augment_time_mask_width=args.augment_time_mask_width, label_smoothing=args.label_smoothing,
         warmup_epochs=args.warmup_epochs, cluster_sampling=args.cluster_sampling,
         cluster_sampling_alpha=args.cluster_sampling_alpha, cluster_sampling_policy=args.cluster_sampling_policy,
+        cluster_sampling_start_alpha=args.cluster_sampling_start_alpha,
+        cluster_sampling_start_epochs=args.cluster_sampling_start_epochs, head_freeze_epochs=args.head_freeze_epochs,
         use_amp=args.amp, seed=args.seed, logger=logger,
         bg_stft_tensors=bg_stft_tensors,
         bg_suppression_mode=args.bg_suppression_mode,
