@@ -54,6 +54,7 @@ python <script-or-command>
 │   ├── train_stft_deepcluster.py     # 通用单路 DeepCluster 训练与审核材料生成
 │   ├── refine_deepcluster_probe.py   # 可选双探针辅助人工复核
 │   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
+│   ├── export_video_iq.py            # 按最终清单导出单通道图传 IQ
 │   └── eval_cleaning_audit.py        # 独立清洗盲审抽样与效果评估脚本
 ├── src/
 │   ├── data/
@@ -266,6 +267,20 @@ done
 ```
 
 保持原始数据目录与 `--sample-length` 一致。训练时显式指定对应清洗目录。清单中 `candidate_decision`、`candidate_reason` 保留择优前的结论，t-SNE 也显示该阶段的决定。最终仅 `decision=keep` 写入训练数据。`not_selected` 表示两路均有效时未被选中的一路。
+
+#### 仅导出图传 IQ
+
+`export_video_iq.py` 从原始 `.mat` 中按最终清单的 `source_sample_idx` 和 `rf_channel` 提取 `decision=keep` 的无人机时间片，排除 `T0000` 背景。本轮预计导出 325 个 H5，共 4,726 条图传（CH0 2,562 条，CH1 2,164 条）。
+
+```bash
+manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv
+python scripts/export_video_iq.py --data-dir /path/to/DroneRFa \
+  --cleaning-manifest "$manifest" --output-dir outputs/video_iq --dry-run
+```
+
+`--data-dir` 指向直接存放原始 `.mat` 文件的目录，省略时使用项目默认原始数据目录。`--cleaning-manifest` 和 `--output-dir` 必填。先用 `--dry-run` 预检，移除该参数后正式导出。若中断，用相同参数加 `--resume` 续跑。
+
+输出按机型分目录，每个有保留样本的源文件对应一个 H5。I、Q 分开保存，沿用原始数据类型，按原时间片编号升序排列，逐条记录原索引和物理通道。输出目录另含样本清单和汇总。上述 IQ 归档不能直接作为 `precompute_h5.py` 的输入。回算 STFT 或 SCF/FAM 时仍按上节使用原始 `.mat` 和最终清单。
 
 #### 新实验的独立盲审
 

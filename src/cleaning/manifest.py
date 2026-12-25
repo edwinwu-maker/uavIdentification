@@ -146,6 +146,7 @@ class CleaningManifest:
     manifest_file_ids: frozenset[str]
     file_labels: Mapping[str, int]
     decision_counts: Mapping[str, int]
+    sample_length: int | None = None
 
     def keep_file_ids(self, *, include_labels: set[int] | None = None) -> set[str]:
         """返回满足类别筛选且至少包含一条 keep 样本的 file_id 集合。"""
@@ -251,4 +252,5 @@ def load_cleaning_manifest(
         manifest_file_ids=frozenset(manifest_file_ids),
         file_labels=file_labels,
         decision_counts={action: int(decision_counts[action]) for action in sorted(DECISIONS.union(decision_counts))},
+        sample_length=sample_length,
     )
