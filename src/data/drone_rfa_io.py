@@ -146,6 +146,7 @@ def _can_read_chunks(ds: h5py.Dataset) -> bool:
         ds.ndim == 2 and ds.shape[0] == 1 and ds.chunks is not None and ds.chunks[0] == 1
         and ds.dtype.kind in "fiu" and ds.compression == "gzip"
         and ds.id.get_create_plist().get_nfilters() == 1
+        and ds.id.get_type().equal(h5py.h5t.py_create(ds.dtype))
         and hasattr(ds.id, "read_direct_chunk") and hasattr(ds.id, "get_chunk_info_by_coord")
     )
 
@@ -172,12 +173,19 @@ def _prefetch_chunk_range(ds: h5py.Dataset, start: int, end: int) -> None:
         offset += size
 
 
-def _read_component(ds: h5py.Dataset, start: int, dest: np.ndarray, direct: bool, prefetch: bool) -> None:
+def read_iq_component(
+    ds: h5py.Dataset, start: int, dest: np.ndarray, *, iq_reader: str, prefetch: bool = False,
+) -> None:
+    """将单个 I 或 Q 区间读入一维缓冲区，保留精度时应使用与源相同的 dtype。"""
     end = start + dest.size
-    if end > ds.shape[1]:
+    if start < 0 or end > ds.shape[1]:
         raise ValueError(f"IQ range exceeds {ds.name} in {ds.file.filename}")
-    if not direct:
-        dest[:] = ds[0, start:end]
+    if iq_reader != "auto" or not _can_read_chunks(ds):
+        if dest.flags.c_contiguous and dest.dtype == ds.dtype:
+            ds.read_direct(dest, np.s_[0, start:end])
+        else:
+            # 预处理的 complex64 实部、虚部是非连续视图。
+            dest[:] = ds[0, start:end]
         return
     if prefetch and sys.platform == "darwin":
         _prefetch_chunk_range(ds, start, end)
@@ -196,7 +204,10 @@ def _read_component(ds: h5py.Dataset, start: int, dest: np.ndarray, direct: bool
         if mask:
             dest[:] = ds[0, start:end]
             return
-        raw = zlib.decompress(data)
+        try:
+            raw = zlib.decompress(data)
+        except zlib.error as exc:
+            raise ValueError(f"Invalid gzip chunk in {ds.file.filename} {ds.name} at {pos}: {exc}") from exc
         if len(raw) != width * ds.dtype.itemsize:
             raise ValueError(f"Unexpected chunk length in {ds.file.filename} {ds.name} at {pos}")
         left, right = max(start, pos), min(end, pos + width)
@@ -245,11 +256,11 @@ def read_selected_iq_samples(
 
     for suffix, component in (("I", out.real), ("Q", out.imag)):
         ds = h5_file[f"RF{rf_channel}_{suffix}"]
-        direct = iq_reader == "auto" and _can_read_chunks(ds)
         flat = component.reshape(-1)
         offset = 0
         for start, end in runs:
             size = (end - start) * sample_length
-            _read_component(ds, start * sample_length, flat[offset:offset + size], direct, prefetch)
+            read_iq_component(ds, start * sample_length, flat[offset:offset + size],
+                              iq_reader=iq_reader, prefetch=prefetch)
             offset += size
     return out

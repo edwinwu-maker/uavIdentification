@@ -282,12 +282,14 @@ python scripts/export_video_iq.py --data-dir /path/to/DroneRFa \
 
 # 预检通过后，按 MAT 文件并行导出
 python scripts/export_video_iq.py --data-dir /path/to/DroneRFa \
-  --cleaning-manifest "$manifest" --output-dir outputs/video_iq --workers 4
+  --cleaning-manifest "$manifest" --output-dir outputs/video_iq --workers 4 --iq-reader auto
 ```
 
-`--data-dir` 指向直接存放原始 `.mat` 文件的目录，省略时使用项目默认原始数据目录。`--cleaning-manifest` 和 `--output-dir` 必填。`--workers` 必须是正整数，默认 `1` 串行导出。多核机器建议先试 `--workers 4`，最多同时处理 4 个 MAT 文件。`--dry-run` 仅在主进程预检。
+`--data-dir` 指向直接存放原始 `.mat` 文件的目录，省略时使用项目默认原始数据目录。`--cleaning-manifest` 和 `--output-dir` 必填。`--workers` 必须是正整数，默认 `1` 串行导出。多核机器可先试 `--workers 4`，再与 `--workers 8` 比较吞吐量。并行导出优先提交待写入 IQ 字节数较大的 MAT，最终清单顺序保持不变。`--dry-run` 仅在主进程预检。
 
-中断后可加 `--resume` 续跑，允许调整 `--workers`。续跑会校验来源、清单、索引和压缩配置，仅对待写入的文件估算剩余空间。旧版未压缩 H5 请保留在原目录，另选新目录导出。
+默认 `--iq-reader auto` 在抽样和导出时直接解压仅使用 gzip 的标准数值 MAT 数据块，其他布局自动使用常规 h5py 读取。源块解压失败时会报错。可用 `--iq-reader h5py` 强制常规读取。两种模式共用相同的 H5 压缩配置。
+
+中断后可加 `--resume` 续跑，允许调整 `--workers` 和 `--iq-reader`。续跑会校验来源、清单、索引和压缩配置，仅对待写入的文件估算剩余空间。旧版未压缩 H5 请保留在原目录，另选新目录导出。
 
 输出按机型分目录，每个有保留样本的源文件对应一个 H5。I、Q 分开保存，沿用原始数据类型，按原时间片编号升序排列，逐条记录原索引和物理通道。I、Q 使用 gzip 3 级和 Shuffle 无损压缩，每块包含同一条切片的 125,000 个点，短切片按实际长度分块。上述 IQ 归档不能直接作为 `precompute_h5.py` 的输入。回算 STFT 或 SCF/FAM 时仍按上节使用原始 `.mat` 和最终清单。
 

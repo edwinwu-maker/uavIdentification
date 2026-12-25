@@ -1,11 +1,12 @@
 """按 Final Manifest 从原始 DroneRFa MAT 无损提取图传 IQ，排除背景。
 
 在仓库根目录运行，先抽样估算 gzip 无损压缩容量，去掉 --dry-run 开始导出。
-默认串行，--workers 4 表示最多同时导出 4 个 MAT 文件。
+默认串行，--workers 4 表示最多同时导出 4 个 MAT 文件，优先处理待导出数据量大的文件。
+默认 --iq-reader auto 对仅使用 gzip 的标准 MAT 数据集直接解压，可用 --iq-reader h5py 切换为常规读取。
 中断后可加 --resume。旧版未压缩 H5 请保留在原目录，另选新目录导出。
   manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv
   python scripts/export_video_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --dry-run
-  python scripts/export_video_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --workers 4
+  python scripts/export_video_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --workers 4 --iq-reader auto
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.cleaning.manifest import CleaningManifest, load_cleaning_manifest, validate_separate_dirs
-from src.data.drone_rfa_io import DEFAULT_SAMPLE_RATE, count_paired_iq_samples
+from src.data.drone_rfa_io import DEFAULT_SAMPLE_RATE, count_paired_iq_samples, read_iq_component
 from src.data.labels import UAV_LABELS
 from src.utils.files import write_csv, write_json
 from src.utils.paths import default_raw_data_dir
@@ -59,6 +60,7 @@ class VideoFile:
     pairs: list[tuple[int, int]]  # 按原始切片号升序排列的 (source_sample_idx, rf_channel)
     attrs: dict
     dtypes: dict[str, np.dtype]
+    iq_reader: str = "auto"
 
     @cached_property
     def relative_path(self) -> Path:
@@ -85,7 +87,7 @@ class VideoFile:
         }
 
 
-def inspect_source(source: Path, manifest: CleaningManifest) -> VideoFile:
+def inspect_source(source: Path, manifest: CleaningManifest, iq_reader: str = "auto") -> VideoFile:
     length = manifest.sample_length
     if length is None:
         raise ValueError("Missing sample_length in independent manifest")
@@ -110,16 +112,18 @@ def inspect_source(source: Path, manifest: CleaningManifest) -> VideoFile:
         "sample_rate": DEFAULT_SAMPLE_RATE,
         "cleaning_manifest_sha256": manifest.sha256,
     }
-    return VideoFile(source, manifest.file_labels[source.stem], pairs, attrs, dtypes)
+    return VideoFile(source, manifest.file_labels[source.stem], pairs, attrs, dtypes, iq_reader)
 
 
-def copy_iq_row(source: h5py.Dataset, start: int, output: h5py.Dataset, row: int) -> None:
+def copy_iq_row(
+    source: h5py.Dataset, start: int, output: h5py.Dataset, row: int, buffer: np.ndarray, iq_reader: str,
+) -> None:
     """从 start 开始复制一个分量，按目标行宽截断，避免跨切片或转为 complex64。"""
     length = output.shape[1]
-    step = CHUNKS_PER_READ * output.chunks[1]
-    for left in range(0, length, step):
-        right = min(left + step, length)
-        output[row, left:right] = source[0, start + left:start + right]
+    for left in range(0, length, buffer.size):
+        batch = buffer[:length - left]
+        read_iq_component(source, start + left, batch, iq_reader=iq_reader)
+        output[row, left:left + batch.size] = batch
 
 
 def sample_chunk_sizes(item: VideoFile, idx: int, channel: int) -> tuple[int, int]:
@@ -136,8 +140,9 @@ def sample_chunk_sizes(item: VideoFile, idx: int, channel: int) -> tuple[int, in
         for key, dtype in item.dtypes.items():
             source = src[f"RF{channel}_{key}"]
             dataset = trial.create_dataset(key, shape=(len(blocks), width), dtype=dtype, **layout)
+            buffer = np.empty(width, dtype=dtype)
             for row, block in enumerate(blocks):
-                copy_iq_row(source, idx * length + block * width, dataset, row)
+                copy_iq_row(source, idx * length + block * width, dataset, row, buffer, item.iq_reader)
         trial.flush()
         raw = sum(d.nbytes for d in trial.values())
         stored = sum(d.id.get_storage_size() for d in trial.values())
@@ -208,12 +213,14 @@ def export_one(item: VideoFile, path: Path) -> None:
         for key, dtype in item.dtypes.items():
             inputs = {ch: src[f"RF{ch}_{key}"] for ch in channels}
             output = dst.create_dataset(key, shape=item.shape, dtype=dtype, **iq_layout(length))
+            # 每个进程在当前分量的所有切片间复用缓冲区，I、Q 的类型可能不同。
+            buffer = np.empty(min(length, CHUNKS_PER_READ * output.chunks[1]), dtype=dtype)
             for row, (idx, ch) in enumerate(item.pairs):
-                copy_iq_row(inputs[ch], idx * length, output, row)
+                copy_iq_row(inputs[ch], idx * length, output, row, buffer, item.iq_reader)
         dst.attrs["complete"] = True
 
 
-def inspect_sources(root: Path, manifest: CleaningManifest) -> list[VideoFile]:
+def inspect_sources(root: Path, manifest: CleaningManifest, iq_reader: str) -> list[VideoFile]:
     file_ids = manifest.keep_file_ids(include_labels=set(UAV_LABELS))
     if not file_ids:
         raise ValueError("No retained UAV samples in cleaning manifest")
@@ -222,7 +229,7 @@ def inspect_sources(root: Path, manifest: CleaningManifest) -> list[VideoFile]:
     if missing:
         raise FileNotFoundError(f"Missing {len(missing)} required MAT files in {root}: {missing[:5]}")
 
-    return [inspect_source(p, manifest) for p in tqdm(sources, desc="检查 MAT", unit="文件")]
+    return [inspect_source(p, manifest, iq_reader) for p in tqdm(sources, desc="检查 MAT", unit="文件")]
 
 
 def pending_files(dest: Path, files: list[VideoFile], resume: bool) -> list[VideoFile]:
@@ -270,6 +277,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cleaning-manifest", type=Path, required=True, help="双通道最终清洗清单")
     parser.add_argument("--output-dir", type=Path, required=True, help="独立的图传 IQ 输出目录")
     parser.add_argument("--workers", type=int, default=1, help="同时导出的 MAT 文件数，默认 1（串行）")
+    parser.add_argument("--iq-reader", choices=("auto", "h5py"), default="auto",
+                        help="默认 auto 尝试直接解压 MAT 的 gzip 块，h5py 始终使用常规读取")
     parser.add_argument("--dry-run", action="store_true", help="检查源文件，在内存中抽样估算压缩容量，不写入数据")
     parser.add_argument("--resume", action="store_true", help="跳过校验通过且压缩配置一致的完整文件")
     args = parser.parse_args()
@@ -323,7 +332,8 @@ def export_parallel(pending: list[VideoFile], dest: Path, volume: Path, workers:
         max_workers=workers, mp_context=get_context("spawn"),
         initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN),
     ) as pool:
-        jobs = iter(pending)
+        # 只改变提交顺序，保留最终清单及汇总的原始顺序。
+        jobs = iter(sorted(pending, key=lambda job: job.iq_bytes, reverse=True))
         item = next(jobs, None)
         active = {}
         try:
@@ -399,7 +409,7 @@ def main() -> None:
     if manifest.path in ((dest / "manifest.csv").resolve(), (dest / "dataset_summary.json").resolve()):
         raise ValueError("Input cleaning manifest conflicts with an output file")
 
-    files = inspect_sources(root, manifest)
+    files = inspect_sources(root, manifest, args.iq_reader)
     pending = pending_files(dest, files, args.resume)
     summary = summarize(files, manifest)
     volume = next(p for p in (dest, *dest.parents) if p.exists())
