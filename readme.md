@@ -50,7 +50,9 @@ python <script-or-command>
 │   ├── precompute_h5.py              # 统一预计算入口，支持 --feature stft|scf
 │   ├── generate_h5_png.py            # 统一 H5 导图入口，支持 --feature stft|scf
 │   ├── generate_raw_fft_png.py       # 从原始 .mat IQ 生成单通道 FFT 频谱 PNG
-│   ├── train_stft_deepcluster.py     # DeepCluster 训练、伪标签反馈与人工审核
+│   ├── run_cleaning_baselines.py     # 正式双路基线，CH0 B0 → 离线 S2 → CH1 A1
+│   ├── train_stft_deepcluster.py     # 通用单路 DeepCluster 训练与审核材料生成
+│   ├── refine_deepcluster_probe.py   # 可选双探针辅助人工复核
 │   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
 │   └── eval_cleaning_audit.py        # 独立清洗盲审抽样与效果评估脚本
 ├── src/
@@ -64,8 +66,9 @@ python <script-or-command>
 │   │   ├── class_filter.py           # 类别过滤和连续映射
 │   │   └── splits.py                 # 文件级数据划分
 │   ├── cleaning/
-│   │   ├── dataset.py                # 聚类样本预加载与变换
+│   │   ├── dataset.py                # 候选与背景索引、聚类样本预加载与变换
 │   │   ├── clustering.py             # DeepCluster 训练
+│   │   ├── refit.py                  # CH0 离线 S2 背景白化与重聚类
 │   │   ├── review.py                 # 样本指纹与人工审核
 │   │   ├── pairs.py                  # 双路候选冲突检测与跨通道择优
 │   │   ├── export.py                 # 清洗决策与清单导出
@@ -99,6 +102,7 @@ python <script-or-command>
 ├── docs/
 │   ├── TODO.md
 │   ├── drone_rfa_rf_channel_selection_analysis.md
+│   ├── deepcluster_review.md
 │   ├── deepcluster_tsne_anomaly_analysis.md
 │   ├── T0001-T10000_protocol_survey.md
 │   ├── Yan 等 - 2025 - TASE-Net A Novel Robust Deep-Learning Network for Open-Set Few-Shot UAV Recognition.pdf
@@ -219,26 +223,43 @@ python scripts/generate_h5_png.py --feature scf --paired --h5-dir ~/Desktop/data
 
 ### 双路候选清洗与人工择优
 
-以下为仓库根目录下的 Bash 示例，使用已激活的 Python 环境。每次实验使用新目录。候选 H5 每个完整时间片有两行，按 RF0、RF1 分块写入。按 `(文件名, source_sample_idx)` 配对，不能按相邻行配对。只有经清单回算的 independent H5 可用于监督训练。
+**当前阶段（2026-12-25）** 已归档[独立盲审基线](outputs/S2_A1_seed43_760_oc5c/baseline/cleaning_audit_report.md)，CH1 C32 全部保留，[最终清单](outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv)已冻结。请按 [CH0 / CH1 审核路线](docs/deepcluster_review.md) 使用本轮复现实验目录。审核路线中列出的历史选型目录和簇号仅供追溯。
+
+复用已冻结的结果时，设置 `manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv`，直接跳到下方的 H5 回算步骤。复现实验时，在仓库根目录用已激活的 Python 环境执行以下 Bash 命令，每次使用新目录。
+
+#### 正式双路基线
+
+候选 H5 每个完整时间片有两行，按 RF0、RF1 分块写入。按 `(文件名, source_sample_idx)` 配对，不能按相邻行配对。正式基线使用 512×512 STFT，两路各 7,815 条无人机候选，CH0 另有来自 16 个 T0000 文件的 230 条背景样本。
 
 ```bash
-python scripts/precompute_h5.py --feature stft --rf-mode independent --include-labels {0..16} --output-dir outputs/candidates
-for ch in 0 1; do
-  python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels "$ch"
-done
+python scripts/precompute_h5.py --feature stft --rf-mode independent --include-labels {0..16} \
+  --stft-freq-bins 512 --stft-time-bins 512 --output-dir outputs/candidates
+DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_cleaning_baselines
 ```
 
-分别填写两个目录的 `cluster_review.csv` 和 `sample_review.csv`（规则见下节）。覆盖全部无人机类别，不传 `--passthrough-labels`。背景自动保留两路。
+程序在 `outputs/` 下创建并打印本轮结果目录。出现 `DONE` 后，将下方的 `run` 设为实际路径。审核和导出使用 `CH0_S2`、`CH1_A1` 两个目录。`CH0_B0` 仅提供离线重聚类前的训练结果。
+
+按照[审核文件填写规则](#审核文件填写规则)分别填写两路的 `cluster_review.csv` 和 `sample_review.csv`。覆盖全部无人机类别，不传 `--passthrough-labels`。背景自动保留两路。
 
 ```bash
-python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates --work-dir outputs/D2_D3_rf0 outputs/D2_D3_rf1 --output-dir outputs/draft
+run=outputs/S2_A1_seed43_XXXXXXXX
+python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates \
+  --work-dir "$run/CH0_S2" "$run/CH1_A1" --output-dir "$run/draft"
 ```
 
-查看 `outputs/draft/pair_images`，上图 RF0、下图 RF1。在 `pair_review.csv` 中填写 `selected_rf=0` 或 `1` 及 `confirmed=true`。仅两路均 keep 时需要择优。结构不清晰时留空，两路均隔离。固定色阶显示各自归一化的 STFT，不能比较绝对功率。冻结聚类审核后，使用同一批数据重新导出。
+仅两路均 keep 的无人机候选需要择优。查看 `$run/draft/pair_images`，上图 RF0、下图 RF1。在 `$run/draft/pair_review.csv` 中填写 `selected_rf=0` 或 `1` 及 `confirmed=true`。结构不清晰时留空，两路均隔离。固定色阶显示各自归一化的 STFT，不能比较绝对功率。冻结聚类审核后，使用同一批数据重新导出。
 
 ```bash
-python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates --work-dir outputs/D2_D3_rf0 outputs/D2_D3_rf1 --pair-review outputs/draft/pair_review.csv --output-dir outputs/final
-manifest=outputs/final/deepcluster_cleaning_manifest.csv
+python scripts/export_deepcluster_manifest.py --data-dir outputs/candidates \
+  --work-dir "$run/CH0_S2" "$run/CH1_A1" --pair-review "$run/draft/pair_review.csv" --output-dir "$run/final"
+manifest="$run/final/deepcluster_cleaning_manifest.csv"
+```
+
+#### H5 回算
+
+只有经清单回算的 independent H5 可用于监督训练。
+
+```bash
 for feature in stft scf; do
   python scripts/precompute_h5.py --rf-mode independent --feature "$feature" --cleaning-manifest "$manifest" --output-dir "outputs/clean_$feature"
 done
@@ -246,98 +267,67 @@ done
 
 保持原始数据目录与 `--sample-length` 一致。训练时显式指定对应清洗目录。清单中 `candidate_decision`、`candidate_reason` 保留择优前的结论，t-SNE 也显示该阶段的决定。最终仅 `decision=keep` 写入训练数据。`not_selected` 表示两路均有效时未被选中的一路。
 
+#### 新实验的独立盲审
+
 独立盲审按机型、距离和 S 高位分层，每层最多抽 15 对，任一通道进入开发审核即排除整对。请由独立审核者按随机编号看图，隐藏元数据，逐行填写 `manual_label`，不得回填至开发审核。
 
 ```bash
-python scripts/eval_cleaning_audit.py sample --paired --data-dir outputs/candidates --output-dir outputs/audit --exclude-review-csv outputs/D2_D3_rf0/sample_review.csv outputs/D2_D3_rf1/sample_review.csv
+python scripts/eval_cleaning_audit.py sample --paired --data-dir outputs/candidates --output-dir "$run/audit" \
+  --exclude-review-csv "$run/CH0_S2/sample_review.csv" "$run/CH1_A1/sample_review.csv"
 # 完成 audit.csv 的独立标注后运行
-python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.csv --cleaning-manifest "$manifest"
+python scripts/eval_cleaning_audit.py evaluate --audit-csv "$run/audit/audit.csv" --cleaning-manifest "$manifest"
 ```
 
 查看报告的 `paired.overall` 及分组结果。成对指标仅使用两路都有明确标注的时间片。原规则漏选率为仅反向通道有效的对数除以至少一路有效的对数。累计结果描述抽样集，不能直接当作全量数据比例。顶层指标按物理通道样本统计。
 
 ### DeepCluster 训练与审核
 
-**当前阶段（2026-12-25）** 已冻结网络结构，进入人工审核。请从 [CH0 / CH1 审核路线](docs/deepcluster_review.md) 打开已有分簇和审核材料。下方训练命令和历轮实验仅供复现。
+#### 正式基线参数
 
-#### CH0 正式清洗基线 · 离线 S2（`B0_off_S2`）
+两路均使用 D2_D3 v1，seed 43，训练 30 轮，每轮 3 个内循环。STFT 主干使用时间 Top-K=4，调制分支启用周期增强（α=1，τ=0.15），附加噪声标准差为 0.01。
 
-CH0 人工审核和清单导出统一使用 [offline_s2/work](outputs/CH0_S2_review_seed43/offline_s2/work/)。从 [60 张簇拼图](outputs/CH0_S2_review_seed43/offline_s2/work/cluster_review_sheets/) 开始，填写工作目录下的 `cluster_review.csv` 和 `sample_review.csv`。双路导出时，将上节示例中的 `outputs/D2_D3_rf0` 替换为该工作目录。循环内 S2-A 仅作历史对照。
+- **CH0 离线 S2** 先按 inverse-sqrt 有放回采样，固定每轮原型头，训练 B0 编码器（β=0.5，384 维）。训练后冻结编码器，用 CH0 背景估计均值和收缩白化矩阵（η=0.60）。候选特征经 L2 归一化、背景中心化、白化、再次 L2 归一化后，离线重跑 KMeans（K=60，seed 73，n_init=10）。审核以 `CH0_S2/deepcluster_assignments.csv` 为准，配套保留 `refit.npz` 和 `training_report.json` 的 `review_refit`。权重文件仍保留 B0 编码器及训练时的聚类中心。
+- **CH1 A1** 启用确定性执行，按 power 有放回采样（指数 0.75），训练原型头和编码器。β=0 保留调制融合，关闭输出端的独立调制特征拼接。对 128 维融合特征做 L2 归一化后运行 KMeans（K=40）。保留 `stability_trace.npz`、`sampling_trace.npz` 和 `execution.json` 供复核。
 
-1. 用 7,815 条 CH0 候选训练 B0（D2_D3 v1，seed 43）。每轮固定原型头，更新编码器。保留调制分支，时间 Top-K=4，α=1，β=0.5，输出 384 维特征。
-2. 训练结束后固定编码器，用 16 个 T0000 文件的 230 条 CH0 背景样本估计均值和收缩白化矩阵（η=0.60）。对候选特征做 L2 归一化、背景中心化、白化，再做 L2 归一化。
-3. 离线重跑 KMeans（K=60，seed 73，n_init=10），结果不再反馈训练。审核以 `deepcluster_assignments.csv` 为准，保留配套的 `refit.npz` 和 `training_report.json` 中的 `review_refit` 记录。
+#### 通用单路训练
 
-#### CH1 正式清洗基线 · A1（K=40）
+单独运行 `train_stft_deepcluster.py` 时，每次必须用 `--rf-channels 0` 或 `--rf-channels 1` 指定一路。默认分别输出到 `outputs/D2_D3_rf0` 和 `outputs/D2_D3_rf1`。下面的默认配置与正式基线不同，复现正式基线请使用上文的双路入口。
 
-CH1 人工审核和清单导出统一使用 [A1_seed43](outputs/CH1_K40_ablation_f9k7u1qy/A1_seed43/)。双路导出时，将上节示例中的 `outputs/D2_D3_rf1` 替换为该工作目录。B0 粗审仅作历史对照，禁止按簇号迁移审核决定。
-
-1. A1 使用 7,815 条 CH1 候选（512×512 STFT），采用 D2_D3 v1、seed 43 和确定性执行，按 power 方式有放回采样（指数 0.75），训练 30 轮。
-2. STFT 主干使用时间 Top-K=4。调制分支经周期性增强（α=1）后，与主干按 8 个频率子带拼接，在 MIL 池化前用 1×1 卷积融合。β=0 仅关闭输出端的独立调制特征拼接。128 维融合特征经 L2 归一化后用于 KMeans（K=40），分簇以 `deepcluster_assignments.csv` 为准。
-3. 查看 [40 张簇拼图](outputs/CH1_K40_ablation_f9k7u1qy/A1_seed43/cluster_review_sheets/)，填写 `cluster_review.csv`。C13 和 C20 均已发现图传与背景混杂，先隔离再逐样本复核，不能整簇丢弃。初始 `sample_review.csv` 仅覆盖这两簇 285 条中的 24 条，逐审时按分配表核对完整名单。
-
-#### 训练与历史实验复现
-
-训练入口默认使用原始 D2_D3 v1。每次必须用 `--rf-channels 0` 或 `--rf-channels 1` 指定一路。默认分别输出到 `outputs/D2_D3_rf0` 和 `outputs/D2_D3_rf1`。双路导出时显式传入两个工作目录，见上节。
+```bash
+python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0
+```
 
 - 支持 512×512 和 1024×1024 单通道候选 STFT H5，参与聚类的文件尺寸须一致。截断缩放后，512×512 直接用于训练，1024×1024 经 2×2 平均池化至 512×512。两种尺寸的标准化与池化顺序不同，聚类结果可能有差异。审核图仍使用源 H5 原始矩阵。主干使用 7×3 和 3×7 双分支首层。
 - 调制分支将频率压缩到 64 行，沿时间去均值后以 FP32 计算实数 FFT。取前 128 个非零频点的幅度及其相对幅度，分别做 `log1p`。相对幅度的分母为 `sqrt(mean(magnitude²) + tau²)`，默认 `--mod-tau 0.15`。
 - 两个分支默认各按 8 个频率子带取均值和最大值，逐带融合后拼接跨带最大值、均值和 4 个粗频段的位置特征，投影到 128 维。
 - `--stft-time-topk` 默认 1，保留原始最大值。取 2 或 4 时，仅 STFT 主干的峰值分支在子带内先沿频率取最大值，再对 16 个时间位置中最大的 K 个值求均值。调制分支不变。
 - `--periodicity-alpha` 为有限非负数，默认 0，关闭周期增强。启用时复用调制谱计算每个子带的周期性评分，按 `1 + alpha × 评分` 缩放。周期性也可能来自干扰，仍需审核共存样本。
-- `--periodicity-target fused`（默认）在融合层 BN 和 ReLU 后进行缩放，兼容 Round 6。`--periodicity-target modulation` 仅在调制分支 GroupNorm 后、拼接前缩放，STFT 分支保持原值。α 为 0 时两者均跳过评分。
+- `--periodicity-target fused`（默认）在融合层 BN 和 ReLU 后进行缩放。`--periodicity-target modulation` 仅在调制分支 GroupNorm 后、拼接前缩放，STFT 分支保持原值。α 为 0 时两者均跳过评分。
 - `--mod-embedding-beta` 为有限非负数，默认 0，保留原 128 维输出。β > 0 时，对进入融合层的调制子带分别取跨带最大值和均值，拼成 256 维。将原融合特征和独立调制特征分别做 FP32 L2 归一化，后者乘 β，再拼成 384 维供余弦分类头与 KMeans 使用。两路均非零时，整体归一化前的 `feat_norm` 约为 `sqrt(1 + β²)`。
 - 两路为单位向量时，整体归一化后的平方距离中，独立调制项系数为 `β² / (1 + β²)`。报告和权重中的 `training_summary.mod_distance_share` 记录最终聚类特征中调制部分的方差和占总方差和的比例，即全体样本两两平方距离中该部分的实际占比。
 - 默认训练全部 16 类无人机，K=60，30 轮，每轮训练 3 个内层 epoch。训练和全量编码批量均为 64，可分别用 `--batch-size`、`--encode-batch-size` 调小。默认使用时间循环平移、零附加噪声、seed 42，CUDA 默认开启 AMP，可用 `--no-amp` 关闭。
-- 每个内轮有放回抽取 N 个样本。设样本所在簇大小为 n，`--cluster-sampling inverse`（默认）按 1/n 加权，`inverse-sqrt` 按 1/√n 加权。每个外轮汇总所有内轮的实际覆盖率、最高抽取次数和未抽到的样本数。最终簇大小及惯量以 `training_summary` 的 `final_cluster_counts` 和 `final_inertia` 为准，`final_reassignment_nmi` 比较末轮更新前与导出时的分配。
+- 每个内轮有放回抽取 N 个样本。设样本所在簇大小为 n，`--cluster-sampling inverse`（默认）按 1/n 加权，`inverse-sqrt` 按 1/√n 加权，`power` 按 `n^(-α)` 加权并要求显式设置 `--cluster-sampling-alpha`。每个外轮汇总所有内轮的实际覆盖率、最高抽取次数和未抽到的样本数。最终簇大小及惯量以 `training_summary` 的 `final_cluster_counts` 和 `final_inertia` 为准，`final_reassignment_nmi` 比较末轮更新前与导出时的分配。
+- `--execution-mode` 默认 `default`，可选 `deterministic`。`--save-stability-trace` 同时保存采样记录，也可仅用 `--save-sampling-trace` 保存采样记录。
 - 已有训练或审核产物的工作目录会被拒绝。重跑时用 `--work-dir` 指定新目录。可用 `--reuse-review-dir` 复用数据指纹一致的逐样本审核，簇决定须重新确认。
 
 ```bash
-python scripts/train_stft_deepcluster.py --data-dir "$STFT_H5" --rf-channels 0 \
+python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 \
   --device cuda:0 --work-dir outputs/D2_D3_rf0_repeat --reuse-review-dir outputs/D2_D3_rf0
 ```
 
-CH1 AL K40 采样对照在仓库根目录分两阶段运行，可用 `PY`、`DATA_DIR`、`DEVICE` 覆盖服务器默认值。将每阶段打印的实验目录分别赋给 `SCREEN` 和 `CONFIRM`。初筛评估需要原 K40 的报告和分配 CSV，复验还需原 K30、K50、K60 的对应文件，均沿用 `outputs/CH1_AL_f512_t512_K*_ep30_seed43/` 路径。
+#### 历史复现
 
-```bash
-bash scripts/run_ch1_sampling.sh screen
-"${PY:-/home/wurixin/venv-3.10/bin/python}" scripts/eval_ch1_sampling.py "$SCREEN"
-
-# seed 43 通过筛选后，追加 seed 42 和 44
-bash scripts/run_ch1_sampling.sh confirm
-"${PY:-/home/wurixin/venv-3.10/bin/python}" scripts/eval_ch1_sampling.py "$SCREEN" "$CONFIRM"
-```
-
-初筛要求前 10 轮平均覆盖率提高至少 5 个百分点、单样本最高抽取次数降低至少 50%、末 5 轮平均重分配 NMI 降幅不超过 0.02、最终最大簇占比增幅不超过 3 个百分点。复验分别比较全体样本、原四组中所属簇的最大机型占比均低于 30% 的样本及其余样本的跨种子 ARI。该分组仅用于稳定性分析，仍需检查审核图。
-
-在服务器仓库根目录执行 `bash scripts/run_round6.sh` 可后台串行运行 ch0 的五组实验。默认使用 `/home/wurixin/venv-3.10/bin/python` 和 `/mnt/ssd/wurixin/DroneRFa_stft`，可通过环境变量 `PY` 和 `DATA_DIR` 指定其他路径。固定 K=60、噪声 0.010、τ=0.15、seed=43，沿用 M 的其他训练参数。按 (Top-K, α) 依次执行 X (2, 0)、Y (4, 0)、Z (1, 0.5)、AA (1, 1)、AB (2, 0.5)。在新建的 `outputs/D2_D3_v1_ch0_f512_t512_ep30_round6_时间戳/` 查看 `all.log`、`summary.txt` 和各组的 `train.log`，全部成功后标记 `DONE`，有失败则标记 `FAILED`。
-
-执行 `bash scripts/run_round7.sh` 可用相同的服务器路径、训练参数和日志规则运行 Round 7，输出到 `outputs/D2_D3_v1_ch0_f512_t512_ep30_round7_时间戳/`。五组均显式选择 `modulation`，依次为 AC (1, 0.5)、AD (1, 1)、AE (2, 0.5)、AF (4, 0.5)、AG (4, 1)。前三组分别与 Z、AA、AB 对照增强位置，后两组与 Y 对照增强强度。
-
-执行 `bash scripts/run_round8.sh` 可后台串行运行 Round 8，沿用 Round 7 的服务器路径、日志规则和训练参数，固定 ch0、Top-K=4、`modulation`。按 (α, β) 依次运行 AH (0, 0.25)、AI (0, 0.50)、AJ (0, 1.00)、AK (1, 0.25)、AL (1, 0.50)，前三组与 Y 对照，后两组与 AG 对照。结果写入 `outputs/D2_D3_v1_ch0_f512_t512_ep30_round8_时间戳/`。
-
-旧命令需移除 `--input-mode`、`--input-size`、`--stem-type`、`--pool-type` 和 `--[no-]use-modulation`。新权重和报告标记 `model_variant=d2_d3_v1`，同时记录 `stft_time_topk`、`periodicity_alpha`、`periodicity_target` 和 `mod_embedding_beta`。这四个参数会改变前向计算，无法从权重形状推断。确认属于此系列后，按下例恢复，原始 v1 权重缺少新字段时沿用默认值。
-
-```python
-model = StftCNN(
-    latent_dim=ckpt["latent_dim"], mod_tau=ckpt["mod_tau"],
-    stft_time_topk=ckpt.get("stft_time_topk", 1),
-    periodicity_alpha=ckpt.get("periodicity_alpha", 0.0),
-    periodicity_target=ckpt.get("periodicity_target", "fused"),
-    mod_embedding_beta=ckpt.get("mod_embedding_beta", 0.0),
-)
-model.load_state_dict(ckpt["model_state_dict"], strict=True)
-```
+CH0 冻结与循环内背景抑制、CH1 采样与消融对照及相关分析脚本已退役。需要复现这些实验时，请使用 Git 提交 `9dabf91` 的脚本和配套训练代码。历史选型结论见 [CH0 / CH1 审核路线](docs/deepcluster_review.md#历史选型与审核顺序)。
 
 历史版本请先核实实验配置。原始 v1（`63551bf`）与 v2（`e0078e9`）均记录为 `subband_mil`，v2 含 `mil_head.band_gate`。v1.5（`b9e04b9`）和 v1.6A/B（`1fa39bd`）与 v1 的权重形状相同，前向计算不同，须按历史 `pool_type` 回到对应提交复现。
 
-**审核文件填写规则**：
+#### 审核文件填写规则
 
 - `cluster_review.csv`（可优先看 `cluster_review_sheets/` 的 `3×4` 盲审拼图，可疑样本再看 `deepcluster_review_images/` 单图）：填写 `decision=keep/drop/quarantine` 与 `confirmed=true`。须覆盖所有非空簇；`mixed=true` 或 `confirmed=false` 时不得填 `keep/drop`（整簇默认隔离，仅允许逐样本覆盖）。
 - `sample_review.csv`：仅填写 `manual_label`（`video` / `other` / `uncertain`，自动映射为 `keep` / `drop` / `quarantine`）和 `confirmed=true`。已确认的逐样本决定优先于整簇决定；空标签表示未标注，不等同于 `uncertain`。
 - `audit.csv`：与开发审核隔离的独立盲审集，使用相同 `video/other/uncertain` 标签，仅用于评估，不得回填开发审核。
 
-`export_deepcluster_manifest.py` 为轻量导出，不复制 H5，仅生成 `deepcluster_cleaning_manifest.csv`、`deepcluster_cleaning_report.json` 及决策 t-SNE 图（自动保留 `T0000` 并排除飞控器，通过源 H5 SHA256 核验一致性）。下游评估须固定原始文件划分与同一测试集，不得清洗后重新随机划分。
+`export_deepcluster_manifest.py` 为轻量导出，不复制 H5，生成 `deepcluster_cleaning_manifest.csv`、`deepcluster_cleaning_report.json`、双路择优表与对比图，并在有坐标时生成决策 t-SNE 图（自动保留 `T0000` 并排除飞控器，通过源 H5 SHA256 核验一致性）。下游评估须固定原始文件划分与同一测试集，不得清洗后重新随机划分。
 
 ### 训练模型
 

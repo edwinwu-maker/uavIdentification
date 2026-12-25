@@ -967,5 +967,5 @@ el('file').onchange=async e=>{
  }
  persist();show(pos);el('warning').textContent='已导入 '+f.name;
 };
-show();
+show(0);
 </script></html>"""

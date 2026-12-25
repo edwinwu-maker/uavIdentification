@@ -26,7 +26,6 @@ from src.utils.plot import ClusterReviewSheetPlotter, StftReviewPlotter, quantiz
 if TYPE_CHECKING:
     from logging import Logger
 
-    from src.cleaning.clustering import DeepClusterResult
     from src.data.h5_index import H5Sample
 
 PREPROCESSING = {"input_size": 256, "clip_range": [-5.0, 5.0], "scale_divisor": 5.0}
@@ -202,7 +201,8 @@ def _quantize_and_save_single_review(
 def write_deepcluster_review(
     work_dir: str | Path,
     samples: Sequence[H5Sample],
-    result: DeepClusterResult,
+    assignments: np.ndarray,
+    distances: np.ndarray,
     *,
     fingerprint: str,
     seed: int = 42,
@@ -222,9 +222,9 @@ def write_deepcluster_review(
     for row in previous_samples:
         row["manual_label"], _ = validate_sample_review_row(row)
 
-    labels = np.asarray(result.assignments)
-    distances = np.asarray(result.distances, dtype=np.float64)
-    assignments = [
+    labels = np.asarray(assignments)
+    distances = np.asarray(distances, dtype=np.float64)
+    assignment_rows = [
         {
             "sample_index": idx,
             **stft_sample_to_identity(sample),
@@ -239,7 +239,7 @@ def write_deepcluster_review(
         labels, distances, identities, old_samples, seed=seed, cluster_indices=cluster_indices,
     )
 
-    review_fields = ("display_id", "review_id", "image_path", "review_role", *assignments[0], "manual_label")
+    review_fields = ("display_id", "review_id", "image_path", "review_role", *assignment_rows[0], "manual_label")
     development_rows = []
     counts = Counter(int(label) for label in labels)
     (work_dir / "deepcluster_review_images").mkdir(parents=True, exist_ok=True)
@@ -255,7 +255,7 @@ def write_deepcluster_review(
     }
     extra_tasks: list[tuple[H5Sample, Path, str]] = []
     for number, (idx, role) in enumerate(selections, start=1):
-        assignment = assignments[idx]
+        assignment = assignment_rows[idx]
         key = source_identity_to_key(assignment)
         review_id = make_review_id("D", key)
         display_id = f"S{number:06d}"
@@ -307,13 +307,11 @@ def write_deepcluster_review(
             slots: list[tuple[np.ndarray, str, float] | None] = []
             slot_shapes: list[tuple[int, int] | None] = []
             for role in SHEET_ROLES:
-                role_items = role_futures[role][:SHEET_COLS]
+                role_items = role_futures[role]
                 for fut, display_id, distance in role_items:
                     idx_arr, orig_shape = fut.result()
                     slots.append((idx_arr, display_id, distance))
                     slot_shapes.append(orig_shape)
-                for fut, _, _ in role_futures[role][SHEET_COLS:]:
-                    fut.result()
                 pad = SHEET_COLS - len(role_items)
                 slots.extend([None] * pad)
                 slot_shapes.extend([None] * pad)
@@ -359,7 +357,7 @@ def write_deepcluster_review(
         }
         for cid in sorted(counts)
     ]
-    write_csv(work_dir / "deepcluster_assignments.csv", assignments, assignments[0])
+    write_csv(work_dir / "deepcluster_assignments.csv", assignment_rows, assignment_rows[0])
     write_csv(work_dir / "cluster_review.csv", clusters, clusters[0])
     write_csv(work_dir / "sample_review.csv", development_rows, (*review_fields, "confirmed"))
     return {

@@ -15,7 +15,9 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from src.data.h5_index import H5Sample, build_h5_index
+from src.data.h5_index import H5Sample, build_h5_index, research_h5_files
+from src.data.h5_schema import feature_settings, read_h5_metadata
+from src.data.labels import BACKGROUND_LABEL
 from src.preprocess.stft import clip_scale_and_pool_stft
 
 # 达到文件数阈值时启用多进程并行读盘与 CPU 原地池化（面向数千个小 H5 文件）。
@@ -28,11 +30,66 @@ _WORKER_OUT_SIZE: tuple[int, int] = (256, 256)
 _WORKER_BATCH_SIZE: int = 64
 
 
-def scan_clean_stft_h5(data_dir: str, *, labels: Collection[int] | None = None) -> list[H5Sample]:
+def scan_clean_stft_h5(data_dir: str | Path, *, labels: Collection[int] | None = None) -> list[H5Sample]:
     root = Path(data_dir).expanduser().resolve()
     samples = build_h5_index(root, "stft", clustering=True, include_labels=labels)
     if not samples:
         raise ValueError(f"No clean T0001-T10000 STFT samples found in {root}")
+    return samples
+
+
+def select_uav_samples(
+    data_dir: str | Path, *, labels: Collection[int], rf_channel: int, n_clusters: int,
+) -> list[H5Sample]:
+    """按索引顺序选择单通道无人机候选，保持训练和离线重聚类的指纹一致。"""
+    samples = [
+        sample for sample in scan_clean_stft_h5(data_dir, labels=labels)
+        if sample.label in labels and sample.rf_channel == rf_channel
+    ]
+    if len(samples) < n_clusters:
+        raise ValueError("Selected samples must cover n-clusters")
+    return samples
+
+
+def select_bg_samples(
+    data_dir: str | Path, *, rf_channel: int, uav_reference_path: str | Path,
+) -> list[H5Sample]:
+    """单独读取离线 S2 所需的 T0000，背景不参与训练和候选数据指纹。"""
+    root = Path(data_dir).expanduser().resolve()
+    paths = [path for path in research_h5_files(root) if path.stem.split("_")[0] == "T0000"]
+    if not paths:
+        raise ValueError(f"No T0000*.h5 background files found in {root}")
+
+    # 参考文件来自已通过聚类尺寸及特征参数校验的 UAV 索引。
+    with h5py.File(uav_reference_path, "r", rdcc_nbytes=0) as h5f:
+        reference = feature_settings(h5f, "stft")
+        reference["rf_mode"] = read_h5_metadata(h5f, "stft", require_indices=True).rf_mode
+
+    samples: list[H5Sample] = []
+    for path in paths:
+        with h5py.File(path, "r", rdcc_nbytes=0) as h5f:
+            meta = read_h5_metadata(h5f, "stft", require_indices=True)
+            settings = feature_settings(h5f, "stft")
+            if meta.rf_mode != "independent":
+                raise ValueError(f"Background H5 must use rf_mode='independent', got {meta.rf_mode!r}: {path}")
+            if "cleaning_manifest_sha256" in h5f.attrs:
+                raise ValueError(f"Expected uncleaned independent candidates for background H5: {path}")
+        settings["rf_mode"] = meta.rf_mode
+        for key, expected in reference.items():
+            if not np.array_equal(settings[key], expected):
+                raise ValueError(
+                    f"Inconsistent background H5 {key}: {uav_reference_path} = {expected}, {path} = {settings[key]}"
+                )
+        samples.extend(
+            H5Sample(str(path), row, BACKGROUND_LABEL, rf_channel, int(meta.source_indices[row]))
+            for row, label in enumerate(meta.labels)
+            if int(label) == BACKGROUND_LABEL and int(meta.rf_channels[row]) == rf_channel
+        )
+    if len(samples) < 2:
+        raise ValueError(
+            f"Background suppression requires at least 2 T0000 samples on rf_channel={rf_channel}, "
+            f"found {len(samples)} in {root}"
+        )
     return samples
 
 

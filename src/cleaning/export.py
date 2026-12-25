@@ -162,8 +162,9 @@ def _validate_run_training_report(
     if expected_samples != actual_samples:
         raise ValueError(f"Assignments do not match training sample identities: {run_name}")
     for filename, expected_hash in expected_files.items():
-        actual_hash = sha256_cache.setdefault(filename, compute_file_sha256(source_root / filename))
-        if actual_hash != expected_hash:
+        if filename not in sha256_cache:
+            sha256_cache[filename] = compute_file_sha256(source_root / filename)
+        if sha256_cache[filename] != expected_hash:
             raise ValueError(f"Source H5 content changed since training: {filename}")
 
 
