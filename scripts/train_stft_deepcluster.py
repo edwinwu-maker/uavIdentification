@@ -1,6 +1,7 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
 Usage:
+  ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_stft_only --no-modulation --n-clusters 40 --stft-time-topk 4
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_dynamic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-start-alpha 0.5 --cluster-sampling-start-epochs 5 --head-freeze-epochs 5 --seed 43 --execution-mode kmeans-single --save-stability-trace
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 1 --work-dir outputs/ch1_cyclic --n-clusters 40 --cluster-sampling power --cluster-sampling-alpha 0.75 --cluster-sampling-policy cyclic --seed 43
   python scripts/train_stft_deepcluster.py --data-dir /path/to/stft_h5 --rf-channels 0 --work-dir outputs/ch0_views --head-lr-scale 0 --num-views 2 --augment-noise-std 0.01
@@ -77,6 +78,8 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="Non-negative periodicity gain on subbands (default: 0, disabled)")
     model.add_argument("--periodicity-target", choices=("fused", "modulation"), default="fused",
                        help="Apply gain after fusion or only to modulation features before fusion")
+    model.add_argument("--no-modulation", dest="use_modulation", action="store_false",
+                       help="Disable modulation CNN and FFT (requires zero periodicity alpha and beta)")
     model.add_argument("--mod-embedding-beta", type=float, default=0.0,
                        help="Weight of the independent modulation embedding (default: 0, disabled)")
 
@@ -179,6 +182,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--mod-tau must be finite and positive")
     if not math.isfinite(args.periodicity_alpha) or args.periodicity_alpha < 0:
         parser.error("--periodicity-alpha must be finite and non-negative")
+    if not args.use_modulation and (args.periodicity_alpha or args.mod_embedding_beta):
+        parser.error("--no-modulation requires zero --periodicity-alpha and --mod-embedding-beta")
     if not math.isfinite(args.mod_embedding_beta) or args.mod_embedding_beta < 0:
         parser.error("--mod-embedding-beta must be finite and non-negative")
     if args.work_dir is None:
@@ -312,6 +317,7 @@ def _train(
         )
 
     model = StftCNN(
+        use_modulation=args.use_modulation,
         mod_tau=args.mod_tau, stft_time_topk=args.stft_time_topk, periodicity_alpha=args.periodicity_alpha,
         periodicity_target=args.periodicity_target, mod_embedding_beta=args.mod_embedding_beta,
     )
@@ -394,7 +400,7 @@ def _architecture(model: StftCNN) -> dict[str, object]:
     """按实际训练模型记录结构，供权重恢复和训练报告共用。"""
     return {
         "input_mode": "stft", "input_size": list(model.input_size), "stem_type": "asymmetric",
-        "pool_type": "subband_mil", "use_modulation": True, "mod_tau": model.mod_tau,
+        "pool_type": "subband_mil", "use_modulation": model.use_modulation, "mod_tau": model.mod_tau,
         "stft_time_topk": model.stft_time_topk, "periodicity_alpha": model.periodicity_alpha,
         "periodicity_target": model.periodicity_target, "mod_embedding_beta": model.mod_embedding_beta,
         "latent_dim": model.latent_dim, "fused_embedding_dim": model.fused_embedding_dim,

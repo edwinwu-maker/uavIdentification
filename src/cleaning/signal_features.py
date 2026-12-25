@@ -22,7 +22,7 @@ def load_model(
     expected = {
         "model_variant": "d2_d3_v1", "input_mode": "stft", "in_channels": 1,
         "input_size": list(StftCNN.input_size), "stem_type": "asymmetric",
-        "pool_type": "subband_mil", "use_modulation": True, "feature_transform": "l2",
+        "pool_type": "subband_mil", "feature_transform": "l2",
         "clip_range": (-5.0, 5.0), "scale_divisor": 5.0,
     }
     for key, value in expected.items():
@@ -39,7 +39,10 @@ def load_model(
     for key in keys:
         if key not in checkpoint or checkpoint[key] != parameters.get(key):
             raise ValueError(f"{path}: missing or inconsistent {key}")
-    model = StftCNN(**{key: checkpoint[key] for key in keys})
+    use_modulation = checkpoint.get("use_modulation")
+    if not isinstance(use_modulation, bool) or parameters.get("use_modulation", True) != use_modulation:
+        raise ValueError(f"{path}: missing or inconsistent use_modulation")
+    model = StftCNN(use_modulation=use_modulation, **{key: checkpoint[key] for key in keys})
     for key in ("latent_dim", "fused_embedding_dim", "mod_embedding_dim"):
         if checkpoint.get(key) != getattr(model, key):
             raise ValueError(f"{path}: incompatible {key}")
@@ -54,9 +57,11 @@ def extract_features(
     """F1–F4 使用逐通道最大值和均值，F5–F6 保留原值，F7 对齐聚类的 L2 输入。"""
     model.eval()
     layers = {
-        "F1": model.encoder_conv, "F2": model.subbands, "F3": model.modulation.subbands,
+        "F1": model.encoder_conv, "F2": model.subbands,
         "F4": model.mil_head.fusion, "F5": model.mil_head, "F6": model.encoder_fc,
     }
+    if model.use_modulation:
+        layers["F3"] = model.modulation.subbands
     captured = {}
 
     def capture(name):
@@ -74,7 +79,7 @@ def extract_features(
 
     result = {}
     for name in ("F1", "F2", "F3", "F3_gain", "F4"):
-        if name == "F3_gain" and name not in captured:
+        if name in ("F3", "F3_gain") and name not in captured:
             continue
         features = captured[name].flatten(2)
         if raw_bands is not None and name != "F1":

@@ -206,6 +206,7 @@ class StftCNN(nn.Module):
         self, latent_dim: int | None = None, *, mod_tau: float = 0.15,
         stft_time_topk: int = 1, periodicity_alpha: float = 0.0,
         periodicity_target: str = "fused", mod_embedding_beta: float = 0.0,
+        use_modulation: bool = True,
     ) -> None:
         super().__init__()
         if not math.isfinite(mod_tau) or mod_tau <= 0:
@@ -216,6 +217,9 @@ class StftCNN(nn.Module):
             raise ValueError("periodicity_target must be fused or modulation")
         if not math.isfinite(mod_embedding_beta) or mod_embedding_beta < 0:
             raise ValueError("mod_embedding_beta must be finite and non-negative")
+        if not use_modulation and (mod_embedding_beta or periodicity_alpha):
+            raise ValueError("Disabling modulation requires zero beta and periodicity alpha")
+        self.use_modulation = use_modulation
         self.mod_embedding_beta = mod_embedding_beta
         self.mod_embedding_dim = 256 if mod_embedding_beta > 0 else 0
         # latent_dim 始终为聚类和余弦分类头使用的总维度。
@@ -245,8 +249,9 @@ class StftCNN(nn.Module):
 
         self.subbands = _SubbandProjection(256, time_topk=stft_time_topk)
         self.encoder_fc = nn.Linear(128 + 128 + 16 * 4, self.fused_embedding_dim)
-        self.mil_head = _SubbandMILHead(256)
-        self.modulation = _ModulationEncoder(mod_tau)
+        self.mil_head = _SubbandMILHead(256 if use_modulation else 128)
+        if use_modulation:
+            self.modulation = _ModulationEncoder(mod_tau)
 
     def forward(
         self,
@@ -257,6 +262,8 @@ class StftCNN(nn.Module):
         if inputs.shape[1:] != (1, *self.input_size):
             raise ValueError(f"Expected STFT shape (B, 1, 512, 512), got {tuple(inputs.shape)}")
         bands = self.subbands(self.encoder_conv(inputs))
+        if not self.use_modulation:
+            return self.encoder_fc(self.mil_head(bands))
         gain = None
         if self.periodicity_alpha > 0:
             # 评分和调制 CNN 复用同一份谱，包括带噪训练时的实时 FFT。
