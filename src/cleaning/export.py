@@ -223,32 +223,13 @@ def summarize_deepcluster_manifest(
     }
 
 
-def build_reviewed_deepcluster_manifest(
-    *,
-    data_dir: str | Path,
+def _prepare_reviewed_rows(
+    source_root: Path,
+    all_source_paths: Sequence[Path],
     work_dir_runs: Sequence[Mapping[str, object]],
-    pair_review: str | Path | None = None,
-    passthrough_labels: Iterable[int] | None = None,
-) -> tuple[list[dict[str, object]], dict[str, object]]:
-    """校验多运行目录审核结果与源 H5 元数据，生成轻量清洗清单与统计（不复制 STFT 数据）。"""
-    if not work_dir_runs:
-        raise ValueError("work_dir_runs must not be empty")
-
-    source_root = Path(data_dir).expanduser().resolve()
-    all_source_paths = research_h5_files(source_root)
-    if not all_source_paths:
-        raise ValueError(f"No source H5 found in {source_root}")
-
-    sorted_passthrough_labels: list[int] = []
-    if passthrough_labels is not None:
-        normalized: set[int] = set()
-        for raw_label in passthrough_labels:
-            if isinstance(raw_label, bool) or int(raw_label) == 0 or int(raw_label) not in RESEARCH_LABELS:
-                raise ValueError(f"Invalid passthrough label: {raw_label}")
-            normalized.add(int(raw_label))
-        sorted_passthrough_labels = sorted(normalized)
-    passthrough_label_set = set(sorted_passthrough_labels)
-
+    passthrough_labels: set[int],
+) -> defaultdict[str, list[dict[str, object]]]:
+    """跨目录校验样本唯一性与各路训练指纹，按源文件汇总独立的候选处置副本。"""
     by_file: defaultdict[str, list[dict[str, object]]] = defaultdict(list)
     seen_run_names: set[str] = set()
     seen_source_rows: set[tuple[str, int]] = set()
@@ -285,12 +266,11 @@ def build_reviewed_deepcluster_manifest(
             reviewed_labels.add(int(row["original_label"]))
         prepared_runs.append((run_name, run_files, decision_rows, run.get("training_report")))
 
-    overlap_labels = sorted(passthrough_label_set & reviewed_labels)
+    overlap_labels = sorted(passthrough_labels & reviewed_labels)
     if overlap_labels:
         raise ValueError(f"Passthrough labels overlap with reviewed classes: {overlap_labels}")
 
-    selected_files = set(by_file)
-    unknown = selected_files - {path.name for path in all_source_paths}
+    unknown = set(by_file) - {path.name for path in all_source_paths}
     if unknown:
         raise ValueError(f"Assignments reference missing source files: {sorted(unknown)}")
 
@@ -299,19 +279,16 @@ def build_reviewed_deepcluster_manifest(
     for run_name, run_files, decision_rows, training_report in prepared_runs:
         if training_report is not None:
             _validate_run_training_report(source_root, run_name, run_files, decision_rows, training_report, sha256_cache)
+    return by_file
 
-    matched_passthrough = {parse_label(p.name) for p in all_source_paths if parse_label(p.name) in passthrough_label_set}
-    missing_passthrough = sorted(passthrough_label_set - matched_passthrough)
-    if missing_passthrough:
-        raise ValueError(f"Requested passthrough labels have no source H5 files: {missing_passthrough}")
 
-    source_paths = [
-        p for p in all_source_paths
-        if p.name in selected_files or parse_label(p.name) == 0 or parse_label(p.name) in passthrough_label_set
-    ]
-    excluded_files = [p.name for p in all_source_paths if p not in source_paths]
-
-    # 仅读取源 H5 元数据与形状做身份校验，不读取 stft[:] 像素数据。
+def _validate_source_rows(
+    source_paths: Sequence[Path],
+    by_file: defaultdict[str, list[dict[str, object]]],
+    passthrough_labels: set[int],
+    excluded_files: Sequence[str],
+) -> int | None:
+    """仅用 H5 元数据核对样本并补齐直通行，返回 independent 模式的统一切片长度。"""
     independent = None
     sample_length = None
     for path in source_paths:
@@ -322,7 +299,7 @@ def build_reviewed_deepcluster_manifest(
             if independent != (meta.rf_mode == "independent"):
                 raise ValueError("Cannot mix independent and legacy files")
             if independent:
-                if passthrough_label_set or excluded_files or "cleaning_manifest_sha256" in source.attrs:
+                if passthrough_labels or excluded_files or "cleaning_manifest_sha256" in source.attrs:
                     raise ValueError("Independent export requires full candidate coverage without UAV passthrough")
                 length = int(source.attrs["sample_length"])
                 if sample_length is not None and length != sample_length:
@@ -332,7 +309,7 @@ def build_reviewed_deepcluster_manifest(
             label = parse_label(path.name)
             labels_arr, rf_channels, sample_indices = meta.labels, meta.rf_channels, meta.source_indices
             rows = by_file[path.name]
-            if label == 0 or label in passthrough_label_set:
+            if label == 0 or label in passthrough_labels:
                 if rows:
                     msg = "T0000 must not appear in assignments" if label == 0 else f"Passthrough class {label} must not appear in assignments: {path.name}"
                     raise ValueError(msg)
@@ -361,13 +338,22 @@ def build_reviewed_deepcluster_manifest(
                 for field, arr in (("original_label", labels_arr), ("rf_channel", rf_channels), ("source_sample_idx", sample_indices)):
                     if int(row[field]) != int(arr[idx]):
                         raise ValueError(f"Source identity mismatch: {path.name}, row={idx}, field={field}")
+    return sample_length
 
+
+def _assemble_manifest(
+    source_paths: Sequence[Path],
+    by_file: Mapping[str, list[dict[str, object]]],
+    sample_length: int | None,
+    pair_review: str | Path | None,
+) -> list[dict[str, object]]:
+    """按源文件和行号排列，应用双路择优，再按核心列和首次出现的扩展列写入。"""
     raw_manifest = [
         row
         for path in source_paths
         for row in sorted(by_file[path.name], key=lambda item: int(item["source_row_idx"]))
     ]
-    if independent:
+    if sample_length is not None:
         for row in raw_manifest:
             row["sample_length"] = sample_length
         select_pairs(raw_manifest, pair_review)
@@ -375,8 +361,49 @@ def build_reviewed_deepcluster_manifest(
         raise ValueError("--pair-review requires independent candidates")
     extra_fields = [f for f in dict.fromkeys(k for row in raw_manifest for k in row) if f not in MANIFEST_CORE_FIELDS]
     fields = [*MANIFEST_CORE_FIELDS, *extra_fields]
-    manifest = [{field: row.get(field, "") for field in fields} for row in raw_manifest]
+    return [{field: row.get(field, "") for field in fields} for row in raw_manifest]
+
+
+def build_reviewed_deepcluster_manifest(
+    *,
+    data_dir: str | Path,
+    work_dir_runs: Sequence[Mapping[str, object]],
+    pair_review: str | Path | None = None,
+    passthrough_labels: Iterable[int] | None = None,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """校验多运行目录审核结果与源 H5 元数据，生成轻量清洗清单与统计（不复制 STFT 数据）。"""
+    if not work_dir_runs:
+        raise ValueError("work_dir_runs must not be empty")
+
+    source_root = Path(data_dir).expanduser().resolve()
+    all_source_paths = research_h5_files(source_root)
+    if not all_source_paths:
+        raise ValueError(f"No source H5 found in {source_root}")
+
+    passthrough: set[int] = set()
+    if passthrough_labels is not None:
+        for raw_label in passthrough_labels:
+            if isinstance(raw_label, bool) or int(raw_label) == 0 or int(raw_label) not in RESEARCH_LABELS:
+                raise ValueError(f"Invalid passthrough label: {raw_label}")
+            passthrough.add(int(raw_label))
+
+    by_file = _prepare_reviewed_rows(source_root, all_source_paths, work_dir_runs, passthrough)
+    labels = {p.name: parse_label(p.name) for p in all_source_paths}
+    missing_passthrough = sorted(passthrough.difference(labels.values()))
+    if missing_passthrough:
+        raise ValueError(f"Requested passthrough labels have no source H5 files: {missing_passthrough}")
+
+    source_paths = []
+    excluded_files = []
+    for path in all_source_paths:
+        if path.name in by_file or labels[path.name] == 0 or labels[path.name] in passthrough:
+            source_paths.append(path)
+        else:
+            excluded_files.append(path.name)
+
+    sample_length = _validate_source_rows(source_paths, by_file, passthrough, excluded_files)
+    manifest = _assemble_manifest(source_paths, by_file, sample_length, pair_review)
     return manifest, {
         **summarize_deepcluster_manifest(manifest, source_paths, excluded_files),
-        "passthrough_labels": sorted_passthrough_labels,
+        "passthrough_labels": sorted(passthrough),
     }

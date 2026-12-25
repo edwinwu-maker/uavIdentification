@@ -17,7 +17,7 @@ from src.cleaning.signal_features import load_model
 from src.cleaning.visualization import write_deepcluster_tsne
 from src.data.h5_index import H5Sample
 from src.models import StftCNN
-from src.utils.files import read_csv_records, write_json
+from src.utils.files import write_json
 
 WHITEN_ETA = 0.60
 S2_CLUSTERS = 60
@@ -87,7 +87,8 @@ def offline_s2(
         "transform": "refit.npz", "bg_sample_count": len(background),
         "cluster_counts": np.bincount(km.labels_, minlength=km.n_clusters).tolist(),
     }
-    report["review"] = write_deepcluster_review(work, samples, km.labels_, distances, fingerprint=fingerprint, seed=43)
-    rows = read_csv_records(work / "deepcluster_assignments.csv")
-    report["tsne"] = write_deepcluster_tsne(work, features, rows, seed=43)
+    report["review"], assignment_rows = write_deepcluster_review(
+        work, samples, km.labels_, distances, fingerprint=fingerprint, seed=43,
+    )
+    report["tsne"] = write_deepcluster_tsne(work, features, assignment_rows, seed=43)
     write_json(work / "training_report.json", report)

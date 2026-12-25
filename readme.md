@@ -68,7 +68,10 @@ python <script-or-command>
 │   │   └── splits.py                 # 文件级数据划分
 │   ├── cleaning/
 │   │   ├── dataset.py                # 候选与背景索引、聚类样本预加载与变换
-│   │   ├── clustering.py             # DeepCluster 训练
+│   │   ├── clustering.py             # 伪标签聚类、采样、原型头训练与最终拟合
+│   │   ├── training_runtime.py       # 设备与精度、STFT 批次传输、全量编码
+│   │   ├── diagnostics.py            # 逐轮指标、采样统计与稳定性追踪
+│   │   ├── artifacts.py              # 训练权重、执行记录、审核材料与报告写出
 │   │   ├── refit.py                  # CH0 离线 S2 背景白化与重聚类
 │   │   ├── review.py                 # 样本指纹与人工审核
 │   │   ├── pairs.py                  # 双路候选冲突检测与跨通道择优
@@ -303,6 +306,13 @@ python scripts/eval_cleaning_audit.py evaluate --audit-csv "$run/audit/audit.csv
 
 - **CH0 离线 S2** 先按 inverse-sqrt 有放回采样，固定每轮原型头，训练 B0 编码器（β=0.5，384 维）。训练后冻结编码器，用 CH0 背景估计均值和收缩白化矩阵（η=0.60）。候选特征经 L2 归一化、背景中心化、白化、再次 L2 归一化后，离线重跑 KMeans（K=60，seed 73，n_init=10）。审核以 `CH0_S2/deepcluster_assignments.csv` 为准，配套保留 `refit.npz` 和 `training_report.json` 的 `review_refit`。权重文件仍保留 B0 编码器及训练时的聚类中心。
 - **CH1 A1** 启用确定性执行，按 power 有放回采样（指数 0.75），训练原型头和编码器。β=0 保留调制融合，关闭输出端的独立调制特征拼接。对 128 维融合特征做 L2 归一化后运行 KMeans（K=40）。保留 `stability_trace.npz`、`sampling_trace.npz` 和 `execution.json` 供复核。
+
+#### CUDA 训练回归复核
+
+1. 在同一块 GPU、相同软件环境和同一份候选 H5 上，分别从对照版本（本次重构前为 `1a0374b`）和待验证版本运行正式双路基线。两次都使用新目录，记录命令输出，确认 `DONE`、数据指纹和训练参数一致。
+2. 对照日志中的 AMP 类型、显存常驻或异步传输路径，以及 CH0 的编译与回退情况。核对 CH1 的 `execution.json` 中的设备、线程数、确定性和编译状态。代码哈希、版本号、输出路径、耗时和峰值显存单独记录。
+3. 对 CH1 逐轮比对两份追踪文件内的数组、训练历史和权重张量，再比对最终中心、分配和距离。出现差异时从第一处不同的输入摘要、模型摘要或抽样序列开始排查。
+4. CH0 默认允许非确定性执行。先比对 B0 权重与聚类输出，再用同一份 B0 权重、训练报告和输入分别复核两版 S2 的 `refit.npz` 与分配表。若 B0 有差异，先重复运行对照版检查同环境波动，禁止直接沿用旧簇号的审核决定。
 
 #### 通用单路训练
 

@@ -12,6 +12,7 @@ from src.cleaning.manifest import (
     DECISIONS,
     MANUAL_LABELS,
     REQUIRED_MANIFEST_COLUMNS,
+    SOURCE_IDENTITY_FIELDS,
     iter_validated_physical_csv,
     parse_manual_label,
     parse_review_boolean,
@@ -19,7 +20,7 @@ from src.cleaning.manifest import (
     validate_separate_dirs,
 )
 from src.cleaning.dataset import scan_clean_stft_h5
-from src.cleaning.review import make_review_id
+from src.cleaning.review import make_review_id, source_identity_to_key, stft_sample_to_identity
 from src.data.drone_rfa_io import rf_channels_from_filename, signal_code_from_filename
 from src.data.labels import DEFAULT_CLEANING_LABELS, UAV_LABELS
 from src.utils.files import H5FileHandleCache, compute_file_sha256, write_csv, write_json
@@ -31,11 +32,7 @@ AUDIT_CSV_FIELDS = (
     "display_id",
     "review_id",
     "image_path",
-    "source_file",
-    "source_row_idx",
-    "original_label",
-    "rf_channel",
-    "source_sample_idx",
+    *SOURCE_IDENTITY_FIELDS,
     "manual_label",
 )
 REQUIRED_AUDIT_COLUMNS = frozenset(("source_file", "rf_channel", "source_sample_idx", "manual_label"))
@@ -132,10 +129,8 @@ def sample_cleaning_audit_set(
     audit_rows: list[dict[str, object]] = []
     with H5FileHandleCache() as h5_cache, StftReviewPlotter() as plotter:
         for number, sample in enumerate(selected_samples, start=1):
-            source_file = Path(sample.path).name
-            review_id = make_review_id(
-                "A", (source_file, str(sample.row_idx), str(sample.label), str(sample.rf_channel), str(sample.source_sample_idx))
-            )
+            identity = stft_sample_to_identity(sample)
+            review_id = make_review_id("A", source_identity_to_key(identity))
             display_id = f"A{number:06d}"
             rel_image_path = (Path("audit_images") / f"{display_id}_{review_id}.png").as_posix()
             plotter.save(h5_cache.get(sample.path)["stft"][sample.row_idx, 0], dest_root / rel_image_path, title=display_id)
@@ -143,11 +138,7 @@ def sample_cleaning_audit_set(
                 "display_id": display_id,
                 "review_id": review_id,
                 "image_path": rel_image_path,
-                "source_file": source_file,
-                "source_row_idx": sample.row_idx,
-                "original_label": sample.label,
-                "rf_channel": sample.rf_channel,
-                "source_sample_idx": sample.source_sample_idx,
+                **identity,
                 "manual_label": "",
             })
 

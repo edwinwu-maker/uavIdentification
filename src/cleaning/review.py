@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict, deque
+from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
@@ -145,7 +145,7 @@ def _load_previous_reviews(work_dir: Path, fingerprint: str, *, required: bool =
 
 
 def _group_indices_by_cluster(labels: np.ndarray) -> dict[int, np.ndarray]:
-    """单次遍历按簇号分组样本下标，保持每簇内原下标升序。"""
+    """按簇号升序分组，保持每簇内原下标升序。"""
     order = np.argsort(labels, kind="stable")
     sorted_labels = labels[order]
     unique_clusters, split_idx = np.unique(sorted_labels, return_index=True)
@@ -154,20 +154,17 @@ def _group_indices_by_cluster(labels: np.ndarray) -> dict[int, np.ndarray]:
 
 
 def _select_review_samples(
-    labels: np.ndarray,
+    cluster_indices: Mapping[int, np.ndarray],
     distances: np.ndarray,
     identities: Mapping[tuple[str, ...], int],
     old_samples: Mapping[tuple[str, ...], Mapping[str, str]],
     *,
     seed: int,
-    cluster_indices: Mapping[int, np.ndarray] | None = None,
 ) -> list[tuple[int, str]]:
     """选择每簇 center/boundary/random 代表样本，并保留已标注的历史审核样本。"""
     rng = np.random.default_rng(seed)
     selections: list[tuple[int, str]] = []
-    by_cluster = _group_indices_by_cluster(labels) if cluster_indices is None else cluster_indices
-    for cluster_id in sorted(by_cluster):
-        candidates = by_cluster[cluster_id]
+    for candidates in cluster_indices.values():
         available = set(candidates.tolist())
         for role, order in (
             ("center", candidates[np.argsort(distances[candidates], kind="stable")]),
@@ -198,22 +195,16 @@ def _quantize_and_save_single_review(
     return idx, (int(raw_stft.shape[0]), int(raw_stft.shape[1]))
 
 
-def write_deepcluster_review(
-    work_dir: str | Path,
-    samples: Sequence[H5Sample],
-    assignments: np.ndarray,
+def _build_development_rows(
+    assignment_rows: Sequence[Mapping[str, object]],
+    cluster_indices: Mapping[int, np.ndarray],
     distances: np.ndarray,
+    previous_samples: Sequence[dict[str, str]],
     *,
-    fingerprint: str,
-    seed: int = 42,
-    reuse_review_dir: str | Path | None = None,
-) -> dict[str, object]:
-    """生成簇与样本开发复核材料，复用逐样本审核并重置整簇处置确认。"""
-    work_dir = Path(work_dir)
-    review_dir = Path(reuse_review_dir).expanduser() if reuse_review_dir is not None else work_dir
-    previous_samples = _load_previous_reviews(review_dir, fingerprint, required=reuse_review_dir is not None)
-
-    identities = {source_identity_to_key(stft_sample_to_identity(s)): i for i, s in enumerate(samples)}
+    seed: int,
+) -> list[dict[str, object]]:
+    """按抽样顺序确定审核编号和 CSV 记录，复用同一来源样本的历史标注。"""
+    identities = {source_identity_to_key(row): i for i, row in enumerate(assignment_rows)} if previous_samples else {}
     old_samples = {source_identity_to_key(row): row for row in previous_samples}
     if len(old_samples) != len(previous_samples):
         raise ValueError("Previous reviews contain duplicate sample identities")
@@ -222,51 +213,14 @@ def write_deepcluster_review(
     for row in previous_samples:
         row["manual_label"], _ = validate_sample_review_row(row)
 
-    labels = np.asarray(assignments)
-    distances = np.asarray(distances, dtype=np.float64)
-    assignment_rows = [
-        {
-            "sample_index": idx,
-            **stft_sample_to_identity(sample),
-            "source_path": sample.path,
-            "cluster_id": int(labels[idx]),
-            "centroid_distance": float(distances[idx]),
-        }
-        for idx, sample in enumerate(samples)
-    ]
-    cluster_indices = _group_indices_by_cluster(labels)
-    selections = _select_review_samples(
-        labels, distances, identities, old_samples, seed=seed, cluster_indices=cluster_indices,
-    )
-
-    review_fields = ("display_id", "review_id", "image_path", "review_role", *assignment_rows[0], "manual_label")
+    selections = _select_review_samples(cluster_indices, distances, identities, old_samples, seed=seed)
     development_rows = []
-    counts = Counter(int(label) for label in labels)
-    (work_dir / "deepcluster_review_images").mkdir(parents=True, exist_ok=True)
-    sheet_dir = work_dir / "cluster_review_sheets"
-    sheet_dir.mkdir(parents=True, exist_ok=True)
-    # 清理旧拼图，避免同目录重跑后残留过时簇号或簇大小文件。
-    for stale_sheet in sheet_dir.glob("cluster_*.png"):
-        stale_sheet.unlink()
-
-    # 先按原顺序确定所有审核编号与 CSV 记录，再按簇单次读盘并行渲染单图和拼图。
-    cluster_tasks: dict[int, dict[str, list[tuple[H5Sample, Path, str, float]]]] = {
-        cid: defaultdict(list) for cid in sorted(counts)
-    }
-    extra_tasks: list[tuple[H5Sample, Path, str]] = []
     for number, (idx, role) in enumerate(selections, start=1):
         assignment = assignment_rows[idx]
         key = source_identity_to_key(assignment)
         review_id = make_review_id("D", key)
         display_id = f"S{number:06d}"
         image_path = Path("deepcluster_review_images") / f"{display_id}_{review_id}.png"
-        sample = samples[idx]
-        if role in SHEET_ROLES:
-            cluster_tasks[int(assignment["cluster_id"])][role].append(
-                (sample, work_dir / image_path, display_id, float(assignment["centroid_distance"]))
-            )
-        else:
-            extra_tasks.append((sample, work_dir / image_path, display_id))
         previous = old_samples.get(key, {})
         development_rows.append({
             "display_id": display_id,
@@ -277,6 +231,31 @@ def write_deepcluster_review(
             "manual_label": previous.get("manual_label", ""),
             "confirmed": previous.get("confirmed", "false"),
         })
+    return development_rows
+
+
+def _render_review_images(
+    work_dir: Path,
+    development_rows: Sequence[Mapping[str, object]],
+    cluster_indices: Mapping[int, np.ndarray],
+    distances: np.ndarray,
+) -> dict[int, str]:
+    """按簇单次读盘，并行渲染单图和拼图，返回各簇拼图相对路径。"""
+    (work_dir / "deepcluster_review_images").mkdir(parents=True, exist_ok=True)
+    sheet_dir = work_dir / "cluster_review_sheets"
+    sheet_dir.mkdir(parents=True, exist_ok=True)
+    # 清理旧拼图，避免同目录重跑后残留过时簇号或簇大小文件。
+    for stale_sheet in sheet_dir.glob("cluster_*.png"):
+        stale_sheet.unlink()
+
+    cluster_tasks = defaultdict(list)
+    extra_tasks = []
+    for row in development_rows:
+        role = row["review_role"]
+        if role in SHEET_ROLES:
+            cluster_tasks[row["cluster_id"], role].append(row)
+        else:
+            extra_tasks.append(row)
 
     sheet_paths: dict[int, str] = {}
     render_workers = min(_MAX_IO_WORKERS, max(1, os.cpu_count() or 1))
@@ -290,17 +269,17 @@ def write_deepcluster_review(
         ClusterReviewSheetPlotter() as sheet_plotter,
         ThreadPoolExecutor(max_workers=render_workers) as pool,
     ):
-        for cluster_id in sorted(counts):
-            cluster_size = counts[cluster_id]
+        for cluster_id, indices in cluster_indices.items():
+            cluster_size = len(indices)
             sheet_rel = Path("cluster_review_sheets") / f"cluster_{cluster_id:02d}_n{cluster_size}.png"
             role_futures: dict[str, list[tuple[Future[tuple[np.ndarray, tuple[int, int]]], str, float]]] = {}
             for role in SHEET_ROLES:
-                items = cluster_tasks[cluster_id].get(role, ())
                 futures_for_role = []
-                for sample, save_path, display_id, distance in items:
-                    raw = h5_cache.get(sample.path)["stft"][sample.row_idx, 0]
+                for row in cluster_tasks[cluster_id, role]:
+                    raw = h5_cache.get(row["source_path"])["stft"][row["source_row_idx"], 0]
+                    save_path, display_id = work_dir / row["image_path"], row["display_id"]
                     fut = pool.submit(_quantize_and_save_single_review, plotter, raw, save_path, display_id)
-                    futures_for_role.append((fut, display_id, distance))
+                    futures_for_role.append((fut, display_id, row["centroid_distance"]))
                 role_futures[role] = futures_for_role
 
             # 等待本簇 <=12 张单图完成量化，直接复用其 uint8 索引拼装 3x4 簇总览图。
@@ -321,7 +300,7 @@ def write_deepcluster_review(
                 while pending_sheets:
                     pending_sheets.popleft().result()
             has_samples = sheet_plotter.ensure_layout(slot_shapes)
-            cluster_distances = distances[cluster_indices[cluster_id]]
+            cluster_distances = distances[indices]
             pending_sheets.append(
                 pool.submit(
                     sheet_plotter.save_prequantized,
@@ -334,9 +313,9 @@ def write_deepcluster_review(
 
         # 复用历史样本的额外单图同样用有界队列并行渲染。
         pending_extra: deque[Future[None]] = deque()
-        for sample, save_path, display_id in extra_tasks:
-            raw = h5_cache.get(sample.path)["stft"][sample.row_idx, 0]
-            pending_extra.append(pool.submit(plotter.save, raw, save_path, title=display_id))
+        for row in extra_tasks:
+            raw = h5_cache.get(row["source_path"])["stft"][row["source_row_idx"], 0]
+            pending_extra.append(pool.submit(plotter.save, raw, work_dir / row["image_path"], title=row["display_id"]))
             while len(pending_extra) >= max_pending_sheets:
                 pending_extra.popleft().result()
 
@@ -344,26 +323,60 @@ def write_deepcluster_review(
             pending_sheets.popleft().result()
         while pending_extra:
             pending_extra.popleft().result()
+    return sheet_paths
+
+
+def write_deepcluster_review(
+    work_dir: str | Path,
+    samples: Sequence[H5Sample],
+    assignments: np.ndarray,
+    distances: np.ndarray,
+    *,
+    fingerprint: str,
+    seed: int = 42,
+    reuse_review_dir: str | Path | None = None,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """生成审核材料并重置整簇处置，返回审核摘要和与特征逐行对齐的分配记录。"""
+    work_dir = Path(work_dir)
+    review_dir = Path(reuse_review_dir).expanduser() if reuse_review_dir is not None else work_dir
+    previous_samples = _load_previous_reviews(review_dir, fingerprint, required=reuse_review_dir is not None)
+
+    labels = np.asarray(assignments)
+    distances = np.asarray(distances, dtype=np.float64)
+    assignment_rows = [
+        {
+            "sample_index": idx,
+            **stft_sample_to_identity(sample),
+            "source_path": sample.path,
+            "cluster_id": int(labels[idx]),
+            "centroid_distance": float(distances[idx]),
+        }
+        for idx, sample in enumerate(samples)
+    ]
+    cluster_indices = _group_indices_by_cluster(labels)
+    development_rows = _build_development_rows(assignment_rows, cluster_indices, distances, previous_samples, seed=seed)
+    sheet_paths = _render_review_images(work_dir, development_rows, cluster_indices, distances)
 
     clusters = [
         {
             "cluster_id": cid,
-            "cluster_size": counts[cid],
+            "cluster_size": len(indices),
             "sheet_path": sheet_paths[cid],
             "decision": "quarantine",
             "confirmed": "false",
             "mixed": "false",
             "review_note": "",
         }
-        for cid in sorted(counts)
+        for cid, indices in cluster_indices.items()
     ]
     write_csv(work_dir / "deepcluster_assignments.csv", assignment_rows, assignment_rows[0])
     write_csv(work_dir / "cluster_review.csv", clusters, clusters[0])
-    write_csv(work_dir / "sample_review.csv", development_rows, (*review_fields, "confirmed"))
-    return {
+    write_csv(work_dir / "sample_review.csv", development_rows, development_rows[0])
+    summary = {
         "development_count": len(development_rows),
         "cluster_sheet_count": len(sheet_paths),
         "manual_labels": list(MANUAL_LABELS),
         "sample_review_reused": bool(previous_samples),
         "boundary_selection": "largest_assigned_centroid_distance",
     }
+    return summary, assignment_rows
