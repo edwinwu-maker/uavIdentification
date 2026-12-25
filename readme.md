@@ -258,6 +258,26 @@ python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/audit/audit.c
 
 ### DeepCluster 训练与审核
 
+**当前阶段（2026-12-25）** 已冻结网络结构，进入人工审核。请从 [CH0 / CH1 审核路线](docs/deepcluster_review.md) 打开已有分簇和审核材料。下方训练命令和历轮实验仅供复现。
+
+#### CH0 正式清洗基线 · 离线 S2（`B0_off_S2`）
+
+CH0 人工审核和清单导出统一使用 [offline_s2/work](outputs/CH0_S2_review_seed43/offline_s2/work/)。从 [60 张簇拼图](outputs/CH0_S2_review_seed43/offline_s2/work/cluster_review_sheets/) 开始，填写工作目录下的 `cluster_review.csv` 和 `sample_review.csv`。双路导出时，将上节示例中的 `outputs/D2_D3_rf0` 替换为该工作目录。循环内 S2-A 仅作历史对照。
+
+1. 用 7,815 条 CH0 候选训练 B0（D2_D3 v1，seed 43）。每轮固定原型头，更新编码器。保留调制分支，时间 Top-K=4，α=1，β=0.5，输出 384 维特征。
+2. 训练结束后固定编码器，用 16 个 T0000 文件的 230 条 CH0 背景样本估计均值和收缩白化矩阵（η=0.60）。对候选特征做 L2 归一化、背景中心化、白化，再做 L2 归一化。
+3. 离线重跑 KMeans（K=60，seed 73，n_init=10），结果不再反馈训练。审核以 `deepcluster_assignments.csv` 为准，保留配套的 `refit.npz` 和 `training_report.json` 中的 `review_refit` 记录。
+
+#### CH1 正式清洗基线 · A1（K=40）
+
+CH1 人工审核和清单导出统一使用 [A1_seed43](outputs/CH1_K40_ablation_f9k7u1qy/A1_seed43/)。双路导出时，将上节示例中的 `outputs/D2_D3_rf1` 替换为该工作目录。B0 粗审仅作历史对照，禁止按簇号迁移审核决定。
+
+1. A1 使用 7,815 条 CH1 候选（512×512 STFT），采用 D2_D3 v1、seed 43 和确定性执行，按 power 方式有放回采样（指数 0.75），训练 30 轮。
+2. STFT 主干使用时间 Top-K=4。调制分支经周期性增强（α=1）后，与主干按 8 个频率子带拼接，在 MIL 池化前用 1×1 卷积融合。β=0 仅关闭输出端的独立调制特征拼接。128 维融合特征经 L2 归一化后用于 KMeans（K=40），分簇以 `deepcluster_assignments.csv` 为准。
+3. 查看 [40 张簇拼图](outputs/CH1_K40_ablation_f9k7u1qy/A1_seed43/cluster_review_sheets/)，填写 `cluster_review.csv`。C13 和 C20 均已发现图传与背景混杂，先隔离再逐样本复核，不能整簇丢弃。初始 `sample_review.csv` 仅覆盖这两簇 285 条中的 24 条，逐审时按分配表核对完整名单。
+
+#### 训练与历史实验复现
+
 训练入口默认使用原始 D2_D3 v1。每次必须用 `--rf-channels 0` 或 `--rf-channels 1` 指定一路。默认分别输出到 `outputs/D2_D3_rf0` 和 `outputs/D2_D3_rf1`。双路导出时显式传入两个工作目录，见上节。
 
 - 支持 512×512 和 1024×1024 单通道候选 STFT H5，参与聚类的文件尺寸须一致。截断缩放后，512×512 直接用于训练，1024×1024 经 2×2 平均池化至 512×512。两种尺寸的标准化与池化顺序不同，聚类结果可能有差异。审核图仍使用源 H5 原始矩阵。主干使用 7×3 和 3×7 双分支首层。
