@@ -279,14 +279,21 @@ done
 manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv
 python scripts/export_video_iq.py --data-dir /path/to/DroneRFa \
   --cleaning-manifest "$manifest" --output-dir outputs/video_iq --dry-run
+
+# 预检通过后，按 MAT 文件并行导出
+python scripts/export_video_iq.py --data-dir /path/to/DroneRFa \
+  --cleaning-manifest "$manifest" --output-dir outputs/video_iq --workers 4
 ```
 
-`--data-dir` 指向直接存放原始 `.mat` 文件的目录，省略时使用项目默认原始数据目录。`--cleaning-manifest` 和 `--output-dir` 必填。先用 `--dry-run` 预检，移除该参数后正式导出。若中断，用相同参数加 `--resume` 续跑。续跑会校验来源、清单、索引和压缩配置，仅对待写入的文件估算剩余空间。旧版未压缩 H5 请保留在原目录，另选新目录导出。
+`--data-dir` 指向直接存放原始 `.mat` 文件的目录，省略时使用项目默认原始数据目录。`--cleaning-manifest` 和 `--output-dir` 必填。`--workers` 必须是正整数，默认 `1` 串行导出。多核机器建议先试 `--workers 4`，最多同时处理 4 个 MAT 文件。`--dry-run` 仅在主进程预检。
+
+中断后可加 `--resume` 续跑，允许调整 `--workers`。续跑会校验来源、清单、索引和压缩配置，仅对待写入的文件估算剩余空间。旧版未压缩 H5 请保留在原目录，另选新目录导出。
 
 输出按机型分目录，每个有保留样本的源文件对应一个 H5。I、Q 分开保存，沿用原始数据类型，按原时间片编号升序排列，逐条记录原索引和物理通道。I、Q 使用 gzip 3 级和 Shuffle 无损压缩，每块包含同一条切片的 125,000 个点，短切片按实际长度分块。上述 IQ 归档不能直接作为 `precompute_h5.py` 的输入。回算 STFT 或 SCF/FAM 时仍按上节使用原始 `.mat` 和最终清单。
 
 - 预检按机型、通道分组，使用固定种子 42 从每组最多抽取 3 条保留切片，在内存中压缩首、中、尾的完整块。按各组未压缩字节数加权估计压缩后 IQ 大小，不含 H5 元数据，不创建输出目录。4,726 条双分量 float64 的 756.16 GB 表示未压缩 IQ 量，实际占用取决于信号。
-- 正式导出时，若可用空间低于待写入的未压缩量，也会抽样并在低于建议值时告警。建议空间为预计压缩量与最大待写入文件未压缩 IQ 量中较大者再加 10%。每次写入前需有该文件未压缩 IQ 量的 110% 可用空间，空间不足时停止，可释放空间后续跑。
+- 正式导出时，若可用空间低于待写入的未压缩量，也会抽样并在低于建议值时告警。建议空间为预计压缩量与最大待写入文件未压缩 IQ 量中较大者再加 10%。
+- 主进程按每个文件未压缩 IQ 量的 110% 为已提交且尚未完成的任务预留空间。若剩余空间不足以再提交一个文件，会自动降低并发，等待已有任务完成后重新检查。若单独写入下一个文件仍空间不足，导出停止，可释放空间后续跑。
 - `manifest.csv` 记录逐条来源。`dataset_summary.json` 中的 `source_mat_bytes` 仅统计参与导出的完整 MAT 文件，含双通道及未选切片。`iq_layout` 记录压缩配置，`iq_bytes` 为保留 IQ 未压缩量，`h5_bytes` 为所有输出 H5 的实际总大小，`compression_ratio` 为后两者之比。
 
 #### 新实验的独立盲审

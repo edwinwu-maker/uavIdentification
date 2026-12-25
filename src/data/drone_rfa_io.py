@@ -11,6 +11,9 @@ import numpy as np
 from src.data.labels import ALL_LABEL_MAPPING, DATASET_CLASS_CODES, LABEL_MAPPING
 
 
+DEFAULT_SAMPLE_RATE = 100e6
+
+
 def signal_code_from_filename(mat_file: str | os.PathLike[str]) -> str | None:
     """从文件名或路径解析四位二进制 S 编码；T0000 背景类返回 None。"""
     stem = os.path.splitext(os.path.basename(os.fspath(mat_file)))[0]

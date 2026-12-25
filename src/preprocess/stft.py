@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from src.data.drone_rfa_io import DEFAULT_SAMPLE_RATE
 from src.preprocess.normalization import normalize_zscore
 
 # 声明模块的公开接口
@@ -21,7 +22,6 @@ __all__ = [
     "clip_scale_and_pool_stft",
 ]
 
-DEFAULT_SAMPLE_RATE = 100e6
 DEFAULT_SAMPLE_LENGTH = 10_000_000
 DEFAULT_N_FFT = 2048
 DEFAULT_WIN_LENGTH = 2048
