@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
@@ -72,6 +72,16 @@ def validate_sample_review_row(row: Mapping[str, object], *, context: str = "") 
     return label, confirmed
 
 
+def iter_file_sha256(paths: Sequence[str | Path]) -> Iterator[str]:
+    """并行读取独立文件，按输入顺序返回指纹，避免跨审核阶段复用旧值。"""
+    workers = min(_MAX_IO_WORKERS, os.cpu_count() or 1, len(paths))
+    if workers <= 1:
+        yield from map(compute_file_sha256, paths)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        yield from pool.map(compute_file_sha256, paths)
+
+
 def compute_dataset_fingerprint(
     samples: Sequence[H5Sample],
     logger: Logger | None = None,
@@ -84,17 +94,9 @@ def compute_dataset_fingerprint(
     if logger is not None:
         logger.info("Fingerprinting %d source H5 files...", len(unique_paths))
 
-    workers = min(_MAX_IO_WORKERS, max(1, os.cpu_count() or 1), max(1, len(unique_paths)))
-    if workers > 1 and len(unique_paths) > 1:
-        # file_digest 在 C 层释放 GIL，多线程可同时并行 SHA-256 与磁盘 I/O。
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            digests = list(pool.map(compute_file_sha256, unique_paths))
-    else:
-        digests = [compute_file_sha256(path) for path in unique_paths]
-
     files = [
         {"source_file": Path(filename).name, "sha256": digest}
-        for filename, digest in zip(unique_paths, digests)
+        for filename, digest in zip(unique_paths, iter_file_sha256(unique_paths))
     ]
     if logger is not None:
         logger.info("Fingerprinted %d source H5 files in %.2fs", len(unique_paths), time.perf_counter() - start)

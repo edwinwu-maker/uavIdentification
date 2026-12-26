@@ -52,7 +52,7 @@ python <script-or-command>
 │   ├── generate_raw_fft_png.py       # 从原始 .mat IQ 生成单通道 FFT 频谱 PNG
 │   ├── run_cleaning_baselines.py     # 正式双路基线，CH0 B0 → 离线 S2 → CH1 A1
 │   ├── train_stft_deepcluster.py     # 通用单路 DeepCluster 训练与审核材料生成
-│   ├── refine_deepcluster_probe.py   # 可选双探针辅助人工复核
+│   ├── refine_deepcluster_probe.py   # 混合簇逐审和可选的双探针误删保护
 │   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
 │   ├── export_video_iq.py            # 按最终清单导出单通道图传 IQ
 │   └── eval_cleaning_audit.py        # 独立清洗盲审抽样与效果评估脚本
@@ -243,7 +243,7 @@ DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_cleaning_baselin
 
 程序在 `outputs/` 下创建并打印本轮结果目录。出现 `DONE` 后，将下方的 `run` 设为实际路径。审核和导出使用 `CH0_S2`、`CH1_A1` 两个目录。`CH0_B0` 仅提供离线重聚类前的训练结果。
 
-按照[审核文件填写规则](#审核文件填写规则)分别填写两路的 `cluster_review.csv` 和 `sample_review.csv`。覆盖全部无人机类别，不传 `--passthrough-labels`。背景自动保留两路。
+按照[审核文件填写规则](#审核文件填写规则)填写两路的 `cluster_review.csv`，然后[逐条审核混合簇](docs/deepcluster_review.md#混合簇逐审与可选误删保护)。默认完成混合簇审核即可。需要额外检查整簇剔除的样本时，显式运行 `fit-and-propose`。导出前确认最新的 `cluster_review.csv` 和 `sample_review.csv` 已写入各自工作目录。覆盖全部无人机类别，不传 `--passthrough-labels`。背景自动保留两路。
 
 ```bash
 run=outputs/S2_A1_seed43_XXXXXXXX
@@ -300,7 +300,7 @@ python scripts/export_video_iq.py --data-dir /path/to/DroneRFa \
 
 #### 新实验的独立盲审
 
-独立盲审按机型、距离和 S 高位分层，每层最多抽 15 对，任一通道进入开发审核即排除整对。请由独立审核者按随机编号看图，隐藏元数据，逐行填写 `manual_label`，不得回填至开发审核。
+独立盲审按机型、距离和 S 高位分层，每层最多抽 15 对，任一通道进入开发审核即排除整对。完成全部开发审核后再抽样。若另用 `usable.csv` 拟合探针，请将该文件也列入 `--exclude-review-csv`。请由独立审核者按随机编号看图，隐藏元数据，逐行填写 `manual_label`，不得回填至开发审核。
 
 ```bash
 python scripts/eval_cleaning_audit.py sample --paired --data-dir outputs/candidates --output-dir "$run/audit" \

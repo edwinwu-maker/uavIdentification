@@ -15,14 +15,13 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from src.data.h5_index import H5Sample, build_h5_index, research_h5_files
+from src.data.h5_index import H5Sample, _file_chunks, _h5_worker_count, build_h5_index, research_h5_files
 from src.data.h5_schema import feature_settings, read_h5_metadata
 from src.data.labels import BACKGROUND_LABEL
 from src.preprocess.stft import clip_scale_and_pool_stft
 
 # 达到文件数阈值时启用多进程并行读盘与 CPU 原地池化（面向数千个小 H5 文件）。
 _PARALLEL_PRELOAD_MIN_FILES = 64
-_MAX_PRELOAD_WORKERS = 8
 _SHM_HEADROOM_BYTES = 256 * 1024 * 1024
 
 _WORKER_CACHED: torch.Tensor | None = None
@@ -101,12 +100,11 @@ def _read_h5_rows(dataset: h5py.Dataset, row_indices: list[int]) -> np.ndarray:
     """优先连续切片读取 HDF5 行，不连续时使用有序索引。"""
     if _is_contiguous_range(row_indices):
         return dataset[row_indices[0] : row_indices[-1] + 1]
-    unique_rows = sorted(set(row_indices))
-    if len(unique_rows) == len(row_indices):
+    if len(set(row_indices)) == len(row_indices):
         return dataset[row_indices]
-    unique_data = dataset[unique_rows]
-    row_to_pos = {row: pos for pos, row in enumerate(unique_rows)}
-    return unique_data[[row_to_pos[row] for row in row_indices]]
+    # h5py 只接受严格递增的行号，重复样本在读取后按原顺序展开。
+    unique_rows, inverse = np.unique(row_indices, return_inverse=True)
+    return dataset[unique_rows][inverse]
 
 
 def _has_enough_shm(nbytes: int) -> bool:
@@ -162,16 +160,10 @@ def _init_preload_worker(cached: torch.Tensor, out_size: tuple[int, int], batch_
 
 def _preload_worker_chunk(file_items: list[tuple[str, list[tuple[int, int]]]]) -> int:
     assert _WORKER_CACHED is not None
-    loaded = 0
-    for path, entries in file_items:
-        loaded += _load_entries_into_tensor(
-            _WORKER_CACHED,
-            path,
-            entries,
-            out_size=_WORKER_OUT_SIZE,
-            batch_size=_WORKER_BATCH_SIZE,
-        )
-    return loaded
+    return sum(
+        _load_entries_into_tensor(_WORKER_CACHED, path, entries, out_size=_WORKER_OUT_SIZE, batch_size=_WORKER_BATCH_SIZE)
+        for path, entries in file_items
+    )
 
 
 def preload_pooled_stft(
@@ -196,11 +188,7 @@ def preload_pooled_stft(
         by_path[sample.path].append((sample_idx, sample.row_idx))
     file_items = list(by_path.items())
 
-    workers = (
-        min(_MAX_PRELOAD_WORKERS, max(1, os.cpu_count() or 1))
-        if num_workers is None
-        else max(1, num_workers)
-    )
+    workers = _h5_worker_count(num_workers)
     use_parallel = (
         workers > 1
         and len(file_items) >= _PARALLEL_PRELOAD_MIN_FILES
@@ -216,9 +204,7 @@ def preload_pooled_stft(
     with tqdm(total=len(samples), desc="Preloading STFT", leave=False) as progress:
         if use_parallel:
             # 将数千小文件合并为粗粒度任务分片，既减少 IPC 调度开销又能平滑刷新进度条。
-            task_count = min(len(file_items), workers * 8)
-            chunk_size = (len(file_items) + task_count - 1) // task_count
-            chunks = [file_items[i : i + chunk_size] for i in range(0, len(file_items), chunk_size)]
+            chunks = _file_chunks(file_items, workers * 8)
             ctx = mp.get_context("spawn")
             with ProcessPoolExecutor(
                 max_workers=min(workers, len(chunks)),

@@ -60,25 +60,24 @@ def validate_embeddings(embeddings: np.ndarray) -> np.ndarray:
 def _fit_l2_kmeans(
     features: np.ndarray, *, n_clusters: int = 60, seed: int = 42,
 ) -> tuple[KMeans, np.ndarray, np.ndarray, np.ndarray]:
-    """L2 归一化后拟合 KMeans，返回 (kmeans, 归一化特征, 簇标签, 所属中心距离)。"""
+    """L2 归一化后拟合 KMeans，返回 (kmeans, 归一化特征, 簇标签, 各簇样本数)。"""
     features = validate_embeddings(features).copy()
     if not 2 <= n_clusters <= len(features):
         raise ValueError("DeepCluster requires 2 <= n_clusters <= sample count")
 
     norms = np.linalg.norm(features, axis=1)
-    if not np.isfinite(features).all() or np.any(norms <= 1e-12):
+    if not np.isfinite(norms).all() or np.any(norms <= 1e-12):
         raise ValueError("DeepCluster preprocessing produced non-finite or zero-norm features")
     features /= norms[:, None]
 
     kmeans = KMeans(n_clusters=n_clusters, n_init=10, random_state=seed)
     assignments = kmeans.fit_predict(features).astype(np.int64)
-    if np.any(np.bincount(assignments, minlength=n_clusters) == 0):
+    cluster_counts = np.bincount(assignments, minlength=n_clusters)
+    if np.any(cluster_counts == 0):
         raise ValueError("DeepCluster produced empty clusters; reduce n_clusters or inspect feature collapse")
-
-    distances = np.linalg.norm(features - kmeans.cluster_centers_[assignments], axis=1)
-    if not np.isfinite(distances).all():
-        raise ValueError("DeepCluster produced non-finite centroid distances")
-    return kmeans, features, assignments, distances
+    if not np.isfinite(kmeans.cluster_centers_).all():
+        raise ValueError("DeepCluster produced non-finite cluster centers")
+    return kmeans, features, assignments, cluster_counts
 
 
 class _CosineClassifier(nn.Module):
@@ -266,6 +265,11 @@ def _train_deepcluster_epoch(
     return inner_losses[0], inner_losses[-1], correct.item() / sample_count, draw_counts
 
 
+def _validate_noise_std(augment_noise_std: float) -> None:
+    if not np.isfinite(augment_noise_std) or augment_noise_std < 0:
+        raise ValueError("augment_noise_std must be finite and non-negative")
+
+
 def validate_training_schedule(
     *,
     batch_size: int,
@@ -320,8 +324,7 @@ def train_deepcluster(
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
     sampling_alpha = resolve_sampling_alpha(cluster_sampling, cluster_sampling_alpha)
-    if not np.isfinite(augment_noise_std) or augment_noise_std < 0:
-        raise ValueError("augment_noise_std must be finite and non-negative")
+    _validate_noise_std(augment_noise_std)
     validate_training_schedule(
         batch_size=batch_size, encode_batch_size=encode_batch_size, epochs=epochs,
         inner_epochs=inner_epochs, n_clusters=n_clusters, learning_rate=learning_rate,
@@ -360,11 +363,10 @@ def train_deepcluster(
                 exec_model = model
                 embeddings = extract_embeddings(exec_model, runtime, batch_size=encode_batch_size, latent_dim=latent_dim)
 
-            kmeans, features, assignments, _ = _fit_l2_kmeans(
+            kmeans, features, assignments, cluster_counts = _fit_l2_kmeans(
                 embeddings, n_clusters=n_clusters, seed=seed + epoch - 1,
             )
             diagnostics.record_clustering(epoch, embeddings, features, kmeans, assignments)
-            cluster_counts = np.bincount(assignments, minlength=n_clusters)
             prototypes = _compute_cluster_prototypes(features, assignments, n_clusters)
 
             sequence = [] if stability is not None else None
@@ -392,9 +394,13 @@ def train_deepcluster(
 
         # 最后一轮更新后重新提取和拟合，避免导出前一轮权重对应的旧伪标签。
         embeddings = extract_embeddings(exec_model, runtime, batch_size=encode_batch_size, latent_dim=latent_dim)
-        kmeans, features, assignments, distances = _fit_l2_kmeans(
+        kmeans, features, assignments, _ = _fit_l2_kmeans(
             embeddings, n_clusters=n_clusters, seed=seed + epochs,
         )
+        # 仅最终审核需要逐样本距离，训练轮无需构造全量中心差值矩阵。
+        distances = np.linalg.norm(features - kmeans.cluster_centers_[assignments], axis=1)
+        if not np.isfinite(distances).all():
+            raise ValueError("DeepCluster produced non-finite centroid distances")
     finally:
         # 在清空缓存前释放常驻显存缓冲、预计算调制谱和编译引用。
         del runtime, exec_model

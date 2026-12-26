@@ -1,9 +1,17 @@
-"""监督训练与评估的公共参数及默认路径解析。"""
+"""监督训练与评估的公共参数、路径和数据加载。"""
 
 import argparse
+from contextlib import closing, contextmanager
 import os
+from pathlib import Path
 
-from src.utils.device import default_device
+from src.data.class_filter import RemappedSubset, build_class_mapping
+from src.data.h5_dataset import load_feature_dataset
+from src.data.labels import NUM_ORIGINAL_CLASSES
+from src.data.loader import build_dataloader
+from src.data.splits import load_test_subset, prepare_training_split
+from src.utils.device import default_device, setup_device
+from src.utils.logger import logger
 from src.utils.paths import FeaturePaths, add_exclusion_suffix, default_h5_dir, feature_paths
 
 
@@ -31,3 +39,37 @@ def resolve_common_feature_paths(args: argparse.Namespace) -> FeaturePaths:
     )
     args.split_manifest = os.path.expanduser(args.split_manifest)
     return config
+
+
+@contextmanager
+def feature_loaders(args: argparse.Namespace, *, training: bool):
+    """训练可创建文件划分，评估只读已有测试集。退出时统一释放 H5 句柄。"""
+    device = setup_device(args.device, logger)
+    with closing(load_feature_dataset(args.feature, args.data_dir)) as dataset:
+        logger.info("Loaded %d %s samples from %d .h5 files in %s",
+                    len(dataset), args.feature, len({s.path for s in dataset.index}), args.data_dir)
+        if training:
+            reused = Path(args.split_manifest).is_file()
+            splits = prepare_training_split(dataset, manifest_path=args.split_manifest, files_per_class=args.files_per_class)
+        else:
+            splits = (load_test_subset(dataset, manifest_path=args.split_manifest),)
+
+        mapping = build_class_mapping(NUM_ORIGINAL_CLASSES, args.exclude_labels)
+        subsets = [RemappedSubset(split, mapping) for split in splits]
+        logger.info("Class mapping (model -> original): %s", mapping.original_labels)
+        files = [len({dataset.index[i].path for i in ds.indices}) for ds in subsets]
+        if training:
+            logger.info("Split manifest %s: %s", "reused" if reused else "created", args.split_manifest)
+            logger.info("Split - train: %d, val: %d, test: %d", *map(len, subsets))
+            logger.info("Selected %d files - train: %d, val: %d, test: %d", sum(files), *files)
+            # 测试集只参与划分校验及统计，不进入训练。
+            subsets = subsets[:2]
+        else:
+            logger.info("Loaded test split from %s: %d files, %d samples", args.split_manifest, files[0], len(subsets[0]))
+
+        loaders = [
+            build_dataloader(ds, batch_size=args.batch_size, num_workers=args.num_workers, device=device,
+                             shuffle=training and i == 0)
+            for i, ds in enumerate(subsets)
+        ]
+        yield device, mapping, loaders

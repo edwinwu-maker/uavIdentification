@@ -168,37 +168,50 @@ def sample_cleaning_audit_set(
     return report
 
 
-def compute_audit_rates(rows: Sequence[Mapping[str, object]]) -> dict[str, float | None]:
-    """计算独立盲审标签与清洗处置之间的比例指标。"""
-    videos = [row for row in rows if row["audit_label"] == "video"]
-    negatives = [row for row in rows if row["audit_label"] == "other"]
-    definite_drops = [row for row in videos + negatives if row["decision"] == "drop"]
+def _audit_counts(rows):
+    """按文件汇总可相加的计数。无法判断的样本只计入总量和总体隔离率。"""
+    labels = Counter(row["audit_label"] for row in rows)
+    decisions = Counter((row["audit_label"], row["decision"]) for row in rows)
+    return (
+        len(rows), labels["video"], labels["other"],
+        decisions["video", "keep"], decisions["video", "drop"], decisions["video", "quarantine"],
+        decisions["other", "drop"], sum(row["decision"] == "quarantine" for row in rows),
+    )
+
+
+def _audit_rates(counts):
+    total, videos, negatives, kept, dropped, isolated, rejected, quarantined = counts
+    definite_drops = dropped + rejected
     return {
-        "video_retention": sum(row["decision"] == "keep" for row in videos) / len(videos) if videos else None,
-        "video_false_drop_rate": sum(row["decision"] == "drop" for row in videos) / len(videos) if videos else None,
-        "video_quarantine_rate": sum(row["decision"] == "quarantine" for row in videos) / len(videos) if videos else None,
-        "nonvideo_drop_recall": sum(row["decision"] == "drop" for row in negatives) / len(negatives) if negatives else None,
-        "drop_precision": sum(row["audit_label"] != "video" for row in definite_drops) / len(definite_drops) if definite_drops else None,
-        "quarantine_rate": sum(row["decision"] == "quarantine" for row in rows) / len(rows) if rows else None,
+        "video_retention": kept / videos if videos else None,
+        "video_false_drop_rate": dropped / videos if videos else None,
+        "video_quarantine_rate": isolated / videos if videos else None,
+        "nonvideo_drop_recall": rejected / negatives if negatives else None,
+        "drop_precision": rejected / definite_drops if definite_drops else None,
+        "quarantine_rate": quarantined / total if total else None,
     }
 
 
+def compute_audit_rates(rows: Sequence[Mapping[str, object]]) -> dict[str, float | None]:
+    """计算独立盲审标签与清洗处置之间的比例指标。"""
+    return _audit_rates(_audit_counts(rows))
+
+
 def _summarize_audit_group(
-    reviewed: Sequence[Mapping[str, object]],
-    audit_count: int,
+    rows: Sequence[Mapping[str, object]],
     *,
     bootstrap_samples: int,
     seed: int,
-    include_ci: bool,
-    include_error_samples: bool,
+    detailed: bool = True,
 ) -> dict[str, object]:
+    reviewed = [row for row in rows if row["audit_label"]]
     rates = compute_audit_rates(reviewed)
     groups: dict[str, list[Mapping[str, object]]] = defaultdict(list)
     for row in reviewed:
         groups[str(row["source_file"])].append(row)
 
     summary: dict[str, object] = {
-        "audit_count": audit_count,
+        "audit_count": len(rows),
         "labeled_count": len(reviewed),
         "source_file_count": len(groups),
         "label_counts": dict(Counter(row["audit_label"] for row in reviewed)),
@@ -208,15 +221,16 @@ def _summarize_audit_group(
         },
         **rates,
     }
-    if include_ci:
+    if detailed:
         intervals: dict[str, list[float] | None] = {key: None for key in rates}
         if len(groups) >= 2 and bootstrap_samples:
-            files = sorted(groups)
+            # 保持文件排序和逐轮随机抽样顺序，按抽中次数加总，避免重复展开样本。
+            counts = np.asarray([_audit_counts(groups[name]) for name in sorted(groups)], dtype=np.int64)
             rng = np.random.default_rng(seed)
             values: dict[str, list[float]] = defaultdict(list)
             for _ in range(bootstrap_samples):
-                sample = [row for idx in rng.integers(len(files), size=len(files)) for row in groups[files[idx]]]
-                for key, value in compute_audit_rates(sample).items():
+                indices = rng.integers(len(counts), size=len(counts))
+                for key, value in _audit_rates(counts[indices].sum(axis=0).tolist()).items():
                     if value is not None:
                         values[key].append(value)
             for key, samples in values.items():
@@ -225,18 +239,12 @@ def _summarize_audit_group(
         summary["bootstrap_samples"] = bootstrap_samples
         summary["bootstrap_seed"] = seed
 
-    if include_error_samples:
-        pack = lambda r: {
-            "display_id": str(r.get("display_id", "")),
-            "source_file": str(r["source_file"]),
-            "original_label": int(r["original_label"]),
-            "rf_channel": int(r["rf_channel"]),
-            "source_sample_idx": int(r["source_sample_idx"]),
-            "work_dir": str(r.get("work_dir", "")),
-            "decision_reason": str(r.get("decision_reason", "")),
-        }
-        summary["false_dropped_video_samples"] = [pack(r) for r in reviewed if r["audit_label"] == "video" and r["decision"] == "drop"]
-        summary["quarantined_video_samples"] = [pack(r) for r in reviewed if r["audit_label"] == "video" and r["decision"] == "quarantine"]
+        fields = ("display_id", "source_file", "original_label", "rf_channel", "source_sample_idx", "work_dir", "decision_reason")
+        for decision, key in (("drop", "false_dropped_video_samples"), ("quarantine", "quarantined_video_samples")):
+            summary[key] = [
+                {field: row[field] for field in fields}
+                for row in reviewed if row["audit_label"] == "video" and row["decision"] == decision
+            ]
     return summary
 
 
@@ -253,8 +261,7 @@ def evaluate_cleaning_audit(
     audit_path = Path(audit_csv).expanduser().resolve()
     manifest_path = Path(cleaning_manifest).expanduser().resolve()
 
-    audit_rows: list[dict[str, object]] = []
-    seen_audit: set[tuple[str, int, int]] = set()
+    audit_rows: dict[tuple[str, int, int], dict[str, object]] = {}
     paired = None
     for row_num, row, source_file, expected_label, rf_channel, sample_idx, key in iter_validated_physical_csv(
         audit_path, required_columns=REQUIRED_AUDIT_COLUMNS, label="Audit CSV", validate_drone_filename=True, rf_mode="independent"
@@ -266,22 +273,20 @@ def evaluate_cleaning_audit(
         if not paired and rf_channel not in rf_channels_from_filename(source_file):
             raise ValueError(f"Unexpected RF channel in {source_file}")
         manual_label = parse_manual_label(row.get("manual_label", ""), context=f"{audit_path.name} row {row_num}")
-        if key in seen_audit:
+        if key in audit_rows:
             raise ValueError(f"Duplicate audit sample identity {key} in {audit_path.name} row {row_num}")
-        seen_audit.add(key)
         assert expected_label is not None
-        audit_rows.append({
-            "key": key,
+        audit_rows[key] = {
             "display_id": str(row.get("display_id", "")).strip(),
             "source_file": source_file,
             "original_label": expected_label,
             "rf_channel": rf_channel,
             "source_sample_idx": sample_idx,
-            "manual_label": manual_label,
-        })
+            "audit_label": manual_label,
+        }
 
     manifest_lookup: dict[tuple[str, int, int], dict[str, object]] = {}
-    for row_num, row, source_file, _label, _ch, _idx, key in iter_validated_physical_csv(
+    for row_num, row, _source_file, _label, _ch, _idx, key in iter_validated_physical_csv(
         manifest_path, required_columns=REQUIRED_MANIFEST_COLUMNS, label="Cleaning manifest"
     ):
         decision = str(row.get("decision", "")).strip().lower()
@@ -290,58 +295,31 @@ def evaluate_cleaning_audit(
         if key in manifest_lookup:
             raise ValueError(f"Duplicate sample identity {key} in {manifest_path.name} row {row_num}")
         manifest_lookup[key] = {
-            "source_file": source_file,
             "decision": decision,
             "decision_reason": str(row.get("decision_reason", "")).strip(),
             "work_dir": str(row.get("work_dir", "")).strip(),
             "sample_reviewed": parse_review_boolean(row.get("sample_reviewed", ""), "sample_reviewed"),
         }
 
-    missing_keys = [row["key"] for row in audit_rows if row["key"] not in manifest_lookup]
+    missing_keys = [key for key in audit_rows if key not in manifest_lookup]
     if missing_keys:
         raise ValueError(f"Audit samples missing from cleaning manifest ({len(missing_keys)}): {missing_keys[:5]}")
 
     # 严格拦截开发审核集与盲审集重叠，确保评估指标无泄漏。
-    overlap_keys = [row["key"] for row in audit_rows if manifest_lookup[row["key"]]["sample_reviewed"]]
+    overlap_keys = [key for key in audit_rows if manifest_lookup[key]["sample_reviewed"]]
     if overlap_keys:
         raise ValueError(f"Development/audit overlap detected ({len(overlap_keys)} samples): {overlap_keys[:5]}")
 
-    matched_all = [
-        {
-            "display_id": row["display_id"],
-            "source_file": row["source_file"],
-            "original_label": row["original_label"],
-            "rf_channel": row["rf_channel"],
-            "source_sample_idx": row["source_sample_idx"],
-            "audit_label": row["manual_label"],
-            "decision": manifest_lookup[row["key"]]["decision"],
-            "decision_reason": manifest_lookup[row["key"]]["decision_reason"],
-            "work_dir": manifest_lookup[row["key"]]["work_dir"],
-        }
-        for row in audit_rows
-    ]
-    reviewed_labeled = [row for row in matched_all if row["audit_label"]]
+    matched_all = [{**row, **manifest_lookup[key]} for key, row in audit_rows.items()]
 
-    overall = _summarize_audit_group(
-        reviewed_labeled, len(matched_all), bootstrap_samples=bootstrap_samples, seed=seed,
-        include_ci=True, include_error_samples=True,
-    )
-    per_rf_channel = {
-        str(ch): _summarize_audit_group(
-            [r for r in reviewed_labeled if int(r["rf_channel"]) == ch],
-            sum(int(r["rf_channel"]) == ch for r in matched_all),
-            bootstrap_samples=bootstrap_samples, seed=seed, include_ci=True, include_error_samples=True,
-        )
-        for ch in sorted({int(r["rf_channel"]) for r in matched_all})
-    }
-    per_class = {
-        str(lbl): _summarize_audit_group(
-            [r for r in reviewed_labeled if int(r["original_label"]) == lbl],
-            sum(int(r["original_label"]) == lbl for r in matched_all),
-            bootstrap_samples=bootstrap_samples, seed=seed, include_ci=False, include_error_samples=False,
-        )
-        for lbl in sorted({int(r["original_label"]) for r in matched_all})
-    }
+    def grouped(field: str, *, detailed: bool) -> dict[str, dict[str, object]]:
+        groups = defaultdict(list)
+        for row in matched_all:
+            groups[int(row[field])].append(row)
+        return {
+            str(key): _summarize_audit_group(groups[key], bootstrap_samples=bootstrap_samples, seed=seed, detailed=detailed)
+            for key in sorted(groups)
+        }
 
     return {
         **({"paired": _paired_report(matched_all)} if paired else {}),
@@ -350,9 +328,9 @@ def evaluate_cleaning_audit(
         "audit_csv_sha256": compute_file_sha256(audit_path),
         "cleaning_manifest": str(manifest_path),
         "cleaning_manifest_sha256": compute_file_sha256(manifest_path),
-        **overall,
-        "per_rf_channel": per_rf_channel,
-        "per_class": per_class,
+        **_summarize_audit_group(matched_all, bootstrap_samples=bootstrap_samples, seed=seed),
+        "per_rf_channel": grouped("rf_channel", detailed=True),
+        "per_class": grouped("original_label", detailed=False),
     }
 
 

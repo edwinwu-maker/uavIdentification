@@ -18,7 +18,7 @@ from src.utils.files import list_files_by_suffix
 
 # 仅在超千级小文件目录才启用 spawn 进程池，避免 ~500 文件时被进程启动耗时反超（尤其 Windows）。
 _PARALLEL_SCAN_THRESHOLD = 1024
-_MAX_SCAN_WORKERS = 8
+_MAX_H5_WORKERS = 8
 # 聚类模型使用 512×512 输入，较大尺寸经 2×2 平均池化。
 _CLUSTERING_STFT_SHAPES = ((512, 512), (1024, 1024))
 
@@ -71,6 +71,18 @@ def _scan_h5_file(path: Path, feature: str, clustering: bool) -> tuple[Path, dic
     return path, settings, file_samples
 
 
+def _h5_worker_count(num_workers: int | None) -> int:
+    if num_workers is None:
+        return min(_MAX_H5_WORKERS, max(1, os.cpu_count() or 1))
+    return max(1, num_workers)
+
+
+def _file_chunks(items: list, target: int) -> list[list]:
+    """按目标任务数切分文件，保持原有顺序。"""
+    size = max(1, (len(items) + target - 1) // target)
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
 def _scan_h5_chunk(args: tuple[list[Path], str, bool]) -> list[tuple[Path, dict, list[H5Sample]]]:
     paths, feature, clustering = args
     return [_scan_h5_file(path, feature, clustering) for path in paths]
@@ -98,18 +110,9 @@ def build_h5_index(
     if not candidate_paths:
         return []
 
-    workers = (
-        min(_MAX_SCAN_WORKERS, max(1, os.cpu_count() or 1))
-        if num_workers is None
-        else max(1, num_workers)
-    )
+    workers = _h5_worker_count(num_workers)
     if workers > 1 and len(candidate_paths) >= _PARALLEL_SCAN_THRESHOLD:
-        chunk_count = min(len(candidate_paths), workers * 4)
-        chunk_size = (len(candidate_paths) + chunk_count - 1) // chunk_count
-        chunks = [
-            (candidate_paths[i : i + chunk_size], feature, clustering)
-            for i in range(0, len(candidate_paths), chunk_size)
-        ]
+        chunks = [(paths, feature, clustering) for paths in _file_chunks(candidate_paths, workers * 4)]
         # 使用 spawn 避免与已导入的 HDF5/CUDA 状态发生 fork 冲突（兼容 Linux/Windows）。
         ctx = mp.get_context("spawn")
         with ProcessPoolExecutor(max_workers=min(workers, len(chunks)), mp_context=ctx) as pool:

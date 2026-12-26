@@ -32,6 +32,13 @@ def _lookup(rows):
     return lookup
 
 
+def _match_identity(row, lookup, context):
+    index = int(row["sample_index"])
+    if index not in lookup or _identity(row) != _identity(lookup[index]):
+        raise ValueError(f"DeepCluster {context} identity mismatch for sample_index={index}")
+    return lookup[index]
+
+
 def _coordinates(rows):
     coords = np.asarray([(float(row["tsne_x"]), float(row["tsne_y"])) for row in rows])
     if not len(rows) or not np.isfinite(coords).all():
@@ -39,8 +46,7 @@ def _coordinates(rows):
     return coords
 
 
-def _plot(path, rows, key, title, total_count):
-    coords = _coordinates(rows)
+def _plot(path, rows, coords, key, title, total_count):
     lower, upper = coords.min(axis=0), coords.max(axis=0)
     padding = np.maximum((upper - lower) * 0.05, 1.0)
     values = np.array([str(row[key]) if key == "decision" else int(row[key]) for row in rows])
@@ -93,7 +99,7 @@ def write_deepcluster_tsne(work_dir, features, assignment_rows, *, seed=42):
     # 单样本与常量特征没有邻域结构，跳过 t-SNE 以避免 PCA/困惑度异常。
     coords = np.zeros((len(indices), 2)) if degenerate else TSNE(**parameters).fit_transform(selected)
     rows = [{**assignment_rows[idx], "tsne_x": float(x), "tsne_y": float(y)} for idx, (x, y) in zip(indices, coords)]
-    _coordinates(rows)
+    coords = _coordinates(rows)
 
     work_dir = Path(work_dir)
     csv_name = "deepcluster_tsne.csv"
@@ -102,7 +108,7 @@ def write_deepcluster_tsne(work_dir, features, assignment_rows, *, seed=42):
     for key, suffix, title in (("cluster_id", "clusters", "DeepCluster clusters"),
                                ("original_label", "original_labels", "Original UAV classes")):
         name = f"deepcluster_tsne_{suffix}.png"
-        _plot(work_dir / name, rows, key, title, len(assignment_rows))
+        _plot(work_dir / name, rows, coords, key, title, len(assignment_rows))
         files.append(name)
     return {
         "total_sample_count": len(assignment_rows),
@@ -126,12 +132,9 @@ def read_deepcluster_tsne(work_dir, assignment_rows):
         raise ValueError("Missing DeepCluster t-SNE identity or coordinate columns")
     lookup = _lookup(assignment_rows)
     _lookup(rows)
-    _coordinates(rows)
-    for row in rows:
-        index = int(row["sample_index"])
-        if index not in lookup or _identity(row) != _identity(lookup[index]):
-            raise ValueError(f"DeepCluster t-SNE identity mismatch for sample_index={index}")
-        row["tsne_x"], row["tsne_y"] = float(row["tsne_x"]), float(row["tsne_y"])
+    for row, (x, y) in zip(rows, _coordinates(rows)):
+        _match_identity(row, lookup, "t-SNE")
+        row["tsne_x"], row["tsne_y"] = float(x), float(y)
     return rows
 
 
@@ -143,10 +146,7 @@ def write_deepcluster_decision_plot(output_dir, coordinate_rows, decision_rows):
     for row in coordinate_rows:
         if int(row["original_label"]) == 0:
             continue
-        index = int(row["sample_index"])
-        if index not in lookup or _identity(row) != _identity(lookup[index]):
-            raise ValueError(f"DeepCluster decision identity mismatch for sample_index={index}")
-        decision = lookup[index]["decision"]
+        decision = _match_identity(row, lookup, "decision")["decision"]
         if decision not in DECISIONS:
             raise ValueError(f"Invalid DeepCluster decision: {decision}")
         rows.append({**row, "decision": decision})
@@ -154,7 +154,7 @@ def write_deepcluster_decision_plot(output_dir, coordinate_rows, decision_rows):
     output_dir = Path(output_dir)
     csv_name, png_name = "deepcluster_tsne_decisions.csv", "deepcluster_tsne_decisions.png"
     write_csv(output_dir / csv_name, rows, list(rows[0]))
-    _plot(output_dir / png_name, rows, "decision", "DeepCluster cleaning decisions", len(lookup))
+    _plot(output_dir / png_name, rows, coords, "decision", "DeepCluster cleaning decisions", len(lookup))
     return {
         "total_sample_count": len(lookup),
         "plotted_sample_count": len(rows),

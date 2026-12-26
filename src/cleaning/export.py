@@ -15,11 +15,10 @@ from src.cleaning.manifest import (
     parse_review_boolean,
 )
 from src.cleaning.pairs import select_pairs
-from src.cleaning.review import hash_json_payload, source_identity_to_key, validate_sample_review_row
+from src.cleaning.review import hash_json_payload, iter_file_sha256, source_identity_to_key, validate_sample_review_row
 from src.data.h5_index import research_h5_files
 from src.data.h5_schema import read_h5_metadata
 from src.data.labels import RESEARCH_LABELS, parse_label
-from src.utils.files import compute_file_sha256
 
 IDENTITY_FIELDS = (*SOURCE_IDENTITY_FIELDS, "cluster_id")
 MANIFEST_CORE_FIELDS = (
@@ -161,9 +160,11 @@ def _validate_run_training_report(
     ]
     if expected_samples != actual_samples:
         raise ValueError(f"Assignments do not match training sample identities: {run_name}")
+    missing = [source_root / name for name in expected_files if name not in sha256_cache]
+    digests = iter_file_sha256(missing)
     for filename, expected_hash in expected_files.items():
         if filename not in sha256_cache:
-            sha256_cache[filename] = compute_file_sha256(source_root / filename)
+            sha256_cache[filename] = next(digests)
         if sha256_cache[filename] != expected_hash:
             raise ValueError(f"Source H5 content changed since training: {filename}")
 
@@ -174,52 +175,54 @@ def summarize_deepcluster_manifest(
     excluded_files: list[str],
 ) -> dict[str, object]:
     """按总体、类别、源文件、RF 通道和距离编码汇总清洗处置统计。"""
-    sorted_decisions = sorted(DECISIONS.union(row["decision"] for row in manifest))
-    per_class = {}
-    for label in sorted({int(row["original_label"]) for row in manifest}):
-        rows = [row for row in manifest if int(row["original_label"]) == label]
-        per_class[str(label)] = {
-            "sample_counts": dict(Counter(row["decision"] for row in rows)),
-            "source_file_counts": {
-                action: len({row["source_file"] for row in rows if row["decision"] == action})
-                for action in sorted_decisions
-            },
-            "source_file_count": len({row["source_file"] for row in rows}),
-        }
-    grouped: dict[str, defaultdict[str, Counter]] = {
-        "per_source_file": defaultdict(Counter),
-        "per_rf_channel": defaultdict(Counter),
-        "per_distance": defaultdict(Counter),
-    }
-    for path in source_paths:
-        grouped["per_source_file"][path.name] = Counter()
+    totals = Counter()
+    class_counts = defaultdict(Counter)
+    class_files = defaultdict(lambda: defaultdict(set))
+    by_file = defaultdict(Counter, {path.name: Counter() for path in source_paths})
+    by_channel, by_distance = defaultdict(Counter), defaultdict(Counter)
     for row in manifest:
-        # 只解析明确、唯一的距离编码；缺失或有歧义的文件归入 unknown。
-        distances = [part for part in Path(str(row["source_file"])).stem.split("_") if part in ("D00", "D01", "D10")]
-        distance = distances[0] if len(distances) == 1 else "unknown"
-        for name, key in (
-            ("per_source_file", str(row["source_file"])),
-            ("per_rf_channel", str(row["rf_channel"])),
-            ("per_distance", distance),
-        ):
-            grouped[name][key][row["decision"]] += 1
-    breakdowns = {
-        name: {
-            key: {
-                "sample_count": sum(counts.values()),
-                "decision_counts": {action: counts[action] for action in sorted_decisions},
-                "keep_rate": counts["keep"] / sum(counts.values()) if counts else None,
-            }
-            for key, counts in sorted(groups.items())
+        label, filename, action = int(row["original_label"]), row["source_file"], row["decision"]
+        totals[action] += 1
+        class_counts[label][action] += 1
+        class_files[label][action].add(filename)
+        by_file[str(filename)][action] += 1
+        by_channel[str(row["rf_channel"])][action] += 1
+
+    # 直接按文件汇总距离，缺失或有歧义的编码归入 unknown。
+    for filename, counts in by_file.items():
+        if counts:
+            codes = [part for part in Path(filename).stem.split("_") if part in ("D00", "D01", "D10")]
+            by_distance[codes[0] if len(codes) == 1 else "unknown"].update(counts)
+
+    actions = sorted(DECISIONS.union(totals))
+    per_class = {}
+    for label, counts in sorted(class_counts.items()):
+        files = class_files[label]
+        per_class[str(label)] = {
+            "sample_counts": dict(counts),
+            "source_file_counts": {action: len(files.get(action, ())) for action in actions},
+            "source_file_count": len(set().union(*files.values())),
         }
-        for name, groups in grouped.items()
-    }
+
+    def breakdown(groups):
+        result = {}
+        for key, counts in sorted(groups.items()):
+            count = sum(counts.values())
+            result[key] = {
+                "sample_count": count,
+                "decision_counts": {action: counts[action] for action in actions},
+                "keep_rate": counts["keep"] / count if count else None,
+            }
+        return result
+
     return {
-        "decision_counts": dict(Counter(row["decision"] for row in manifest)),
+        "decision_counts": dict(totals),
         "source_file_count": len(source_paths),
         "excluded_source_files": excluded_files,
         "per_class": per_class,
-        **breakdowns,
+        "per_source_file": breakdown(by_file),
+        "per_rf_channel": breakdown(by_channel),
+        "per_distance": breakdown(by_distance),
     }
 
 
@@ -330,11 +333,11 @@ def _validate_source_rows(
                         "decision_reason": reason,
                     })
                 continue
-            indices = [int(row["source_row_idx"]) for row in rows]
-            if len(indices) != count or set(indices) != set(range(count)):
+            # 校验时直接排成清单所需的源行顺序，不再另建行号集合。
+            rows.sort(key=lambda row: int(row["source_row_idx"]))
+            if len(rows) != count or any(int(row["source_row_idx"]) != i for i, row in enumerate(rows)):
                 raise ValueError(f"Assignments must cover every UAV source row once: {path.name}")
-            for row in rows:
-                idx = int(row["source_row_idx"])
+            for idx, row in enumerate(rows):
                 for field, arr in (("original_label", labels_arr), ("rf_channel", rf_channels), ("source_sample_idx", sample_indices)):
                     if int(row[field]) != int(arr[idx]):
                         raise ValueError(f"Source identity mismatch: {path.name}, row={idx}, field={field}")
@@ -346,22 +349,19 @@ def _assemble_manifest(
     by_file: Mapping[str, list[dict[str, object]]],
     sample_length: int | None,
     pair_review: str | Path | None,
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], dict | None]:
     """按源文件和行号排列，应用双路择优，再按核心列和首次出现的扩展列写入。"""
-    raw_manifest = [
-        row
-        for path in source_paths
-        for row in sorted(by_file[path.name], key=lambda item: int(item["source_row_idx"]))
-    ]
+    raw_manifest = [row for path in source_paths for row in by_file[path.name]]
+    conflicts = None
     if sample_length is not None:
         for row in raw_manifest:
             row["sample_length"] = sample_length
-        select_pairs(raw_manifest, pair_review)
+        conflicts = select_pairs(raw_manifest, pair_review)
     elif pair_review is not None:
         raise ValueError("--pair-review requires independent candidates")
     extra_fields = [f for f in dict.fromkeys(k for row in raw_manifest for k in row) if f not in MANIFEST_CORE_FIELDS]
     fields = [*MANIFEST_CORE_FIELDS, *extra_fields]
-    return [{field: row.get(field, "") for field in fields} for row in raw_manifest]
+    return [{field: row.get(field, "") for field in fields} for row in raw_manifest], conflicts
 
 
 def build_reviewed_deepcluster_manifest(
@@ -370,8 +370,9 @@ def build_reviewed_deepcluster_manifest(
     work_dir_runs: Sequence[Mapping[str, object]],
     pair_review: str | Path | None = None,
     passthrough_labels: Iterable[int] | None = None,
+    pair_conflicts: dict | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
-    """校验多运行目录审核结果与源 H5 元数据，生成轻量清洗清单与统计（不复制 STFT 数据）。"""
+    """校验并生成清洗清单与统计。传入空字典可接收已校验的双路冲突，用于生成复核表。"""
     if not work_dir_runs:
         raise ValueError("work_dir_runs must not be empty")
 
@@ -402,7 +403,10 @@ def build_reviewed_deepcluster_manifest(
             excluded_files.append(path.name)
 
     sample_length = _validate_source_rows(source_paths, by_file, passthrough, excluded_files)
-    manifest = _assemble_manifest(source_paths, by_file, sample_length, pair_review)
+    manifest, conflicts = _assemble_manifest(source_paths, by_file, sample_length, pair_review)
+    if pair_conflicts is not None:
+        pair_conflicts.clear()
+        pair_conflicts.update(conflicts or {})
     return manifest, {
         **summarize_deepcluster_manifest(manifest, source_paths, excluded_files),
         "passthrough_labels": sorted(passthrough),

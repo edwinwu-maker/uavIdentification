@@ -1,9 +1,9 @@
 """Generate clean FFT spectrum PNGs directly from raw DroneRFa IQ files (always RF0 and RF1).
 
 Usage:
-  ~/Desktop/venv/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa
-  ~/Desktop/venv/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --paired
-  ~/Desktop/venv/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --device mps
+  ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa
+  ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --paired
+  ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --device mps
 """
 
 from __future__ import annotations
@@ -53,30 +53,16 @@ class FftExportConfig:
     paired: bool = False
 
     def __post_init__(self) -> None:
-        if self.sample_length <= 0:
-            raise ValueError(f"sample_length must be positive, got {self.sample_length}")
-        if self.sample_rate <= 0:
-            raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
-        if self.plot_bins <= 0:
-            raise ValueError(f"plot_bins must be positive, got {self.plot_bins}")
+        _validate_fft_params(self.sample_length, self.sample_rate, self.plot_bins)
 
 
-@dataclass(frozen=True)
-class _MatMetadata:
-    """由原始 MAT 文件名解析得到的标识信息。"""
-
-    filename: str
-    signal_code: str
-    label: int
-
-
-def _parse_mat_metadata(mat_path: str) -> _MatMetadata:
-    filename = os.path.basename(mat_path)
-    return _MatMetadata(
-        filename=filename,
-        signal_code=signal_code_from_filename(filename) or "background",
-        label=parse_label(filename),
-    )
+def _validate_fft_params(sample_length: int, sample_rate: float, plot_bins: int) -> None:
+    if sample_length <= 0:
+        raise ValueError(f"sample_length must be positive, got {sample_length}")
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    if plot_bins <= 0:
+        raise ValueError(f"plot_bins must be positive, got {plot_bins}")
 
 
 def build_fft_freq_axis(
@@ -86,13 +72,7 @@ def build_fft_freq_axis(
     plot_bins: int = DEFAULT_PLOT_BINS,
 ) -> np.ndarray:
     """按 fftshift(fftfreq) 线性规律构建绘图频率轴（MHz），避免为 10M 点分配整段频率数组。"""
-    if sample_length <= 0:
-        raise ValueError(f"sample_length must be positive, got {sample_length}")
-    if sample_rate <= 0:
-        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
-    if plot_bins <= 0:
-        raise ValueError(f"plot_bins must be positive, got {plot_bins}")
-
+    _validate_fft_params(sample_length, sample_rate, plot_bins)
     freq_step_mhz = (sample_rate / sample_length) / 1e6
     zero_idx = sample_length // 2
 
@@ -178,53 +158,36 @@ def _read_channel_magnitude_db(
     return compute_fft_magnitude_db(iq_tensor, plot_bins=config.plot_bins)
 
 
-def _export_single_channel_pngs(
-    src: h5py.File,
-    meta: _MatMetadata,
-    save_root: Path,
-    freqs_mhz: np.ndarray,
-    config: FftExportConfig,
-    plotter: FftSpectrumPlotter,
+def _export_mat(
+    mat_path: str, save_root: Path, config: FftExportConfig, plotter: FftSpectrumPlotter, freqs_mhz: np.ndarray,
 ) -> int:
-    total_pngs = 0
-    for rf_channel in RF_CHANNELS:
-        num_samples = count_iq_samples(src, rf_channel=rf_channel, sample_length=config.sample_length)
-        total_pngs += num_samples
-        for sample_idx in tqdm(range(num_samples), total=num_samples, desc=f"  {meta.filename} RF{rf_channel}", leave=False):
-            mag_db = _read_channel_magnitude_db(src, rf_channel, sample_idx, config)
-            save_path = build_raw_sample_png_path(
-                save_root, filename=meta.filename, sample_idx=sample_idx, rf_channel=rf_channel,
-            )
-            title = (
-                f"{meta.signal_code} / RF{rf_channel} FFT — Sample {sample_idx} — Clean "
-                f"(label={meta.label}, N={config.sample_length})"
-            )
-            plotter.save(freqs_mhz, mag_db, save_path, title=title)
-            logger.debug("Saved sample %d to %s", sample_idx, save_path)
-    return total_pngs
-
-
-def _export_paired_pngs(
-    src: h5py.File,
-    meta: _MatMetadata,
-    save_root: Path,
-    freqs_mhz: np.ndarray,
-    config: FftExportConfig,
-    plotter: FftSpectrumPlotter,
-) -> int:
-    num_samples = count_paired_iq_samples(src, sample_length=config.sample_length)
-    for sample_idx in tqdm(range(num_samples), total=num_samples, desc=f"  {meta.filename} RF0/RF1", leave=False):
-        mags = tuple(_read_channel_magnitude_db(src, rf_channel, sample_idx, config) for rf_channel in RF_CHANNELS)
-        save_path = build_raw_sample_png_path(
-            save_root, filename=meta.filename, sample_idx=sample_idx, rf_channel=RF_CHANNELS,
-        )
-        title = (
-            f"{meta.signal_code} / RF0 vs RF1 FFT — Sample {sample_idx} — Clean "
-            f"(label={meta.label}, N={config.sample_length})"
-        )
-        plotter.save(freqs_mhz, mags, save_path, title=title)
-        logger.debug("Saved paired sample %d to %s", sample_idx, save_path)
-    return num_samples
+    filename = os.path.basename(mat_path)
+    signal_code = signal_code_from_filename(filename) or "background"
+    label = parse_label(filename)
+    logger.info("Processing: %s (%s -> %s, paired=%s)", filename, signal_code, RF_CHANNELS, config.paired)
+    total = 0
+    with h5py.File(mat_path, "r") as src:
+        # 双路图校验两路原始长度，单路图则各自按完整切片数导出。
+        channels = (RF_CHANNELS,) if config.paired else RF_CHANNELS
+        for channel in channels:
+            if isinstance(channel, tuple):
+                count = count_paired_iq_samples(src, sample_length=config.sample_length)
+                name, desc = "RF0 vs RF1", "RF0/RF1"
+            else:
+                count = count_iq_samples(src, rf_channel=channel, sample_length=config.sample_length)
+                name = desc = f"RF{channel}"
+            for idx in tqdm(range(count), desc=f"  {filename} {desc}", leave=False):
+                if isinstance(channel, tuple):
+                    mags = tuple(_read_channel_magnitude_db(src, ch, idx, config) for ch in channel)
+                else:
+                    mags = _read_channel_magnitude_db(src, channel, idx, config)
+                path = build_raw_sample_png_path(save_root, filename=filename, sample_idx=idx, rf_channel=channel)
+                title = f"{signal_code} / {name} FFT — Sample {idx} — Clean (label={label}, N={config.sample_length})"
+                plotter.save(freqs_mhz, mags, path, title=title)
+                logger.debug("Saved %ssample %d to %s", "paired " if config.paired else "", idx, path)
+            total += count
+    logger.info("Done: %s -> %d PNGs", filename, total)
+    return total
 
 
 def process_one_mat(
@@ -240,36 +203,15 @@ def process_one_mat(
     freqs_mhz: np.ndarray | None = None,
 ) -> int:
     """读取一个原始 MAT 文件，固定导出 RF0/RF1 的 clean IQ FFT PNG（单通道或双通道对比），返回导图数。"""
-    config = FftExportConfig(
-        sample_length=sample_length,
-        sample_rate=sample_rate,
-        plot_bins=plot_bins,
-        device=device,
-        paired=paired,
-    )
-    if plotter is not None and plotter.dual != config.paired:
-        raise ValueError(f"plotter.dual ({plotter.dual}) does not match paired ({config.paired})")
-
-    meta = _parse_mat_metadata(mat_path)
-    active_freqs = (
-        freqs_mhz
-        if freqs_mhz is not None
-        else build_fft_freq_axis(config.sample_length, sample_rate=config.sample_rate, plot_bins=config.plot_bins)
-    )
-
-    logger.info("Processing: %s (%s -> %s, paired=%s)", meta.filename, meta.signal_code, RF_CHANNELS, config.paired)
-    # 仅在未传入外部 plotter 时自行创建并关闭，保持单独调用向后兼容。
-    plotter_ctx = (
-        nullcontext(plotter)
-        if plotter is not None
-        else FftSpectrumPlotter(sample_rate=config.sample_rate, dual=config.paired)
-    )
-    with h5py.File(mat_path, "r") as src, plotter_ctx as active_plotter:
-        export_fn = _export_paired_pngs if config.paired else _export_single_channel_pngs
-        total_pngs = export_fn(src, meta, save_root, active_freqs, config, active_plotter)
-
-    logger.info("Done: %s -> %d PNGs", meta.filename, total_pngs)
-    return total_pngs
+    config = FftExportConfig(sample_length, sample_rate, plot_bins, device, paired)
+    if plotter is not None and plotter.dual != paired:
+        raise ValueError(f"plotter.dual ({plotter.dual}) does not match paired ({paired})")
+    if freqs_mhz is None:
+        freqs_mhz = build_fft_freq_axis(sample_length, sample_rate=sample_rate, plot_bins=plot_bins)
+    # 仅关闭本次调用创建的画布。
+    context = nullcontext(plotter) if plotter is not None else FftSpectrumPlotter(sample_rate=sample_rate, dual=paired)
+    with context as active:
+        return _export_mat(mat_path, save_root, config, active, freqs_mhz)
 
 
 def _resolve_save_root(data_dir: str, save_root: str | None, *, paired: bool) -> Path:
@@ -336,17 +278,7 @@ def main(argv: list[str] | None = None) -> None:
     total_pngs = 0
     with FftSpectrumPlotter(sample_rate=config.sample_rate, dual=config.paired) as plotter:
         for filename in tqdm(mat_files, desc="Processing .mat files"):
-            total_pngs += process_one_mat(
-                os.path.join(data_dir, filename),
-                save_root,
-                sample_length=config.sample_length,
-                sample_rate=config.sample_rate,
-                plot_bins=config.plot_bins,
-                device=config.device,
-                paired=config.paired,
-                plotter=plotter,
-                freqs_mhz=freqs_mhz,
-            )
+            total_pngs += _export_mat(os.path.join(data_dir, filename), save_root, config, plotter, freqs_mhz)
     logger.info("All done. %d files, %d PNGs", len(mat_files), total_pngs)
 
 

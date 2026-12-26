@@ -197,6 +197,16 @@ class _SubbandMILHead(nn.Module):
         return torch.cat((bands.amax(dim=-1), bands.mean(dim=-1), coarse), dim=1)
 
 
+def _validate_mod_tau(mod_tau: float) -> None:
+    if not math.isfinite(mod_tau) or mod_tau <= 0:
+        raise ValueError("mod_tau must be finite and positive")
+
+
+def _validate_nonnegative(name: str, value: float) -> None:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be finite and non-negative")
+
+
 class StftCNN(nn.Module):
     """D2_D3 v1：单通道 STFT 主干与时间调制谱逐子带融合。"""
 
@@ -209,14 +219,11 @@ class StftCNN(nn.Module):
         use_modulation: bool = True,
     ) -> None:
         super().__init__()
-        if not math.isfinite(mod_tau) or mod_tau <= 0:
-            raise ValueError("mod_tau must be finite and positive")
-        if not math.isfinite(periodicity_alpha) or periodicity_alpha < 0:
-            raise ValueError("periodicity_alpha must be finite and non-negative")
+        _validate_mod_tau(mod_tau)
+        _validate_nonnegative("periodicity_alpha", periodicity_alpha)
         if periodicity_target not in ("fused", "modulation"):
             raise ValueError("periodicity_target must be fused or modulation")
-        if not math.isfinite(mod_embedding_beta) or mod_embedding_beta < 0:
-            raise ValueError("mod_embedding_beta must be finite and non-negative")
+        _validate_nonnegative("mod_embedding_beta", mod_embedding_beta)
         if not use_modulation and (mod_embedding_beta or periodicity_alpha):
             raise ValueError("Disabling modulation requires zero beta and periodicity alpha")
         self.use_modulation = use_modulation

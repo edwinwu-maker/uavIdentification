@@ -18,12 +18,10 @@ import signal
 import sys
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from multiprocessing import get_context
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import h5py
 import numpy as np
@@ -35,7 +33,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from src.cleaning.manifest import CleaningManifest, load_cleaning_manifest, validate_separate_dirs
 from src.data.drone_rfa_io import DEFAULT_SAMPLE_RATE, count_paired_iq_samples, read_iq_component
 from src.data.labels import UAV_LABELS
-from src.utils.files import write_csv, write_json
+from src.utils.files import temporary_output, write_csv, write_json
 from src.utils.paths import default_raw_data_dir
 
 
@@ -185,18 +183,6 @@ def validate_existing(path: Path, item: VideoFile) -> None:
             dataset = h5.get(key)
             if dataset is None or dataset.dtype != values.dtype or not np.array_equal(dataset[:], values):
                 raise ValueError(f"Unexpected {key} metadata: {path}")
-
-
-@contextmanager
-def temporary_output(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
-        pending = Path(tmp.name)
-    try:
-        yield pending
-        pending.replace(path)
-    finally:
-        pending.unlink(missing_ok=True)
 
 
 def export_one(item: VideoFile, path: Path) -> None:

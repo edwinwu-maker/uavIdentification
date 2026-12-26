@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 import time
 from pathlib import Path
@@ -21,6 +20,7 @@ import torch
 from src.cleaning.artifacts import check_work_dir, execution_info, save_training_results
 from src.cleaning.clustering import (
     DeepClusterResult,
+    _validate_noise_std,
     resolve_sampling_alpha,
     train_deepcluster,
     validate_training_schedule,
@@ -31,6 +31,7 @@ from src.cleaning.training_runtime import configure_determinism, training_clock
 from src.data.h5_index import H5Sample
 from src.data.labels import UAV_LABELS
 from src.models import StftCNN
+from src.models.networks import _validate_mod_tau, _validate_nonnegative
 from src.utils.device import default_device, set_random_seed, setup_device
 from src.utils.logger import log_current_command, logger
 
@@ -88,16 +89,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _training_schedule(args: argparse.Namespace) -> dict[str, int | float]:
-    return {
-        "batch_size": args.batch_size,
-        "encode_batch_size": args.encode_batch_size,
-        "epochs": args.epochs,
-        "inner_epochs": args.inner_epochs,
-        "n_clusters": args.n_clusters,
-        "learning_rate": args.learning_rate,
-        "head_lr_scale": args.head_lr_scale,
-        "cosine_scale": args.cosine_scale,
-    }
+    names = (
+        "batch_size", "encode_batch_size", "epochs", "inner_epochs",
+        "n_clusters", "learning_rate", "head_lr_scale", "cosine_scale",
+    )
+    return {name: getattr(args, name) for name in names}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -114,14 +110,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("specify --rf-channels exactly once")
     if not set(args.labels).issubset(UAV_LABELS):
         parser.error("--labels must be original UAV labels within 1..16")
-    if not math.isfinite(args.mod_tau) or args.mod_tau <= 0:
-        parser.error("--mod-tau must be finite and positive")
-    if not math.isfinite(args.periodicity_alpha) or args.periodicity_alpha < 0:
-        parser.error("--periodicity-alpha must be finite and non-negative")
-    if not math.isfinite(args.augment_noise_std) or args.augment_noise_std < 0:
-        parser.error("--augment-noise-std must be finite and non-negative")
-    if not math.isfinite(args.mod_embedding_beta) or args.mod_embedding_beta < 0:
-        parser.error("--mod-embedding-beta must be finite and non-negative")
+    try:
+        _validate_mod_tau(args.mod_tau)
+        _validate_nonnegative("periodicity_alpha", args.periodicity_alpha)
+        _validate_noise_std(args.augment_noise_std)
+        _validate_nonnegative("mod_embedding_beta", args.mod_embedding_beta)
+    except ValueError as exc:
+        parser.error("--" + str(exc).replace("_", "-"))
     if args.work_dir is None:
         args.work_dir = f"outputs/D2_D3_rf{args.rf_channels[0]}"
     return args

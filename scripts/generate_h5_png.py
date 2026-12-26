@@ -1,12 +1,12 @@
 """从预计算 STFT 或 SCF/FAM .h5 文件批量导出单通道或双通道对比 PNG 图像。
 
 Usage:
-  python scripts/generate_h5_png.py --feature stft --h5-dir .../DroneRFa_stft_16class_independent_h5
-  python scripts/generate_h5_png.py --feature stft --paired --h5-dir .../DroneRFa_stft_16class_independent_h5
-  python scripts/generate_h5_png.py --feature scf --paired --h5-dir .../DroneRFa_scf_16class_independent_h5
-  python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
-  python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
-  python scripts/generate_h5_png.py --feature scf --h5-dir ... --save-root outputs/figures/scf_png
+  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature stft --h5-dir .../DroneRFa_stft_16class_independent_h5
+  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature stft --paired --h5-dir .../DroneRFa_stft_16class_independent_h5
+  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature scf --paired --h5-dir .../DroneRFa_scf_16class_independent_h5
+  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
+  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
+  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature scf --h5-dir ... --save-root outputs/figures/scf_png
 """
 
 from __future__ import annotations
@@ -50,35 +50,23 @@ def _make_plotter(
 ):
     """按 (feature, dual, 坐标轴签名) 复用或创建 Plotter，确保不同坐标轴不混用底图。"""
     if feature == "stft":
-        n_fft, hop_length, source_time_bins, freq_bins, time_bins = _stft_axis_params(h5f)
-        key = (feature, dual, n_fft, hop_length, source_time_bins, freq_bins, time_bins)
-        if plotter_cache is not None and key in plotter_cache:
-            return plotter_cache[key]
-        freqs, times = stft_plot_axes(
-            sample_rate=DEFAULT_SAMPLE_RATE,
-            n_fft=n_fft,
-            hop_length=hop_length,
-            source_time_bins=source_time_bins,
-            output_freq_bins=freq_bins,
-            output_time_bins=time_bins,
-        )
-        plotter = StftSamplePlotter(freqs, times, dual=dual)
+        params = _stft_axis_params(h5f)
+        key = (feature, dual, *params)
     else:
-        f_axis = np.asarray(h5f["f_axis"][:])
-        alpha_axis = np.asarray(h5f["alpha_axis"][:])
-        key = (
-            feature,
-            dual,
-            f_axis.dtype.str,
-            f_axis.shape,
-            f_axis.tobytes(),
-            alpha_axis.dtype.str,
-            alpha_axis.shape,
-            alpha_axis.tobytes(),
+        freq, alpha = h5f["f_axis"][:], h5f["alpha_axis"][:]
+        key = (feature, dual, freq.dtype.str, freq.shape, freq.tobytes(), alpha.dtype.str, alpha.shape, alpha.tobytes())
+
+    if plotter_cache is not None and key in plotter_cache:
+        return plotter_cache[key]
+    if feature == "stft":
+        n_fft, hop, source_bins, freq_bins, time_bins = params
+        axes = stft_plot_axes(
+            sample_rate=DEFAULT_SAMPLE_RATE, n_fft=n_fft, hop_length=hop, source_time_bins=source_bins,
+            output_freq_bins=freq_bins, output_time_bins=time_bins,
         )
-        if plotter_cache is not None and key in plotter_cache:
-            return plotter_cache[key]
-        plotter = ScfSamplePlotter(f_axis, alpha_axis, dual=dual)
+        plotter = StftSamplePlotter(*axes, dual=dual)
+    else:
+        plotter = ScfSamplePlotter(freq, alpha, dual=dual)
 
     if plotter_cache is not None:
         plotter_cache[key] = plotter
@@ -103,12 +91,8 @@ def process_one_h5(
         if paired and (meta.rf_mode != "independent" or "cleaning_manifest_sha256" in h5f.attrs):
             raise ValueError(f"--paired requires uncleaned independent H5 files: {h5_path}")
         if save_root is None:
-            if paired:
-                folder = f"{feature}_paired_png"
-            elif meta.rf_mode == "independent":
-                folder = f"{feature}_independent_png"
-            else:
-                folder = f"{feature}_png"
+            suffix = "_paired" if paired else "_independent" if meta.rf_mode == "independent" else ""
+            folder = f"{feature}{suffix}_png"
             save_root = str(Path(h5_path).parent.parent / folder)
         logger.info("Processing: %s | Output: %s", h5_name, save_root)
         data_ds, labels, rf_channels = h5f[feature], meta.labels, meta.rf_channels
@@ -121,35 +105,25 @@ def process_one_h5(
                 pairs: dict[int, dict[int, int]] = {}
                 for row_idx, (ch, src_idx) in enumerate(zip(rf_channels, meta.source_indices)):
                     pairs.setdefault(int(src_idx), {})[int(ch)] = row_idx
-                for sample_idx in tqdm.tqdm(sorted(pairs), total=len(pairs), desc=f"  {h5_name}"):
-                    row0, row1 = pairs[sample_idx][0], pairs[sample_idx][1]
-                    label = int(labels[row0])
-                    title = f"{feature.upper()} — Sample {sample_idx} (label={label})"
-                    save_path = build_sample_png_path(save_root, drone_code, stem, sample_idx, (0, 1))
-                    # 逐行读取放在 try 外，读取错误向外传播，仅绘图失败时继续。
-                    sample_slice = np.stack([data_ds[row0, 0], data_ds[row1, 0]])
-                    try:
-                        plotter.save(sample_slice, save_path, title=title)
-                    except Exception as exc:
-                        logger.error("Sample %d: %s", sample_idx, exc)
-            else:
-                num_samples = len(labels)
-                for i in tqdm.tqdm(range(num_samples), total=num_samples, desc=f"  {h5_name}"):
-                    label = int(labels[i])
+            items = sorted(pairs) if paired else range(len(labels))
+            for i in tqdm.tqdm(items, desc=f"  {h5_name}"):
+                # 读取错误向外传播，仅绘图失败时记录并继续。
+                if paired:
+                    sample_idx, channel = i, (0, 1)
+                    row0, row1 = pairs[i][0], pairs[i][1]
+                    prefix, label = f"{feature.upper()} —", int(labels[row0])
+                    sample = np.stack([data_ds[row0, 0], data_ds[row1, 0]])
+                else:
                     sample_idx = int(meta.source_indices[i]) if meta.rf_mode == "independent" else i
-                    rf_channel = int(rf_channels[i])
-                    title = (
-                        f"RF{rf_channel} — Sample {sample_idx} (label={label})"
-                        if feature == "stft"
-                        else f"RF{rf_channel} SCF - Sample {sample_idx} (label={label})"
-                    )
-                    save_path = build_sample_png_path(save_root, drone_code, stem, sample_idx, rf_channel)
-                    # 逐行读取放在 try 外，读取错误向外传播，仅绘图失败时继续。
-                    sample_slice = data_ds[i]
-                    try:
-                        plotter.save(sample_slice, save_path, title=title)
-                    except Exception as exc:
-                        logger.error("Sample %d: %s", sample_idx, exc)
+                    channel = int(rf_channels[i])
+                    prefix = f"RF{channel} —" if feature == "stft" else f"RF{channel} SCF -"
+                    label, sample = int(labels[i]), data_ds[i]
+                title = f"{prefix} Sample {sample_idx} (label={label})"
+                save_path = build_sample_png_path(save_root, drone_code, stem, sample_idx, channel)
+                try:
+                    plotter.save(sample, save_path, title=title)
+                except Exception as exc:
+                    logger.error("Sample %d: %s", sample_idx, exc)
     logger.info("Done: %s", h5_name)
 
 

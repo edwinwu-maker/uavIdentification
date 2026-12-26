@@ -27,9 +27,43 @@ DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_cleaning_baselin
 
 两路各有 7,815 条候选，按文件名和源样本号一一配对。固定 512×512 单通道 STFT、D2_D3 v1、训练 seed 43、30 轮、每轮 3 个内循环。两路均使用调制分支，STFT 时间 Top-K=4，周期增强作用于调制分支，α=1，τ=0.15。下列路径相对仓库根目录，`outputs/` 是本机产物，未随 Git 提交。
 
+## 混合簇逐审与可选误删保护
+
+先填写工作目录的 `cluster_review.csv`，将混合簇标为 `mixed=true` 并隔离。以下以 CH0 为例，`run` 设为本次基线的实际目录，CH1 改用 `CH1_A1` 并单独建包。每次生成和合并都使用新的输出目录。
+
+```bash
+run=outputs/S2_A1_seed43_XXXXXXXX
+channel=CH0_S2
+session="$run/${channel}_mixed"
+python scripts/refine_deepcluster_probe.py prepare-mixed --work-dir "$run/$channel" \
+  --data-dir outputs/candidates --output-dir "$session"
+```
+
+有单独的簇级审核表时加 `--cluster-review <CSV>`。程序将混合簇中所有尚未逐条确认的样本放入审核包，包含未确认的拼图代表。普通隔离簇和已确认单样本保持原决定。只分发 `$session/candidate_review/public/`，打开其中的 `review.html`。可辨认的图传（含弱图传）选 `video`，非图传选 `other`，无法判断选 `uncertain`。导出 CSV 后合并。
+
+```bash
+python scripts/refine_deepcluster_probe.py apply --proposal-dir "$session" \
+  --candidate-review ~/Downloads/candidate_review.csv --write-work-dir
+```
+
+**默认到此结束。** 两轮 `apply` 均将标准审核表写到各自的 `applied/`。只有加 `--write-work-dir` 时才回写工作目录并保留首次 `*.pre_probe.bak`。只想检查结果时可省略该参数。导出清单需要含训练产物的完整工作目录。若 `proposal.json` 中 `candidate_count` 为 0，则没有审核页，执行 `apply` 时省略 `--candidate-review`。
+
+**可选的误删保护** 只针对已确认整簇剔除且没有单样本确认的记录。默认读取第一轮的 `applied/`，也可以通过 `--review-dir` 指定同一轮的合并结果。混合簇零候选时可直接使用首轮快照。两路探针阈值默认均为 0.5，任一命中即送审。分数不会自动改变去留。
+
+```bash
+python scripts/refine_deepcluster_probe.py fit-and-propose --session-dir "$session"
+# 打开 $session/proposal/candidate_review/public/review.html，将本轮导出文件另存为 drop.csv
+python scripts/refine_deepcluster_probe.py apply --proposal-dir "$session/proposal" \
+  --candidate-review ~/Downloads/drop.csv --write-work-dir
+```
+
+默认用本通道已确认的 `video` 和 `other` 拟合，排除 `uncertain`。缺少任一类时可补标后重新建包，或跳过保护。可用 `--probe-labels usable.csv` 替代默认标签，提供五项身份（`source_file,source_row_idx,original_label,rf_channel,source_sample_idx`）、`signal_class`（P1/P2 为正，N1/N2 为负，U 排除）及 `split`（train/test）。仅外部标签有 test 记录时报告测试指标。特征缓存在会话目录的 `band_features.npz`，全量分数和统计保存在保护目录的 `probe_scores.csv` 与 `proposal.json`。
+
+旧版 `prepare-probe`、独立训练标注页和旧会话已停用。请从标准审核表重新运行 `prepare-mixed`。不得将独立盲审标签用于开发审核或探针拟合。
+
 ## 审核完成条件
 
-1. 按各路确定的分配表覆盖全部非空簇。混合或证据不足的簇先隔离，按需逐样本复核。确认的 `video/other/uncertain` 分别对应保留、剔除、隔离，优先于簇决定。空白表示未审。
+1. 按各路确定的分配表覆盖全部非空簇。混合簇全量逐审，其他证据不足的簇保持隔离。确认的 `video/other/uncertain` 分别对应保留、剔除、隔离，优先于簇决定。空白表示未审。
 2. 核对源 H5、分配表及审核记录，确认冲突已处理。按 [双路候选清洗与人工择优](../readme.md#双路候选清洗与人工择优) 使用实际工作目录导出草稿。双路均保留时人工择优，无法判断则两路隔离。
 3. 固定审核结果后导出最终清单。独立盲审集仅用于评估，不回填开发审核。
 

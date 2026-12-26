@@ -99,13 +99,14 @@ def compute_scf(
             exclude_zero_alpha=exclude_zero_alpha,
             nyquist_guard_bins=nyquist_guard_bins,
         )
-        merged_fam_grid = segment_fam_grid.clone() if merged_fam_grid is None else merged_fam_grid + segment_fam_grid
+        merged_fam_grid = segment_fam_grid if merged_fam_grid is None else merged_fam_grid + segment_fam_grid
         segment_count += 1
 
     if segment_count == 0 or merged_fam_grid is None or f_axis is None or alpha_axis is None:
         raise ValueError("input signal is empty")
 
-    merged_fam_grid = merged_fam_grid / segment_count
+    if segment_count > 1:
+        merged_fam_grid = merged_fam_grid / segment_count
     # 压缩前记录有实际落点的像素，区分“空 bin”与“落到动态范围下限的有效 bin”。
     populated_mask = merged_fam_grid > 0.0
 

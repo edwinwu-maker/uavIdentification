@@ -180,12 +180,9 @@ def _frame_iq_signal(
     nfft: int,
     hop: int,
     *,
-    num_frames: Optional[int],
+    num_frames: int,
 ) -> torch.Tensor:
     """按 hop 对一维 IQ 信号分帧，返回 (P, nfft) 张量；不足部分补零。"""
-    if num_frames is None:
-        num_frames = resolve_fam_frame_count(x.numel(), nfft, hop)
-
     total_needed = (num_frames - 1) * hop + nfft
     if x.numel() < total_needed:
         pad = torch.zeros(total_needed - x.numel(), dtype=x.dtype, device=x.device)
@@ -205,12 +202,10 @@ def _channelization_tables(
     phase_rows: int,
     device: torch.device,
     real_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """只保留最近一组通道化常量，供推理和普通模式复用。"""
     w = _create_window(window, nfft, device=device, dtype=real_dtype)
     window_energy = torch.sum(torch.abs(w) ** 2)
-    freqs = torch.fft.fftfreq(nfft, d=1.0, device=device, dtype=real_dtype)
-    freqs = torch.fft.fftshift(freqs)
 
     # 补偿分帧引入的相位偏移，统一各帧的时间原点。
     # freqs = (arange(nfft) - nfft // 2) / nfft，先在 int64 下对 (frame * hop * freq_bin) mod nfft
@@ -226,7 +221,7 @@ def _channelization_tables(
     phase_bins = torch.remainder(frame_mod[:, None] * freq_bins[None, :], nfft)
     phase_angle = (-2.0 * torch.pi / nfft) * phase_bins.to(dtype=real_dtype)
     phase = torch.complex(torch.cos(phase_angle), torch.sin(phase_angle))
-    return w, window_energy, freqs, phase
+    return w, window_energy, phase
 
 
 def _channelize_iq_signal(
@@ -235,15 +230,15 @@ def _channelize_iq_signal(
     nfft: int,
     hop: int,
     window: str,
-    num_frames: Optional[int],
+    num_frames: int,
     real_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """对 IQ 分块加窗、FFT 并校正时移相位，返回通道化频谱、频率坐标和窗能量。"""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """对 IQ 分块加窗、FFT 并校正时移相位，返回通道化频谱和窗能量。"""
     blocks = _frame_iq_signal(x, nfft, hop, num_frames=num_frames)
     frame_count = blocks.shape[0]
     # 帧起点按 nfft 取模后周期重复；短输入只需周期的前几行。
     period = min(frame_count, nfft // math.gcd(nfft, hop))
-    w, window_energy, freqs, phase = _channelization_tables(
+    w, window_energy, phase = _channelization_tables(
         nfft, hop, window, period, x.device, real_dtype,
     )
     spectrum = torch.fft.fft(blocks * w[None, :], dim=1)
@@ -255,7 +250,7 @@ def _channelize_iq_signal(
     spectrum[:end].view(-1, period, nfft).mul_(phase)
     if tail:
         spectrum[end:].mul_(phase[:tail])
-    return spectrum, freqs, window_energy
+    return spectrum, window_energy
 
 
 @dataclass(frozen=True)
@@ -274,7 +269,6 @@ class _BetaBinSlice:
 class _DiagonalPlan:
     """单条需要执行 FFT 的对角线及其预归约切片计划。"""
 
-    d: int
     k_idx: np.ndarray
     l_idx: np.ndarray
     f_idx: np.ndarray
@@ -473,7 +467,6 @@ def _build_diagonal_plans(
 
             plans.append(
                 _DiagonalPlan(
-                    d=d,
                     k_idx=k_diag[valid].numpy(),
                     l_idx=l_diag[valid].numpy(),
                     f_idx=f_idx[valid].numpy(),
@@ -575,7 +568,7 @@ def _execution_plan(
     real_dtype: torch.dtype,
 ) -> list[_ExecutionBatch]:
     """仅缓存最近一套配置。索引用普通张量，允许推理预计算与常规调用交替复用。"""
-    # 保持原设备上的频点舍入方式，不将随通道化缓存替换的张量对象作为缓存键。
+    # 保持原设备上的频点舍入方式。
     freqs = torch.fft.fftfreq(nfft, device=device, dtype=real_dtype)
     plans = _build_diagonal_plans(
         nfft=nfft,
@@ -680,7 +673,7 @@ def compute_fam_grid(
     scf_magnitude_grid = torch.zeros(grid_size, device=resolved_device, dtype=real_dtype)
 
     x_tensor = x.to(device=resolved_device, dtype=dtype)
-    x_tilde, _, window_energy = _channelize_iq_signal(
+    x_tilde, window_energy = _channelize_iq_signal(
         x_tensor,
         nfft=nfft,
         hop=hop,

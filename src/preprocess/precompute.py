@@ -1,13 +1,11 @@
 """按文件筛选 IQ 样本并调度 STFT 或 SCF 计算。"""
 
 import os
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 import h5py
-import numpy as np
 import torch
 from tqdm import tqdm
 
@@ -30,7 +28,7 @@ from src.preprocess.stft import (
     DEFAULT_WIN_LENGTH,
     compute_stft,
 )
-from src.utils.files import get_filename_with_suffix
+from src.utils.files import get_filename_with_suffix, temporary_output
 from src.utils.logger import logger
 from src.utils.paths import default_h5_dir
 
@@ -48,38 +46,22 @@ def _filter_mat_files(
 
     allowed_labels = None if include_labels is None else {int(label) for label in include_labels}
     expected_keep_ids = cleaning_manifest.keep_file_ids(include_labels=allowed_labels)
-    available_ids = {Path(f).stem for f in mat_files}
-    missing_keep = sorted(expected_keep_ids - available_ids)
+    by_id = {Path(name).stem: name for name in mat_files}
+    missing_keep = sorted(expected_keep_ids.difference(by_id))
     if missing_keep:
         raise FileNotFoundError(
             f"Cleaning manifest references missing .mat files ({len(missing_keep)}): {missing_keep[:5]}"
         )
-    zero_keep_skipped = sum(
-        Path(f).stem in cleaning_manifest.manifest_file_ids and Path(f).stem not in expected_keep_ids
-        for f in mat_files
-    )
-    unlisted_skipped = sum(Path(f).stem not in cleaning_manifest.manifest_file_ids for f in mat_files)
-    mat_files = [f for f in mat_files if Path(f).stem in expected_keep_ids]
-    if not mat_files:
+    kept = [name for file_id, name in by_id.items() if file_id in expected_keep_ids]
+    if not kept:
         raise ValueError("No .mat files remain after cleaning manifest filtering")
+    unlisted_skipped = len(by_id.keys() - cleaning_manifest.manifest_file_ids)
+    zero_keep_skipped = len(mat_files) - len(kept) - unlisted_skipped
     logger.info(
         "Cleaning manifest filter (%s): %d files kept, %d zero-keep skipped, %d unlisted skipped",
-        cleaning_manifest.path.name, len(mat_files), zero_keep_skipped, unlisted_skipped,
+        cleaning_manifest.path.name, len(kept), zero_keep_skipped, unlisted_skipped,
     )
-    return mat_files
-
-
-@contextmanager
-def _atomic_h5_output(path):
-    # 同目录临时文件保证失败时不覆盖已有结果，Windows 下须先关闭再替换。
-    with NamedTemporaryFile(dir=os.path.dirname(path), suffix=".tmp", delete=False) as tmp:
-        temp_path = Path(tmp.name)
-    try:
-        with h5py.File(temp_path, "w") as output:
-            yield output
-        temp_path.replace(path)
-    finally:
-        temp_path.unlink(missing_ok=True)
+    return kept
 
 
 def process_one_mat(
@@ -92,7 +74,7 @@ def process_one_mat(
 ) -> tuple[str, int]:
     """转换单个 MAT 文件为 STFT 或 SCF/FAM H5，返回 (源文件名, 写入样本数)。"""
     mat_name = os.path.basename(mat_path)
-    out_path = os.path.join(output_dir, get_filename_with_suffix(mat_path, ".h5"))
+    out_path = Path(output_dir) / get_filename_with_suffix(mat_path, ".h5")
     label = parse_label(mat_name, include_all_classes=True)
     rf_channels = rf_channels_from_filename(mat_name, rf_mode=config.rf_mode)
     sample_length = config.sample_length
@@ -140,102 +122,84 @@ def process_one_mat(
                         f"Refusing to overwrite {out_path}: STFT shape={existing['stft'].shape[-2:]}, "
                         f"requested {requested}. Use a separate --output-dir."
                     )
-        with _atomic_h5_output(out_path) as h5f:
+        with temporary_output(out_path) as pending, h5py.File(pending, "w") as h5f:
             initialize_h5(h5f, config, num_samples, cleaning_manifest)
             with reader_pool(config) if readers is None else nullcontext(readers) as active:
-                if isinstance(config, StftConfig):
-                    _write_stft_samples(src, h5f, mat_name, label, channel_selected, config, active)
-                else:
-                    axes = _write_scf_samples(src, h5f, mat_name, label, channel_selected, config, active)
-                    write_axes(h5f, *axes)
+                _write_feature_samples(src, h5f, mat_name, label, channel_selected, config, active)
 
     logger.info("Done: %s -> %d %s samples", mat_name, num_samples, feature.upper())
     return mat_name, num_samples
 
 
-@torch.inference_mode()
-def _write_stft_samples(src, h5f, mat_name, label, channel_selected, config: StftConfig, readers) -> None:
+def _build_iq_jobs(channel_selected, batch_size: int):
+    """按通道预先确定输出行号，异步预读完成顺序不影响写入位置。"""
     jobs = []
     offset = 0
     for channel, indices in channel_selected.items():
-        for pos in range(0, len(indices), config.batch_size):
-            jobs.append((offset + pos, channel, indices[pos:pos + config.batch_size]))
+        for pos in range(0, len(indices), batch_size):
+            jobs.append((offset + pos, channel, indices[pos:pos + batch_size]))
         offset += len(indices)
+    return jobs
 
+
+def _compute_scf_sample(iq, config: ScfConfig):
+    signal = torch.from_numpy(iq[0, 0]).to(device=config.device, dtype=torch.complex64)
+    scf, f_axis, alpha_axis = compute_scf(
+        signal,
+        segment_samples=config.segment_samples,
+        segment_hop_samples=config.segment_hop_samples,
+        f_bins=config.f_bins,
+        alpha_bins=config.alpha_bins,
+        device=config.device,
+        pair_chunk_size=config.pair_chunk_size,
+        fam_nfft=config.fam_nfft,
+        fam_hop=config.fam_hop,
+        fam_frame_policy=config.fam_frame_policy,
+        alpha_range=config.alpha_range,
+        exclude_zero_alpha=not config.keep_zero_alpha,
+        dynamic_range_db=config.dynamic_range_db,
+    )
+    # 及时释放共享内存视图，回传 CPU 后再计时，避免异步计算混入 H5 写入。
+    del signal
+    return scf.cpu().numpy()[None], (f_axis, alpha_axis)
+
+
+@torch.inference_mode()
+def _write_feature_samples(src, h5f, mat_name, label, channel_selected, config: StftConfig | ScfConfig, readers) -> None:
+    jobs = _build_iq_jobs(channel_selected, config.batch_size if isinstance(config, StftConfig) else 1)
+    axes = None
     read_time = compute_time = write_time = 0.0
     with closing(iter_iq_batches(src, jobs, config, readers)) as batches:
         start = perf_counter()
         for row, channel, indices, iq in tqdm(batches, total=len(jobs), desc=mat_name):
             ready = perf_counter()
-            values = compute_stft(
-                torch.from_numpy(iq), config.device,
-                n_fft=DEFAULT_N_FFT, win_length=DEFAULT_WIN_LENGTH, hop_length=DEFAULT_HOP_LENGTH,
-                output_freq_bins=config.output_freq_bins, output_time_bins=config.output_time_bins,
-                cpu_output=True,
-            ).numpy()
+            if isinstance(config, StftConfig):
+                values = compute_stft(
+                    torch.from_numpy(iq), config.device,
+                    n_fft=DEFAULT_N_FFT, win_length=DEFAULT_WIN_LENGTH, hop_length=DEFAULT_HOP_LENGTH,
+                    output_freq_bins=config.output_freq_bins, output_time_bins=config.output_time_bins,
+                    cpu_output=True,
+                ).numpy()
+            else:
+                values, axes = _compute_scf_sample(iq, config)
             computed = perf_counter()
-            write_samples(h5f, "stft", row, values, label, channel, indices)
+            write_samples(h5f, config.feature, row, values, label, channel, indices)
             finished = perf_counter()
             read_time += ready - start
             compute_time += computed - ready
             write_time += finished - computed
             start = finished
-    logger.info("STFT %s | read/wait %.4fs | compute %.4fs | write %.4fs",
-                mat_name, read_time, compute_time, write_time)
 
-
-@torch.inference_mode()
-def _write_scf_samples(src, h5f, mat_name, label, channel_selected, config: ScfConfig, readers):
-    device = config.device
-    alpha_range = config.alpha_range
-    f_axis = (-0.5 + (np.arange(config.f_bins, dtype=np.float64) + 0.5) / config.f_bins).astype(np.float32)
-    alpha_axis = (
-        alpha_range[0] + (np.arange(config.alpha_bins, dtype=np.float64) + 0.5) * ((alpha_range[1] - alpha_range[0]) / config.alpha_bins)
-    ).astype(np.float32)
-    jobs = []
-    offset = 0
-    for rf_channel, selected_indices in channel_selected.items():
-        for local_idx, sample_idx in enumerate(selected_indices):
-            jobs.append((offset + local_idx, rf_channel, [sample_idx]))
-        offset += len(selected_indices)
-
-    read_time = compute_time = write_time = 0.0
-    with closing(iter_iq_batches(src, jobs, config, readers)) as batches:
-        start = perf_counter()
-        for row, rf_channel, indices, iq in tqdm(batches, total=len(jobs), desc=mat_name):
-            ready = perf_counter()
-            signal = torch.from_numpy(iq[0, 0]).to(device=device, dtype=torch.complex64)
-            scf, f_axis, alpha_axis = compute_scf(
-                signal,
-                segment_samples=config.segment_samples,
-                segment_hop_samples=config.segment_hop_samples,
-                f_bins=config.f_bins,
-                alpha_bins=config.alpha_bins,
-                device=device,
-                pair_chunk_size=config.pair_chunk_size,
-                fam_nfft=config.fam_nfft,
-                fam_hop=config.fam_hop,
-                fam_frame_policy=config.fam_frame_policy,
-                alpha_range=alpha_range,
-                exclude_zero_alpha=not config.keep_zero_alpha,
-                dynamic_range_db=config.dynamic_range_db,
-            )
-            # 及时释放指向共享内存槽位的视图；回传 CPU 后再计时，避免异步计算混入 H5 写入。
-            del signal
-            values = scf.cpu().numpy()[None]
-            computed = perf_counter()
-            write_samples(h5f, "scf", row, values, label, rf_channel, indices)
-            finished = perf_counter()
-            read_time += ready - start
-            compute_time += computed - ready
-            write_time += finished - computed
-            start = finished
-    total = read_time + compute_time + write_time
-    logger.info("SCF %s | samples %d | read/wait %.4fs | compute %.4fs | write %.4fs | "
-                "avg %.4fs/sample | throughput %.4f samples/s",
-                mat_name, len(jobs), read_time, compute_time, write_time,
-                total / len(jobs) if jobs else 0.0, len(jobs) / total if total else 0.0)
-    return f_axis, alpha_axis
+    if axes is None:
+        logger.info("STFT %s | read/wait %.4fs | compute %.4fs | write %.4fs",
+                    mat_name, read_time, compute_time, write_time)
+    else:
+        write_axes(h5f, *axes)
+        total = read_time + compute_time + write_time
+        logger.info("SCF %s | samples %d | read/wait %.4fs | compute %.4fs | write %.4fs | "
+                    "avg %.4fs/sample | throughput %.4f samples/s",
+                    mat_name, len(jobs), read_time, compute_time, write_time,
+                    total / len(jobs), len(jobs) / total if total else 0.0)
 
 
 def precompute(

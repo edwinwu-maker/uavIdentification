@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.cleaning.export import build_reviewed_deepcluster_manifest, resolve_deepcluster_decisions
-from src.cleaning.pairs import write_pair_reviews
+from src.cleaning.pairs import write_pair_conflicts
 from src.cleaning.manifest import validate_separate_dirs
 from src.cleaning.visualization import read_deepcluster_tsne, write_deepcluster_decision_plot
 from src.utils.files import compute_file_sha256, read_csv_records, write_csv, write_json
@@ -102,7 +102,9 @@ def main(argv: list[str] | None = None) -> None:
     source_root, output_dir, work_dirs = _validate_directories(args.data_dir, args.output_dir, args.work_dir)
 
     runs = [_load_work_dir_run(work_dir) for work_dir in work_dirs]
+    conflicts = {}
     manifest, statistics = build_reviewed_deepcluster_manifest(
+        pair_conflicts=conflicts,
         data_dir=source_root, work_dir_runs=runs, pair_review=args.pair_review, passthrough_labels=args.passthrough_labels,
     )
     if not manifest:
@@ -113,11 +115,11 @@ def main(argv: list[str] | None = None) -> None:
     write_csv(output_dir / "deepcluster_cleaning_manifest.csv", manifest, list(manifest[0]))
 
     if "candidate_decision" in manifest[0]:
-        statistics.update(write_pair_reviews(source_root, output_dir, manifest))
+        statistics.update(write_pair_conflicts(source_root, output_dir, conflicts))
         statistics["pair_review_sha256"] = compute_file_sha256(args.pair_review) if args.pair_review else None
 
     multi_run = len(runs) > 1
-    per_work_dir_tsne: dict[str, dict[str, object]] = {}
+    work_dirs_report = {}
     for run in runs:
         run_name = str(run["name"])
         if run["coordinates"] is None:
@@ -132,35 +134,29 @@ def main(argv: list[str] | None = None) -> None:
             if multi_run:
                 run_tsne["files"] = [f"tsne/{run_name}/{filename}" for filename in run_tsne["files"]]
             run_tsne["projection"] = run["training_report"].get("tsne", {})
-        per_work_dir_tsne[run_name] = run_tsne
-
-    work_dirs_report = {
-        str(run["name"]): {
+        work_dirs_report[run_name] = {
             "path": str(run["path"]),
             "input_sha256": run["input_sha256"],
             "dataset_fingerprint": run["training_report"]["dataset_fingerprint"],
-            "tsne": per_work_dir_tsne[str(run["name"])],
+            "tsne": run_tsne,
         }
-        for run in runs
-    }
-    first = runs[0]
-    write_json(
-        output_dir / "deepcluster_cleaning_report.json",
-        {
-            "analysis_mode": "deepcluster",
-            "status": "exported",
-            "input_sha256": {str(r["name"]): r["input_sha256"] for r in runs} if multi_run else first["input_sha256"],
-            "dataset_fingerprint": (
-                {str(r["name"]): r["training_report"]["dataset_fingerprint"] for r in runs}
-                if multi_run
-                else first["training_report"]["dataset_fingerprint"]
-            ),
-            "work_dirs": work_dirs_report,
-            "output_dir": str(output_dir),
-            "tsne": per_work_dir_tsne if multi_run else per_work_dir_tsne[str(first["name"])],
-            **statistics,
-        },
-    )
+
+    def report_field(key):
+        # 单路历史报告直接存值，双路按运行目录名分组。
+        if multi_run:
+            return {name: report[key] for name, report in work_dirs_report.items()}
+        return next(iter(work_dirs_report.values()))[key]
+
+    write_json(output_dir / "deepcluster_cleaning_report.json", {
+        "analysis_mode": "deepcluster",
+        "status": "exported",
+        "input_sha256": report_field("input_sha256"),
+        "dataset_fingerprint": report_field("dataset_fingerprint"),
+        "work_dirs": work_dirs_report,
+        "output_dir": str(output_dir),
+        "tsne": report_field("tsne"),
+        **statistics,
+    })
     logger.info("DeepCluster manifest saved to %s | decisions: %s", output_dir, statistics["decision_counts"])
 
 

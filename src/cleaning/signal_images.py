@@ -1,4 +1,4 @@
-"""为独立诊断盲审绘制 CH0 时频图，输出仅由盲审编号命名。"""
+"""为单通道逐样本审核绘制时频图，输出仅由盲审编号命名。"""
 
 from itertools import groupby
 from operator import itemgetter
@@ -46,26 +46,22 @@ def render_signal_images(
                 raise ValueError(f"非法 H5 文件名 {filename}")
             with h5py.File(data_dir / filename, "r") as h5:
                 meta = read_h5_metadata(h5, "stft", require_indices=True)
-                if h5["stft"].shape[2:] not in ((512, 512), (1024, 1024)):
-                    raise ValueError(f"不支持的 STFT 尺寸 {h5['stft'].shape}")
+                dataset = h5["stft"]
+                if dataset.shape[2:] not in ((512, 512), (1024, 1024)):
+                    raise ValueError(f"不支持的 STFT 尺寸 {dataset.shape}")
                 for row in group:
                     idx = int(row["source_row_idx"])
                     row_channel = int(row["rf_channel"])
-                    channel_ok = (
-                        row_channel in (0, 1)
-                        if expected_rf_channel is None
-                        else row_channel == expected_rf_channel
-                    )
                     if not (
                         0 <= idx < len(meta.labels)
-                        and channel_ok
+                        and (expected_rf_channel is None or row_channel == expected_rf_channel)
                         and meta.rf_channels[idx] == row_channel
                         and meta.labels[idx] == int(row["original_label"])
                         and meta.source_indices[idx] == int(row["source_sample_idx"])
                     ):
                         raise ValueError(f"RF{row_channel} 样本身份不匹配 {filename} row={idx}")
                     # 复用模型截断与池化，恢复到 z-score 单位后使用审核图固定色阶。
-                    raw = torch.from_numpy(h5["stft"][idx])
+                    raw = torch.from_numpy(dataset[idx])
                     stft = clip_scale_and_pool_stft(raw, 512, inplace=True)[0].mul_(5)
                     heatmap.set_data(stft.numpy().T)
                     fig.savefig(image_dir / f"{row['blind_id']}.png", pil_kwargs={"compress_level": 1})

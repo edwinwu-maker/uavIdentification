@@ -28,9 +28,10 @@ def read_h5_metadata(
         raise ValueError(f"Expected (N, 1, H, W), got {shape} in {path}")
 
     def integer_data(key: str, expected: tuple[int, ...] = (shape[0],)) -> np.ndarray:
-        if key not in h5f or h5f[key].shape != expected or h5f[key].dtype.kind not in "iu":
+        dataset = h5f.get(key)
+        if dataset is None or dataset.shape != expected or dataset.dtype.kind not in "iu":
             raise ValueError(f"Missing or invalid integer data '{key}', expected shape {expected} in {path}")
-        return h5f[key][:]
+        return dataset[:]
 
     labels = integer_data("labels")
     channels = integer_data("rf_channel")
@@ -91,9 +92,9 @@ def feature_settings(h5f: h5py.File, feature: str) -> dict:
         fields += ("fam_frame_policy", "fam_frame_count")
     settings = {"spatial_shape": h5f[feature].shape[2:]}
     for key in ("sample_length", *fields):
-        if key not in h5f.attrs:
+        value = h5f.attrs.get(key)
+        if value is None:
             raise ValueError(f"Missing {key} in {h5f.filename}. Re-run precomputation.")
-        value = h5f.attrs[key]
         if np.shape(value) != ((2,) if key == "alpha_range" else ()):
             raise ValueError(f"Invalid {key} in {h5f.filename}")
         settings[key] = value

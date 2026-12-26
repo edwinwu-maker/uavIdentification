@@ -1,5 +1,5 @@
 import numpy as np
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 
 from src.utils.plot import import_pyplot
 
@@ -31,11 +31,12 @@ def save_confusion_matrix_image(cm, save_path, title="Confusion Matrix", class_l
     plt.close(fig)
 
 
-def compute_metrics(preds, labels):
+def compute_metrics(preds, labels, *, accuracy=None):
     """计算 accuracy 及 macro precision/recall/F1（未定义项按 0 处理）。"""
+    precision, recall, f1, _ = precision_recall_fscore_support(labels, preds, average="macro", zero_division=0)
     return {
-        "accuracy": accuracy_score(labels, preds),
-        "precision": precision_score(labels, preds, average="macro", zero_division=0),
-        "recall": recall_score(labels, preds, average="macro", zero_division=0),
-        "f1": f1_score(labels, preds, average="macro", zero_division=0),
+        "accuracy": accuracy_score(labels, preds) if accuracy is None else accuracy,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
     }

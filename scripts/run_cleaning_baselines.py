@@ -12,7 +12,7 @@ import tempfile
 
 import torch
 
-from src.cleaning.dataset import select_bg_samples, select_uav_samples
+from src.cleaning.dataset import scan_clean_stft_h5, select_bg_samples
 from src.cleaning.refit import S2_CLUSTERS, offline_s2
 from src.data.labels import UAV_LABELS
 from src.utils.files import read_csv_records
@@ -61,9 +61,13 @@ def main():
     device = torch.device(DEVICE)
     if device.type == "cuda":
         print(torch.cuda.get_device_name(device))
-    samples = select_uav_samples(DATA_DIR, labels=UAV_LABELS, rf_channel=0, n_clusters=S2_CLUSTERS)
+    # 预检共用一次索引扫描，保留 CH0 的原始顺序供离线 S2 核验。
+    candidates = scan_clean_stft_h5(DATA_DIR, labels=UAV_LABELS)
+    samples = [s for s in candidates if s.rf_channel == 0]
+    ch1_count = len(candidates) - len(samples)
+    if len(samples) < S2_CLUSTERS or ch1_count < A1_CLUSTERS:
+        raise ValueError("Selected samples must cover n-clusters")
     background = select_bg_samples(DATA_DIR, rf_channel=0, uav_reference_path=samples[0].path)
-    ch1_count = len(select_uav_samples(DATA_DIR, labels=UAV_LABELS, rf_channel=1, n_clusters=A1_CLUSTERS))
     counts = (len(samples), ch1_count, len(background), len({s.path for s in background}))
     if counts != (7815, 7815, 230, 16):
         raise ValueError(f"CH0、CH1、CH0 背景、背景文件数量与基线不符，实际为 {counts}")

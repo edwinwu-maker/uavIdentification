@@ -1,6 +1,7 @@
 import csv
 import os
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 
 import torch
@@ -51,13 +52,10 @@ def _build_file_split(
         train_count, val_count, _ = _compute_file_split_counts(
             len(file_ids), train_ratio=train_ratio, val_ratio=val_ratio
         )
-        for idx, file_id in enumerate(file_ids):
-            if idx < train_count:
-                split_by_file[file_id] = "train"
-            elif idx < train_count + val_count:
-                split_by_file[file_id] = "val"
-            else:
-                split_by_file[file_id] = "test"
+        val_end = train_count + val_count
+        split_by_file.update(dict.fromkeys(file_ids[:train_count], "train"))
+        split_by_file.update(dict.fromkeys(file_ids[train_count:val_end], "val"))
+        split_by_file.update(dict.fromkeys(file_ids[val_end:], "test"))
     return split_by_file
 
 
@@ -76,8 +74,7 @@ def _select_files_per_class(
     for label, file_ids in _shuffled_files_by_class(file_labels, seed):
         if len(file_ids) < files_per_class:
             raise ValueError(f"Class {label} has {len(file_ids)} files, but files_per_class={files_per_class}")
-        for file_id in file_ids[:files_per_class]:
-            selected[file_id] = label
+        selected.update(dict.fromkeys(file_ids[:files_per_class], label))
     return selected
 
 
@@ -146,23 +143,26 @@ def _load_file_split_manifest(
     if files_per_class is not None:
         grouped_counts = Counter(manifest_labels.values())
         invalid = {
-            lbl: grouped_counts.get(lbl, 0)
-            for lbl in sorted(set(file_labels.values()))
-            if grouped_counts.get(lbl, 0) != files_per_class
+            lbl: grouped_counts[lbl] for lbl in sorted(set(file_labels.values()))
+            if grouped_counts[lbl] != files_per_class
         }
         if invalid:
             raise ValueError(f"Split manifest file counts do not match files_per_class={files_per_class}: {invalid}")
     return file_id_to_split
 
 
-def _collect_file_labels(path_labels: list[tuple[str, int]]) -> dict[str, int]:
-    """收集文件级标签映射 {file_id: label}，同文件存在标签冲突时抛错。"""
-    file_labels: dict[str, int] = {}
-    for path, label in dict.fromkeys(path_labels):
-        file_id = Path(path).stem
+def _collect_file_labels(path_labels: Iterable[tuple[str, int]]) -> tuple[list[str], dict[str, int]]:
+    """按样本顺序记录文件 ID，每个路径仅解析一次，同时校验同文件标签一致。"""
+    ids_by_path: dict[str, str] = {}
+    file_ids, file_labels = [], {}
+    for path, label in path_labels:
+        if path not in ids_by_path:
+            ids_by_path[path] = Path(path).stem
+        file_id = ids_by_path[path]
         if file_labels.setdefault(file_id, label) != label:
             raise ValueError(f"File has multiple labels: {file_id}")
-    return file_labels
+        file_ids.append(file_id)
+    return file_ids, file_labels
 
 
 def prepare_training_split(
@@ -175,8 +175,7 @@ def prepare_training_split(
     files_per_class: int | None = None,
 ) -> tuple[Subset, Subset, Subset]:
     """按 H5 源文件创建或复用 CSV manifest，返回 (train, val, test) Subset。"""
-    path_labels = [(entry.path, entry.label) for entry in dataset.index]
-    file_labels = _collect_file_labels(path_labels)
+    file_ids, file_labels = _collect_file_labels((entry.path, entry.label) for entry in dataset.index)
     if Path(manifest_path).is_file():
         split_by_file = _load_file_split_manifest(manifest_path, file_labels, files_per_class=files_per_class)
     else:
@@ -186,8 +185,8 @@ def prepare_training_split(
         write_csv(manifest_path, rows, ["file_id", "label", "split"])
 
     indices = {name: [] for name in SPLIT_NAMES}
-    for idx, (path, _label) in enumerate(path_labels):
-        split_name = split_by_file.get(Path(path).stem)
+    for idx, file_id in enumerate(file_ids):
+        split_name = split_by_file.get(file_id)
         if split_name is not None:
             indices[split_name].append(idx)
     return Subset(dataset, indices["train"]), Subset(dataset, indices["val"]), Subset(dataset, indices["test"])
@@ -200,7 +199,7 @@ def load_test_file_ids(
     include_labels: list[int] | tuple[int, ...] | set[int] | None = None,
 ) -> set[str]:
     """严格读取已有 manifest，返回测试集 file_id 集合。"""
-    file_labels = _collect_file_labels(path_labels)
+    _, file_labels = _collect_file_labels(path_labels)
     split_by_file = _load_file_split_manifest(
         manifest_path, file_labels, files_per_class=None,
         include_labels=None if include_labels is None else set(include_labels),
@@ -210,9 +209,9 @@ def load_test_file_ids(
 
 def load_test_subset(dataset: Dataset, *, manifest_path: str | os.PathLike[str]) -> Subset:
     """严格按已有 manifest 返回预计算特征测试子集。"""
-    path_labels = [(entry.path, entry.label) for entry in dataset.index]
-    test_file_ids = load_test_file_ids(path_labels, manifest_path=manifest_path)
-    test_indices = [idx for idx, (path, _lbl) in enumerate(path_labels) if Path(path).stem in test_file_ids]
+    file_ids, file_labels = _collect_file_labels((entry.path, entry.label) for entry in dataset.index)
+    split_by_file = _load_file_split_manifest(manifest_path, file_labels, files_per_class=None)
+    test_indices = [idx for idx, fid in enumerate(file_ids) if split_by_file.get(fid) == "test"]
     if not test_indices:
         raise ValueError("No test samples available from the split manifest")
     return Subset(dataset, test_indices)

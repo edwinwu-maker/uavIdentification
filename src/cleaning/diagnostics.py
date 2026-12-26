@@ -43,7 +43,9 @@ def _sampling_stats(labels, sizes, draw_counts):
     draws = draw_counts.numpy()
     totals = np.bincount(labels, weights=draws, minlength=len(sizes)).astype(np.int64)
     seen = np.bincount(labels[draws > 0], minlength=len(sizes))
-    low = np.full(len(sizes), draws.max())
+    seen_count = int(seen.sum())
+    max_draws = int(draws.max())
+    low = np.full(len(sizes), max_draws)
     high = np.zeros_like(low)
     np.minimum.at(low, labels, draws)
     np.maximum.at(high, labels, draws)
@@ -55,6 +57,9 @@ def _sampling_stats(labels, sizes, draw_counts):
         "cluster_sampling_coverage": (seen / np.maximum(sizes, 1)).tolist(),
         "max_intra_cluster_draw_gap": int((high - low).max()),
         "avoidable_repeat_count": int((np.minimum(sizes, totals) - seen).sum()),
+        "sampling_coverage": seen_count / len(labels),
+        "max_sample_draws": max_draws,
+        "unseen_sample_count": len(labels) - seen_count,
     }
 
 
@@ -111,7 +116,6 @@ class TrainingDiagnostics:
             stability["sequence"].append(sequence)
             stability["after"].append(digest(*model.state_dict().values()))
             stability["compiled"].append(compiled)
-        seen_count = torch.count_nonzero(draw_counts).item()
 
         mod_dim = int(getattr(model, "mod_embedding_dim", 0))
         fused_dim = int(getattr(model, "fused_embedding_dim", 0))
@@ -135,9 +139,6 @@ class TrainingDiagnostics:
             "min_cluster_size": int(cluster_counts.min()),
             "largest_cluster_fraction": float(cluster_counts.max() / sample_count),
             **_sampling_stats(assignments, cluster_counts, draw_counts),
-            "sampling_coverage": seen_count / sample_count,
-            "max_sample_draws": draw_counts.max().item(),
-            "unseen_sample_count": sample_count - seen_count,
             "feature_std_mean": float(embeddings.std(axis=0).mean()),
             "feature_norm_mean": float(np.linalg.norm(embeddings, axis=1).mean()),
             "mod_distance_share": mod_distance_share,

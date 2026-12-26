@@ -55,10 +55,15 @@ def select_pairs(rows, review_csv=None):
                 row.update(decision="quarantine", decision_reason="pending_pair_review")
             else:
                 row.update(decision="keep" if ch == choice else "not_selected", decision_reason="manual_pair_choice")
+    return conflicts
 
 
 def write_pair_reviews(root: Path, output: Path, rows):
-    conflicts = _conflicts(rows)
+    return write_pair_conflicts(root, output, _conflicts(rows))
+
+
+def write_pair_conflicts(root: Path, output: Path, conflicts):
+    """复用择优时已校验的冲突分组，保留原始时间片顺序。"""
     fields = ("source_file", "source_sample_idx", "sample_length", "image_path", "selected_rf", "confirmed")
     reviews = []
     with H5FileHandleCache() as cache, StftReviewPlotter(dual=True) as plotter:

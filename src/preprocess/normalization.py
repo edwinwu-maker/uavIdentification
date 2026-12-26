@@ -28,45 +28,31 @@ def normalize_zscore(
 
     x = feature_map.to(dtype=torch.float32)
 
-    # 未提供 valid_mask（全图均有效）时，沿最后两个空间维度执行逐通道 z-score 标准化
+    dims = (-2, -1)
     if valid_mask is None:
-        channel_std, channel_mean = torch.std_mean(
-            x, dim=(-2, -1), keepdim=True, unbiased=False
-        )
+        channel_std, channel_mean = torch.std_mean(x, dim=dims, keepdim=True, unbiased=False)
         centered = x - channel_mean
-        valid_std_mask = channel_std > epsilon
-        safe_std = torch.where(valid_std_mask, channel_std, torch.ones_like(channel_std))
-        standardized = centered / safe_std
-        return torch.where(valid_std_mask, standardized, torch.zeros_like(centered))
+        valid_std = channel_std > epsilon
+    else:
+        mask = valid_mask.to(device=x.device, dtype=torch.bool)
+        if mask.ndim == 2:
+            if mask.shape != x.shape[-2:]:
+                raise ValueError(
+                    f"valid_mask shape {tuple(mask.shape)} does not match spatial shape {tuple(x.shape[-2:])}"
+                )
+            mask = mask.expand_as(x)
+        elif mask.shape != x.shape:
+            raise ValueError(f"valid_mask shape {tuple(mask.shape)} does not match feature_map shape {tuple(x.shape)}")
 
-    mask = valid_mask.to(device=x.device, dtype=torch.bool)
-    if mask.ndim == 2:
-        if mask.shape != x.shape[-2:]:
-            raise ValueError(
-                f"valid_mask shape {tuple(mask.shape)} does not match spatial shape {tuple(x.shape[-2:])}"
-            )
-        mask = mask.expand_as(x)
-    elif mask.shape != x.shape:
-        raise ValueError(
-            f"valid_mask shape {tuple(mask.shape)} does not match feature_map shape {tuple(x.shape)}"
-        )
+        # 仅累加有效像素，空掩码的分母按 1 处理，最终整通道清零。
+        count = mask.sum(dim=dims, keepdim=True).to(dtype=x.dtype)
+        safe_count = count.clamp_min(1)
+        channel_mean = torch.where(mask, x, 0.0).sum(dim=dims, keepdim=True) / safe_count
+        centered = torch.where(mask, x - channel_mean, 0.0)
+        channel_std = torch.sqrt((centered * centered).sum(dim=dims, keepdim=True) / safe_count)
+        valid_std = (count > 0) & (channel_std > epsilon)
 
-    valid_count = mask.sum(dim=(-2, -1), keepdim=True).to(dtype=x.dtype)
-    has_valid = valid_count > 0
-    safe_count = torch.where(has_valid, valid_count, torch.ones_like(valid_count))
-
-    # 仅累加有效域内像素，避免主定义域外的零值拉偏均值与标准差。
-    masked_x = torch.where(mask, x, torch.zeros_like(x))
-    channel_mean = masked_x.sum(dim=(-2, -1), keepdim=True) / safe_count
-    centered = torch.where(mask, x - channel_mean, torch.zeros_like(x))
-    channel_var = (centered * centered).sum(dim=(-2, -1), keepdim=True) / safe_count
-    channel_std = torch.sqrt(channel_var)
-
-    valid_std_mask = has_valid & (channel_std > epsilon)
-    safe_std = torch.where(valid_std_mask, channel_std, torch.ones_like(channel_std))
-    standardized = torch.where(
-        mask,
-        centered / safe_std,
-        torch.full_like(x, fill_invalid),
-    )
-    return torch.where(valid_std_mask, standardized, torch.zeros_like(x))
+    standardized = centered / torch.where(valid_std, channel_std, 1.0)
+    if valid_mask is not None:
+        standardized = torch.where(mask, standardized, torch.full_like(x, fill_invalid))
+    return torch.where(valid_std, standardized, 0.0)

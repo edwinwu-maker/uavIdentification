@@ -4,6 +4,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _sample_png_name(stem: str, sample_idx: int, rf_channel: int | tuple[int, int]) -> str:
+    channels = (rf_channel,) if isinstance(rf_channel, int) else rf_channel
+    rf_name = "_".join(f"RF{ch}" for ch in channels)
+    return f"{stem}_{rf_name}_sample_{sample_idx:04d}.png"
+
+
 def build_raw_sample_png_path(
     save_root: Path,
     *,
@@ -13,9 +19,7 @@ def build_raw_sample_png_path(
 ) -> Path:
     """构造 raw 导图路径：<save_root>/<类别>/<源文件名>/<stem>_RF<ch>_sample_<idx:04d>.png。"""
     stem = Path(filename).stem
-    channels = (rf_channel,) if isinstance(rf_channel, int) else rf_channel
-    rf_name = "_".join(f"RF{ch}" for ch in channels)
-    return save_root / stem.split("_")[0] / stem / f"{stem}_{rf_name}_sample_{sample_idx:04d}.png"
+    return save_root / stem.split("_")[0] / stem / _sample_png_name(stem, sample_idx, rf_channel)
 
 
 def build_sample_png_path(
@@ -26,9 +30,7 @@ def build_sample_png_path(
     rf_channel: int | tuple[int, int],
 ) -> str:
     """双通道对比图在文件名中同时标出 RF0 和 RF1。"""
-    channels = (rf_channel,) if isinstance(rf_channel, int) else rf_channel
-    rf_name = "_".join(f"RF{ch}" for ch in channels)
-    return os.path.join(save_root, drone_code, f"{name_no_extension}_{rf_name}_sample_{sample_idx:04d}.png")
+    return os.path.join(save_root, drone_code, _sample_png_name(name_no_extension, sample_idx, rf_channel))
 
 
 def project_root() -> Path:

@@ -3,9 +3,24 @@ import hashlib
 import json
 import os
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import h5py
+
+
+@contextmanager
+def temporary_output(path: Path):
+    """在目标目录写临时文件，调用方关闭文件后再原子替换，异常时保留原文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        yield pending
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def get_filename_with_suffix(file_path: str, suffix: str) -> str:
