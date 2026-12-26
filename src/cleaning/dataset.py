@@ -16,7 +16,7 @@ import torch
 from tqdm import tqdm
 
 from src.data.h5_index import H5Sample, _file_chunks, _h5_worker_count, build_h5_index, research_h5_files
-from src.data.h5_schema import feature_settings, read_h5_metadata
+from src.data.h5_schema import feature_settings, read_feature, read_h5_metadata
 from src.data.labels import BACKGROUND_LABEL
 from src.preprocess.stft import clip_scale_and_pool_stft
 
@@ -96,15 +96,15 @@ def _is_contiguous_range(indices: list[int]) -> bool:
     return bool(indices) and all(b == a + 1 for a, b in zip(indices, indices[1:]))
 
 
-def _read_h5_rows(dataset: h5py.Dataset, row_indices: list[int]) -> np.ndarray:
-    """优先连续切片读取 HDF5 行，不连续时使用有序索引。"""
+def _read_h5_rows(dataset: h5py.Dataset, row_indices: list[int], *, out: np.ndarray | None = None) -> np.ndarray:
+    """优先连续切片读取 float32 特征，不连续时使用有序索引。"""
     if _is_contiguous_range(row_indices):
-        return dataset[row_indices[0] : row_indices[-1] + 1]
+        return read_feature(dataset, slice(row_indices[0], row_indices[-1] + 1), out=out)
     if len(set(row_indices)) == len(row_indices):
-        return dataset[row_indices]
+        return read_feature(dataset, row_indices, out=out)
     # h5py 只接受严格递增的行号，重复样本在读取后按原顺序展开。
     unique_rows, inverse = np.unique(row_indices, return_inverse=True)
-    return dataset[unique_rows][inverse]
+    return np.take(read_feature(dataset, unique_rows), inverse, axis=0, out=out)
 
 
 def _has_enough_shm(nbytes: int) -> bool:
@@ -134,14 +134,17 @@ def _load_entries_into_tensor(
         for start in range(0, len(entries_sorted), batch_size):
             chunk = entries_sorted[start : start + batch_size]
             sample_indices = [item[0] for item in chunk]
-            raw_np = _read_h5_rows(stft_ds, [item[1] for item in chunk])
+            rows = [item[1] for item in chunk]
+            contiguous = _is_contiguous_range(sample_indices)
+            # 同尺寸且目标行连续时直接写入最终缓存，随后在原处截断和缩放。
+            direct = contiguous and stft_ds.shape[2:] == out_size
+            dest = slice(sample_indices[0], sample_indices[-1] + 1) if contiguous else sample_indices
+            raw_np = _read_h5_rows(stft_ds, rows, out=cached[dest].numpy() if direct else None)
             with torch.inference_mode():
-                batch = torch.from_numpy(np.array(raw_np, dtype=np.float32, copy=False))
+                batch = torch.from_numpy(raw_np)
                 pooled = clip_scale_and_pool_stft(batch, out_size, inplace=True)
-            if _is_contiguous_range(sample_indices):
-                cached[sample_indices[0] : sample_indices[-1] + 1] = pooled
-            else:
-                cached[sample_indices] = pooled
+            if not direct:
+                cached[dest] = pooled
     return len(entries_sorted)
 
 

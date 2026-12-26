@@ -215,6 +215,8 @@ def _load_or_extract_band_features(
             tensor = preload_pooled_stft(samples[start : start + chunk_size], output_size=512, num_workers=1)
             for batch in tensor.split(batch_size):
                 model(batch.to(device))
+            # batch 是整块张量的视图，下一块预加载前一并释放。
+            del batch, tensor
     if offset != len(samples):
         raise ValueError(f"Expected {len(samples)} probe features, got {offset}")
 

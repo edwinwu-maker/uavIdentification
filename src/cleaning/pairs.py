@@ -2,9 +2,8 @@
 
 from pathlib import Path
 
-import numpy as np
-
 from src.cleaning.manifest import parse_review_boolean
+from src.data.h5_schema import read_feature_pair
 from src.utils.files import H5FileHandleCache, read_csv_records, write_csv
 from src.utils.plot import StftReviewPlotter
 
@@ -71,7 +70,7 @@ def write_pair_conflicts(root: Path, output: Path, conflicts):
             name = f"P{i:06d}"
             image = f"pair_images/{name}.png"
             data = cache.get(str(root / filename))["stft"]
-            maps = np.stack([data[pair[ch]["source_row_idx"], 0] for ch in (0, 1)])
+            maps = read_feature_pair(data, pair[0]["source_row_idx"], pair[1]["source_row_idx"])
             plotter.save(maps, output / image, title=name)
             chosen = next((ch for ch in pair if pair[ch]["decision"] == "keep"), "")
             reviews.append(dict(zip(fields, (filename, idx, pair[0]["sample_length"], image, chosen, chosen != ""))))

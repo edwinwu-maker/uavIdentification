@@ -4,11 +4,12 @@ import torch
 from torch.utils.data import Dataset
 
 from src.data.h5_index import build_h5_index
+from src.data.h5_schema import read_feature
 from src.utils.files import H5FileHandleCache
 
 
 class H5FeatureDataset(Dataset):
-    """按目录加载预计算单通道特征 .h5（支持惰性句柄缓存与多进程序列化）。"""
+    """按目录加载预计算单通道特征 .h5，统一返回 float32 特征与 int64 标签。"""
 
     def __init__(self, h5_dir: str, *, feature_key: str) -> None:
         self.h5_dir = h5_dir
@@ -21,7 +22,8 @@ class H5FeatureDataset(Dataset):
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         sample = self.index[idx]
-        feature = self._file_cache.get(sample.path)[self.feature_key][sample.row_idx]
+        dataset = self._file_cache.get(sample.path)[self.feature_key]
+        feature = read_feature(dataset, sample.row_idx)
         return torch.from_numpy(feature), torch.tensor(sample.label, dtype=torch.int64)
 
     def close(self) -> None:

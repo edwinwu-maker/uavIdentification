@@ -173,10 +173,12 @@ def _prefetch_chunk_range(ds: h5py.Dataset, start: int, end: int) -> None:
 
 
 def _read_iq_h5py(ds: h5py.Dataset, start: int, dest: np.ndarray) -> None:
-    # complex64 的实部和虚部是非连续视图。按源精度分块读取，再由 NumPy 赋值转换。
+    # 常见的本机字节序双精度 MAT 可直接读为 float32。异序双精度仍交给 NumPy
+    # 转换，避免 HDF5 在两个 float32 的中点采用不同的舍入方式。
+    dtype = dest.dtype if ds.dtype == np.float64 and dest.dtype == np.float32 else ds.dtype
     buffer = None
-    if not dest.flags.c_contiguous or dest.dtype != ds.dtype:
-        buffer = np.empty(min(dest.size, _H5PY_BLOCK_POINTS), dtype=ds.dtype)
+    if not dest.flags.c_contiguous or dest.dtype != dtype:
+        buffer = np.empty(min(dest.size, _H5PY_BLOCK_POINTS), dtype=dtype)
     for offset in range(0, dest.size, _H5PY_BLOCK_POINTS):
         target = dest[offset:offset + _H5PY_BLOCK_POINTS]
         left = start + offset

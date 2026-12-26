@@ -6,6 +6,7 @@ from scipy.special import expit, logsumexp, softmax
 
 
 _TEMPERATURE = 0.25
+_SCORE_BATCH_SIZE = 256
 
 
 def _pool(logits):
@@ -43,7 +44,7 @@ def fit_band_probe(features: np.ndarray, rows: list[dict]):
     if not counts.all():
         raise ValueError("Need both training classes")
     weights = len(y) / (2 * counts[y])
-    train = x[fit]
+    train = x if fit.all() else x[fit]
 
     def objective(theta):
         # 用图级标签计算平衡交叉熵，仅对共享线性权重加 L2，偏置不正则化。
@@ -60,7 +61,12 @@ def fit_band_probe(features: np.ndarray, rows: list[dict]):
         raise RuntimeError(f"MIL probe failed: {result.message}")
 
     def probe(features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        logits = _normalize(features) @ result.x[:-1] + result.x[-1]
+        # 保留拟合和评分的双精度，只按批展开 [N,128,8]，全量仅保存每条的 8 个 logit。
+        batches = max(1, (len(features) + _SCORE_BATCH_SIZE - 1) // _SCORE_BATCH_SIZE)
+        logits = np.concatenate([
+            _normalize(batch) @ result.x[:-1] for batch in np.array_split(features, batches)
+        ])
+        logits += result.x[-1]
         return expit(logits), expit(_pool(logits))
 
     return probe

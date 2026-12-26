@@ -9,7 +9,7 @@ import h5py
 import numpy as np
 import torch
 
-from src.data.h5_schema import read_h5_metadata
+from src.data.h5_schema import read_feature, read_h5_metadata
 from src.preprocess.stft import clip_scale_and_pool_stft
 from src.utils.plot import import_pyplot
 
@@ -32,7 +32,7 @@ def render_signal_images(
     fig, ax = plt.subplots(figsize=(8, 6), dpi=120)
     try:
         heatmap = ax.imshow(
-            np.zeros((512, 512)), cmap="jet", vmin=-3, vmax=3,
+            np.zeros((512, 512), dtype=np.float32), cmap="jet", vmin=-3, vmax=3,
             origin="lower", aspect="auto", interpolation="nearest",
         )
         ticks = [*range(0, 512, 64), 511]
@@ -61,7 +61,7 @@ def render_signal_images(
                     ):
                         raise ValueError(f"RF{row_channel} 样本身份不匹配 {filename} row={idx}")
                     # 复用模型截断与池化，恢复到 z-score 单位后使用审核图固定色阶。
-                    raw = torch.from_numpy(dataset[idx])
+                    raw = torch.from_numpy(read_feature(dataset, idx))
                     stft = clip_scale_and_pool_stft(raw, 512, inplace=True)[0].mul_(5)
                     heatmap.set_data(stft.numpy().T)
                     fig.savefig(image_dir / f"{row['blind_id']}.png", pil_kwargs={"compress_level": 1})

@@ -123,6 +123,8 @@ def compute_scf(
     alpha_axis_f32 = alpha_axis.astype(np.float32)
     scf = merged_fam_grid.unsqueeze(0).to(dtype=torch.float32)
     # 仅在主定义域菱形内有落点的像素上做 z-score，避免域外零值和空 bin 拉偏统计量。
-    principal_np = (np.abs(f_axis_f32.astype(np.float64))[None, :] + 0.5 * np.abs(alpha_axis_f32.astype(np.float64))[:, None]) < _PRINCIPAL_DOMAIN_BOUNDARY
+    # 每行只算一次双精度边界，广播比较直接生成布尔掩码，避免整张 float64 网格。
+    f_limit = _PRINCIPAL_DOMAIN_BOUNDARY - 0.5 * np.abs(alpha_axis_f32.astype(np.float64))
+    principal_np = np.abs(f_axis_f32)[None, :] < f_limit[:, None]
     valid_mask = torch.as_tensor(principal_np, dtype=torch.bool, device=scf.device) & populated_mask
     return normalize_zscore(scf, valid_mask=valid_mask), f_axis_f32, alpha_axis_f32

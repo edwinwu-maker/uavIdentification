@@ -1,4 +1,4 @@
-"""特征 H5 的元数据读取与校验，不加载特征矩阵。"""
+"""特征 H5 的元数据校验和按需读取。"""
 
 from dataclasses import dataclass
 
@@ -15,6 +15,30 @@ class H5Metadata:
     rf_channels: np.ndarray
     source_indices: np.ndarray | None
     rf_mode: str | None
+
+
+def read_feature(dataset: h5py.Dataset, selection, *, out: np.ndarray | None = None) -> np.ndarray:
+    """按选区读取 float32 特征，可直接写入连续的 float32 缓冲区。"""
+    # 异序双精度在 HDF5 中的中点舍入可能与 NumPy 不同，保留原转换方式。
+    if not dataset.dtype.isnative and dataset.dtype.type == np.float64:
+        data = dataset[selection]
+        if out is None:
+            return data.astype(np.float32)
+        out[...] = data
+    elif out is not None:
+        dataset.read_direct(out, selection)
+    else:
+        reader = dataset if dataset.dtype == np.float32 else dataset.astype(np.float32)
+        return reader[selection]
+    return out
+
+
+def read_feature_pair(dataset: h5py.Dataset, row0: int, row1: int) -> np.ndarray:
+    """保持 RF0、RF1 顺序，直接填充两张图，避免 stack 再复制一份。"""
+    maps = np.empty((2, *dataset.shape[2:]), dtype=np.float32)
+    read_feature(dataset, (row0, 0), out=maps[0])
+    read_feature(dataset, (row1, 0), out=maps[1])
+    return maps
 
 
 def read_h5_metadata(

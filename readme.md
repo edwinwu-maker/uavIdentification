@@ -60,9 +60,10 @@ python <script-or-command>
 │   ├── data/
 │   │   ├── labels.py                 # 类别定义、T 编码与标签解析
 │   │   ├── drone_rfa_io.py           # MAT 读取、RF 选择与 IQ 样本切片
-│   │   ├── h5_schema.py              # H5 格式校验与特征参数读取
+│   │   ├── h5_schema.py              # H5 格式校验、特征参数和按需读取
 │   │   ├── h5_index.py               # 共享样本索引与跨文件一致性校验
-│   │   ├── h5_dataset.py             # 监督学习 Dataset
+│   │   ├── h5_dataset.py             # STFT、SCF 监督学习 Dataset
+│   │   ├── detection_iq_dataset.py   # 按正负样本清单读取 float32 IQ 和二分类标签
 │   │   ├── loader.py                 # DataLoader 构造
 │   │   ├── class_filter.py           # 类别过滤和连续映射
 │   │   └── splits.py                 # 文件级数据划分
@@ -137,7 +138,9 @@ python <script-or-command>
 
 STFT、SCF/FAM、FFT 频谱图和正负样本 IQ 导出均默认使用 `--iq-reader auto`。对于仅使用 gzip 过滤器的标准单行数值数据集，直接按块解压。其他布局自动使用 h5py，跳过压缩或未分配的块由 h5py 单独读取。损坏的压缩块会报错。可用 `--iq-reader h5py` 强制常规读取。
 
-读取方式不改变数据精度。IQ 归档保留源类型，特征计算与 FFT 使用 `complex64`（I、Q 各为 `float32`）。h5py 每次最多读取 1,000,000 个点，向非连续视图写入时复用源精度缓冲区。
+`--iq-reader` 控制 MAT 读取方式。IQ 归档保留源类型，特征计算与 FFT 使用 `complex64`（I、Q 各为 `float32`）。常规 MAT 读取每次最多读取 1,000,000 个点。本机字节序的双精度数据可直接读成单精度，向复数实部和虚部写入时，单个临时缓冲区最多占 4 MB。异序双精度仍由 NumPy 转换以保持舍入一致。
+
+监督训练与评估加载 STFT、SCF 时统一返回 `torch.float32` 特征和 `torch.int64` 标签。DeepCluster 预加载、审核和导图也按需读取单精度特征，原文件保持不变。当 STFT 与模型输入尺寸相同且目标行连续时，直接读入预加载缓存并原地截断、缩放。
 
 例如，生成 RF0 和 RF1 的对比频谱图可运行
 
@@ -240,6 +243,8 @@ python scripts/generate_h5_png.py --feature scf --paired --h5-dir ~/Desktop/data
 
 **当前阶段（2026-12-25）** 已归档[独立盲审基线](outputs/S2_A1_seed43_760_oc5c/baseline/cleaning_audit_report.md)，CH1 C32 全部保留，[最终清单](outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv)已冻结。请按 [CH0 / CH1 审核路线](docs/deepcluster_review.md) 使用本轮复现实验目录。审核路线中列出的历史选型目录和簇号仅供追溯。
 
+DeepCluster 多轮训练仍预加载全部单精度 STFT。CH0 离线 S2 只需一次编码，每次最多加载 256 条，仍按每批 64 条前向计算。特征方差按列分块统计，背景白化和探针评分按样本分块计算。统计累加、原型均值、采样权重、白化和探针拟合与评分保留双精度，聚类输入保持单精度。
+
 复用已冻结的结果时，设置 `manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv`，直接跳到下方的 H5 回算步骤。复现实验时，在仓库根目录用已激活的 Python 环境执行以下 Bash 命令，每次使用新目录。
 
 #### 正式双路基线
@@ -319,6 +324,31 @@ python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
 - 正式导出时，若可用空间低于待写入的未压缩量，也会抽样并在低于建议值时告警。建议空间为预计压缩量与最大待写入文件未压缩 IQ 量中较大者再加 10%。
 - 主进程按每个文件未压缩 IQ 量的 110% 为已提交且尚未完成的任务预留空间。若剩余空间不足以再提交一个文件，会自动降低并发，等待已有任务完成后重新检查。若单独写入下一个文件仍空间不足，导出停止，可释放空间后续跑。
 - `manifest.csv` 记录逐条来源。`dataset_summary.json` 中的 `source_mat_bytes` 仅统计参与导出的完整 MAT 文件，含双通道及未选切片。`iq_layout` 记录压缩配置，`iq_bytes` 为保留 IQ 未压缩量，`h5_bytes` 为所有输出 H5 的实际总大小，`compression_ratio` 为后两者之比。
+
+#### 加载图传检测 IQ
+
+`DetectionIQDataset` 先读取各目录的 `manifest.csv`，核对 H5 元数据、清洗清单指纹、采样率和窗口长度。仅在取样时读取 I、Q 并直接写入同一块 `float32` 数组。可先只传正样本目录检查数据，负样本就绪后再传入 `negative_dir`。指定的目录缺文件时会报错。
+
+```python
+from contextlib import closing
+
+import torch
+
+from src.data.detection_iq_dataset import DetectionIQDataset
+from src.data.loader import build_dataloader
+
+with closing(DetectionIQDataset("outputs/video_iq", negative_dir="outputs/negative_iq")) as dataset:
+    print(len(dataset), dataset.index[0])
+    loader = build_dataloader(dataset, device=torch.device("cpu"), shuffle=False)
+    iq, labels = next(iter(loader))
+    print(iq.shape, iq.dtype, labels.shape, labels.dtype)
+```
+
+- 单个样本返回 `(iq, label)`。IQ 形状为 `[2, sample_length]`，第 0 行为 I，第 1 行为 Q。标量标签为 `torch.int64`，图传为 1，背景及图传对侧候选为 0。
+- 索引先正后负，各自保留 CSV 顺序。`dataset.index[i]` 保留原始 T 标签、源文件、通道和负样本来源。`source_sample_idx` 是原始时间片编号，`output_row_idx` 是对应 IQ 归档的行号。
+- 默认 `batch_size=1`、`num_workers=0`。100 MS/s 下的 100 ms 单窗批次形状为 `[1, 2, 10000000]`，数组占 80 MB。批次大小为 1 时直接增加批次维。启用多进程后每个工作进程预取 1 批 IQ，仅 CUDA 启用锁页内存。预取、设备传输和模型还会占用额外内存。
+
+示例用于检查归档，未划分训练、验证和测试集，也未筛除盲审样本。现有 `train.py` 与 `evaluate.py` 仍接收 STFT 或 SCF 特征。
 
 #### 新实验的独立盲审
 

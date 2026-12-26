@@ -21,6 +21,7 @@ from src.utils.files import write_json
 
 WHITEN_ETA = 0.60
 S2_CLUSTERS = 60
+_S2_CHUNK_SIZE = 256  # 保持 64 条的编码批次边界，限制单次预加载和白化的样本量。
 
 
 def _unit_rows(features: np.ndarray) -> np.ndarray:
@@ -49,10 +50,13 @@ def refit(
     whitening = (eigvecs * (1.0 / np.sqrt(eigvals))) @ eigvecs.T
 
     # 与冻结基线一致，先以 float64 完成两次归一化和白化，再转回 float32 聚类。
-    unit_uav = _unit_rows(uav)
-    if unit_uav.shape[1] != mean.shape[1]:
+    uav = np.asarray(uav)
+    if uav.ndim != 2 or not uav.size or uav.shape[1] != mean.shape[1]:
         raise ValueError("UAV and background embedding dimensions must match")
-    features = _unit_rows((unit_uav - mean) @ whitening).astype(np.float32)
+    features = np.empty(uav.shape, dtype=np.float32)
+    for start in range(0, len(uav), _S2_CHUNK_SIZE):
+        rows = slice(start, start + _S2_CHUNK_SIZE)
+        features[rows] = _unit_rows((_unit_rows(uav[rows]) - mean) @ whitening)
     km = KMeans(n_clusters=S2_CLUSTERS, random_state=73, n_init=10).fit(features)
     distances = np.linalg.norm(features - km.cluster_centers_[km.labels_], axis=1)
     return mean, whitening, features, km, distances
@@ -60,10 +64,17 @@ def refit(
 
 @torch.inference_mode()
 def encode(model: StftCNN, samples: Sequence[H5Sample], device: torch.device) -> np.ndarray:
-    tensors = preload_pooled_stft(samples, output_size=model.input_size)
-    return torch.cat([
-        normalize(model(batch.to(device)).float(), dim=1).cpu() for batch in tensors.split(64)
-    ]).numpy()
+    # 冻结模型只需一次前向，无需像多轮训练那样常驻所有 STFT。
+    features = np.empty((len(samples), model.latent_dim), dtype=np.float32)
+    for start in range(0, len(samples), _S2_CHUNK_SIZE):
+        chunk = samples[start : start + _S2_CHUNK_SIZE]
+        tensors = preload_pooled_stft(chunk, output_size=model.input_size, num_workers=1)
+        for offset in range(0, len(chunk), 64):
+            batch = tensors[offset : offset + 64].to(device)
+            rows = slice(start + offset, start + offset + len(batch))
+            features[rows] = normalize(model(batch).float(), dim=1).cpu().numpy()
+        del batch, tensors
+    return features
 
 
 def offline_s2(

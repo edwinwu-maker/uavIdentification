@@ -22,6 +22,7 @@ from src.cleaning.manifest import (
 from src.cleaning.dataset import scan_clean_stft_h5
 from src.cleaning.review import make_review_id, source_identity_to_key, stft_sample_to_identity
 from src.data.drone_rfa_io import rf_channels_from_filename, signal_code_from_filename
+from src.data.h5_schema import read_feature
 from src.data.labels import DEFAULT_CLEANING_LABELS, UAV_LABELS
 from src.utils.files import H5FileHandleCache, compute_file_sha256, write_csv, write_json
 from src.utils.plot import StftReviewPlotter
@@ -133,7 +134,8 @@ def sample_cleaning_audit_set(
             review_id = make_review_id("A", source_identity_to_key(identity))
             display_id = f"A{number:06d}"
             rel_image_path = (Path("audit_images") / f"{display_id}_{review_id}.png").as_posix()
-            plotter.save(h5_cache.get(sample.path)["stft"][sample.row_idx, 0], dest_root / rel_image_path, title=display_id)
+            raw = read_feature(h5_cache.get(sample.path)["stft"], (sample.row_idx, 0))
+            plotter.save(raw, dest_root / rel_image_path, title=display_id)
             audit_rows.append({
                 "display_id": display_id,
                 "review_id": review_id,

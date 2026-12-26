@@ -12,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.cluster import KMeans
 
-from src.cleaning.diagnostics import TrainingDiagnostics, digest
+from src.cleaning.diagnostics import TrainingDiagnostics, digest, feature_variances
 from src.cleaning.training_runtime import (
     TrainingRuntime,
     extract_embeddings,
@@ -51,8 +51,10 @@ def validate_embeddings(embeddings: np.ndarray) -> np.ndarray:
         raise ValueError("DeepCluster requires at least two samples")
     if embeddings.shape[1] == 0:
         raise ValueError("DeepCluster requires non-empty features")
-    scale = max(float(np.mean(np.square(embeddings, dtype=np.float64))), 1.0)
-    if np.var(embeddings.astype(np.float64), axis=0).max() <= np.finfo(np.float32).eps * scale:
+    # 双精度累加平方和，避免生成与特征矩阵等大的平方数组。
+    sum_squares = np.einsum("ij,ij->", embeddings, embeddings, dtype=np.float64)
+    scale = max(float(sum_squares / embeddings.size), 1.0)
+    if feature_variances(embeddings).max() <= np.finfo(np.float32).eps * scale:
         raise ValueError("DeepCluster embeddings have collapsed or have negligible variance")
     return embeddings
 

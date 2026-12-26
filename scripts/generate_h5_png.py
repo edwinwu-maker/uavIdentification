@@ -21,10 +21,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 import h5py
-import numpy as np
 import tqdm
 
-from src.data.h5_schema import read_h5_metadata
+from src.data.h5_schema import read_feature, read_feature_pair, read_h5_metadata
 from src.preprocess.stft import DEFAULT_HOP_LENGTH, DEFAULT_N_FFT, DEFAULT_SAMPLE_LENGTH, DEFAULT_SAMPLE_RATE
 from src.utils.files import list_files_by_suffix
 from src.utils.logger import log_current_command, logger
@@ -112,12 +111,12 @@ def process_one_h5(
                     sample_idx, channel = i, (0, 1)
                     row0, row1 = pairs[i][0], pairs[i][1]
                     prefix, label = f"{feature.upper()} —", int(labels[row0])
-                    sample = np.stack([data_ds[row0, 0], data_ds[row1, 0]])
+                    sample = read_feature_pair(data_ds, row0, row1)
                 else:
                     sample_idx = int(meta.source_indices[i]) if meta.rf_mode == "independent" else i
                     channel = int(rf_channels[i])
                     prefix = f"RF{channel} —" if feature == "stft" else f"RF{channel} SCF -"
-                    label, sample = int(labels[i]), data_ds[i]
+                    label, sample = int(labels[i]), read_feature(data_ds, i)
                 title = f"{prefix} Sample {sample_idx} (label={label})"
                 save_path = build_sample_png_path(save_root, drone_code, stem, sample_idx, channel)
                 try:

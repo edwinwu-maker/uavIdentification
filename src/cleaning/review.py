@@ -20,6 +20,7 @@ from src.cleaning.manifest import (
     parse_manual_label,
     parse_review_boolean,
 )
+from src.data.h5_schema import read_feature
 from src.utils.files import H5FileHandleCache, compute_file_sha256, read_csv_records, write_csv
 from src.utils.plot import ClusterReviewSheetPlotter, StftReviewPlotter, quantize_stft_review_indices
 
@@ -278,7 +279,7 @@ def _render_review_images(
             for role in SHEET_ROLES:
                 futures_for_role = []
                 for row in cluster_tasks[cluster_id, role]:
-                    raw = h5_cache.get(row["source_path"])["stft"][row["source_row_idx"], 0]
+                    raw = read_feature(h5_cache.get(row["source_path"])["stft"], (row["source_row_idx"], 0))
                     save_path, display_id = work_dir / row["image_path"], row["display_id"]
                     fut = pool.submit(_quantize_and_save_single_review, plotter, raw, save_path, display_id)
                     futures_for_role.append((fut, display_id, row["centroid_distance"]))
@@ -316,7 +317,7 @@ def _render_review_images(
         # 复用历史样本的额外单图同样用有界队列并行渲染。
         pending_extra: deque[Future[None]] = deque()
         for row in extra_tasks:
-            raw = h5_cache.get(row["source_path"])["stft"][row["source_row_idx"], 0]
+            raw = read_feature(h5_cache.get(row["source_path"])["stft"], (row["source_row_idx"], 0))
             pending_extra.append(pool.submit(plotter.save, raw, work_dir / row["image_path"], title=row["display_id"]))
             while len(pending_extra) >= max_pending_sheets:
                 pending_extra.popleft().result()

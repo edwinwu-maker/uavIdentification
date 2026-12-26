@@ -38,7 +38,7 @@ def _get_window(device: str, win_length: int) -> torch.Tensor:
     global _WINDOW, _WINDOW_DEVICE
     if _WINDOW is None or _WINDOW_DEVICE != device or _WINDOW.numel() != win_length:
         _WINDOW = torch.hann_window(
-            win_length, periodic=True, device=device, dtype=torch.get_default_dtype()
+            win_length, periodic=True, device=device, dtype=torch.float32
         )
         _WINDOW_DEVICE = device
     return _WINDOW

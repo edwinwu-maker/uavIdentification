@@ -24,6 +24,15 @@ def digest(*arrays: np.ndarray | torch.Tensor) -> str:
     return hasher.hexdigest()
 
 
+def feature_variances(features: np.ndarray) -> np.ndarray:
+    """按列分块做双精度方差统计，不为全量特征分配双精度中心化矩阵。"""
+    variances = np.empty(features.shape[1], dtype=np.float64)
+    for start in range(0, features.shape[1], 32):
+        cols = slice(start, start + 32)
+        variances[cols] = features[:, cols].var(axis=0, dtype=np.float64)
+    return variances
+
+
 def compute_mod_distance_share(
     features: np.ndarray,
     fused_embedding_dim: int,
@@ -32,7 +41,7 @@ def compute_mod_distance_share(
     """计算调制分支在 L2 特征总方差（等价两两平方距离）中的占比。"""
     if mod_embedding_dim <= 0:
         return 0.0
-    variance = features.var(axis=0, dtype=np.float64)
+    variance = feature_variances(features)
     total = float(variance.sum())
     if total <= 0.0:
         return 0.0
