@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import ClassVar
 
+from src.data.drone_rfa_io import DEFAULT_IQ_READER, IQ_READERS
 from src.preprocess.stft import (
     DEFAULT_N_FFT,
     DEFAULT_OUTPUT_FREQ_BINS,
@@ -14,7 +15,7 @@ from src.preprocess.stft import (
 def _validate_reader(reader_workers: int, iq_reader: str) -> None:
     if reader_workers < 0:
         raise ValueError("--reader-workers must be non-negative")
-    if iq_reader not in ("h5py", "auto"):
+    if iq_reader not in IQ_READERS:
         raise ValueError("--iq-reader must be h5py or auto")
 
 
@@ -30,7 +31,7 @@ class StftConfig(PrecomputeConfig):
     feature: ClassVar[str] = "stft"
     batch_size: int
     reader_workers: int = 0
-    iq_reader: str = "h5py"
+    iq_reader: str = DEFAULT_IQ_READER
     output_freq_bins: int = DEFAULT_OUTPUT_FREQ_BINS
     output_time_bins: int = DEFAULT_OUTPUT_TIME_BINS
 
@@ -62,7 +63,7 @@ class ScfConfig(PrecomputeConfig):
     pair_chunk_size: int
     fam_frame_policy: str = "smooth"
     reader_workers: int = 0
-    iq_reader: str = "h5py"
+    iq_reader: str = DEFAULT_IQ_READER
 
     def __post_init__(self):
         _validate_reader(self.reader_workers, self.iq_reader)

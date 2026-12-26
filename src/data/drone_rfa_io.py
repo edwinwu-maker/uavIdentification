@@ -12,6 +12,9 @@ from src.data.labels import ALL_LABEL_MAPPING, DATASET_CLASS_CODES, LABEL_MAPPIN
 
 
 DEFAULT_SAMPLE_RATE = 100e6
+DEFAULT_IQ_READER = "auto"
+IQ_READERS = ("auto", "h5py")
+_H5PY_BLOCK_POINTS = 1_000_000
 
 
 def signal_code_from_filename(mat_file: str | os.PathLike[str]) -> str | None:
@@ -126,18 +129,14 @@ def read_iq_samples(
     sample_length: int,
     start_sample_idx: int,
     end_sample_idx: int,
+    iq_reader: str = DEFAULT_IQ_READER,
 ) -> np.ndarray:
     """按样本区间读取 .mat(HDF5) 中的 IQ 数据，返回 (B, 1, sample_length) complex64 数组。"""
-    if rf_channel not in (0, 1):
-        raise ValueError(f"rf_channel must be 0 or 1, got {rf_channel}")
-    num_samples = end_sample_idx - start_sample_idx
-    start_pt = start_sample_idx * sample_length
-    end_pt = end_sample_idx * sample_length
-
-    iq_samples = np.empty((num_samples, 1, sample_length), dtype=np.complex64)
-    iq_samples[:, 0, :].real = h5_file[f"RF{rf_channel}_I"][0, start_pt:end_pt].reshape(num_samples, sample_length)
-    iq_samples[:, 0, :].imag = h5_file[f"RF{rf_channel}_Q"][0, start_pt:end_pt].reshape(num_samples, sample_length)
-    return iq_samples
+    if start_sample_idx < 0 or end_sample_idx < start_sample_idx:
+        raise ValueError(f"Invalid IQ sample range [{start_sample_idx}, {end_sample_idx})")
+    return _read_iq_runs(
+        h5_file, rf_channel, sample_length, [(start_sample_idx, end_sample_idx)], iq_reader, out=None,
+    )
 
 
 def _can_read_chunks(ds: h5py.Dataset) -> bool:
@@ -173,44 +172,56 @@ def _prefetch_chunk_range(ds: h5py.Dataset, start: int, end: int) -> None:
         offset += size
 
 
+def _read_iq_h5py(ds: h5py.Dataset, start: int, dest: np.ndarray) -> None:
+    # complex64 的实部和虚部是非连续视图。按源精度分块读取，再由 NumPy 赋值转换。
+    buffer = None
+    if not dest.flags.c_contiguous or dest.dtype != ds.dtype:
+        buffer = np.empty(min(dest.size, _H5PY_BLOCK_POINTS), dtype=ds.dtype)
+    for offset in range(0, dest.size, _H5PY_BLOCK_POINTS):
+        target = dest[offset:offset + _H5PY_BLOCK_POINTS]
+        left = start + offset
+        block = target if buffer is None else buffer[:target.size]
+        ds.read_direct(block, np.s_[0, left:left + target.size])
+        if buffer is not None:
+            target[:] = block
+
+
 def read_iq_component(
-    ds: h5py.Dataset, start: int, dest: np.ndarray, *, iq_reader: str, prefetch: bool = False,
+    ds: h5py.Dataset, start: int, dest: np.ndarray, *, iq_reader: str = DEFAULT_IQ_READER, prefetch: bool = False,
 ) -> None:
     """将单个 I 或 Q 区间读入一维缓冲区，保留精度时应使用与源相同的 dtype。"""
+    if iq_reader not in IQ_READERS:
+        raise ValueError(f"Invalid IQ reader: {iq_reader}")
     end = start + dest.size
     if start < 0 or end > ds.shape[1]:
         raise ValueError(f"IQ range exceeds {ds.name} in {ds.file.filename}")
-    if iq_reader != "auto" or not _can_read_chunks(ds):
-        if dest.flags.c_contiguous and dest.dtype == ds.dtype:
-            ds.read_direct(dest, np.s_[0, start:end])
-        else:
-            # 预处理的 complex64 实部、虚部是非连续视图。
-            dest[:] = ds[0, start:end]
+    if not dest.size:
         return
+    if iq_reader == "h5py" or not _can_read_chunks(ds):
+        return _read_iq_h5py(ds, start, dest)
     if prefetch and sys.platform == "darwin":
         _prefetch_chunk_range(ds, start, end)
 
     # 样本边界通常不与 chunk 对齐，只复制两者交集。mask 为 1 表示该块跳过了压缩。
     width = ds.chunks[1]
     for pos in range(start // width * width, end, width):
+        left, right = max(start, pos), min(end, pos + width)
         try:
             mask, data = ds.id.read_direct_chunk((0, pos))
         except (OSError, RuntimeError):
             # 仅未分配块回退读取填充值，避免每批扫描整个文件的 chunk 索引。
             if ds.id.get_chunk_info_by_coord((0, pos)).byte_offset is not None:
                 raise
-            dest[:] = ds[0, start:end]
-            return
+            mask = 1
         if mask:
-            dest[:] = ds[0, start:end]
-            return
+            _read_iq_h5py(ds, left, dest[left - start:right - start])
+            continue
         try:
             raw = zlib.decompress(data)
         except zlib.error as exc:
             raise ValueError(f"Invalid gzip chunk in {ds.file.filename} {ds.name} at {pos}: {exc}") from exc
         if len(raw) != width * ds.dtype.itemsize:
             raise ValueError(f"Unexpected chunk length in {ds.file.filename} {ds.name} at {pos}")
-        left, right = max(start, pos), min(end, pos + width)
         dest[left - start:right - start] = np.frombuffer(raw, ds.dtype)[left - pos:right - pos]
 
 
@@ -220,13 +231,13 @@ def read_selected_iq_samples(
     rf_channel: int,
     sample_length: int,
     sample_indices: Sequence[int],
-    iq_reader: str = "h5py",
+    iq_reader: str = DEFAULT_IQ_READER,
     out: np.ndarray | None = None,
 ) -> np.ndarray:
     """合并严格递增索引中的连续区间；auto 尝试直接解压，可写入预分配的 complex64 缓冲区。"""
-    if not sample_indices:
-        raise ValueError("sample_indices must be non-empty")
     indices = [int(idx) for idx in sample_indices]
+    if not indices:
+        raise ValueError("sample_indices must be non-empty")
     if indices[0] < 0 or any(curr <= prev for prev, curr in zip(indices, indices[1:])):
         raise ValueError(f"sample_indices must be strictly increasing non-negative ints: {indices}")
 
@@ -239,15 +250,19 @@ def read_selected_iq_samples(
             runs.append((run_start, run_end))
             run_start, run_end = idx, idx + 1
     runs.append((run_start, run_end))
+    return _read_iq_runs(h5_file, rf_channel, sample_length, runs, iq_reader, out)
 
-    if rf_channel not in (0, 1) or iq_reader not in ("h5py", "auto"):
+
+def _read_iq_runs(
+    h5_file: h5py.File, rf_channel: int, sample_length: int, runs: list[tuple[int, int]],
+    iq_reader: str, out: np.ndarray | None,
+) -> np.ndarray:
+    """按顺序将连续区间写入同一份 complex64 数组或共享内存槽。"""
+    if rf_channel not in (0, 1) or iq_reader not in IQ_READERS:
         raise ValueError("Invalid RF channel or IQ reader")
-    if out is None and iq_reader == "h5py" and len(runs) == 1:
-        return read_iq_samples(
-            h5_file, rf_channel=rf_channel, sample_length=sample_length,
-            start_sample_idx=runs[0][0], end_sample_idx=runs[0][1],
-        )
-    shape = (len(indices), 1, sample_length)
+    if sample_length <= 0:
+        raise ValueError("sample_length must be positive")
+    shape = (sum(end - start for start, end in runs), 1, sample_length)
     prefetch = out is not None
     if out is None:
         out = np.empty(shape, dtype=np.complex64)

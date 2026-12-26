@@ -1,17 +1,22 @@
-"""按 Final Manifest 从原始 DroneRFa MAT 无损提取图传 IQ，排除背景。
+"""按 Final Manifest 从原始 DroneRFa MAT 无损提取图传检测的正样本或负样本候选 IQ。
 
 在仓库根目录运行，先抽样估算 gzip 无损压缩容量，去掉 --dry-run 开始导出。
 默认串行，--workers 4 表示最多同时导出 4 个 MAT 文件，优先处理待导出数据量大的文件。
 默认 --iq-reader auto 对仅使用 gzip 的标准 MAT 数据集直接解压，可用 --iq-reader h5py 切换为常规读取。
+默认导出图传。--sample-type negative 提取背景双路和图传对侧明确 drop 的切片，须另用输出目录。
 中断后可加 --resume。旧版未压缩 H5 请保留在原目录，另选新目录导出。
   manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv
-  python scripts/export_video_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --dry-run
-  python scripts/export_video_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --workers 4 --iq-reader auto
+  python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --dry-run
+  python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --workers 4 --iq-reader auto
+  python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_negative --sample-type negative --dry-run
+  python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_negative --sample-type negative --workers 4
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import json
 import random
 import shutil
 import signal
@@ -31,8 +36,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.cleaning.manifest import CleaningManifest, load_cleaning_manifest, validate_separate_dirs
-from src.data.drone_rfa_io import DEFAULT_SAMPLE_RATE, count_paired_iq_samples, read_iq_component
-from src.data.labels import UAV_LABELS
+from src.data.drone_rfa_io import (
+    DEFAULT_IQ_READER, DEFAULT_SAMPLE_RATE, IQ_READERS, count_paired_iq_samples, read_iq_component,
+)
+from src.data.labels import BACKGROUND_LABEL, UAV_LABELS
 from src.utils.files import temporary_output, write_csv, write_json
 from src.utils.paths import default_raw_data_dir
 
@@ -52,17 +59,21 @@ def iq_layout(length: int) -> dict:
 
 
 @dataclass
-class VideoFile:
+class IqExportJob:
     source: Path
     label: int
     pairs: list[tuple[int, int]]  # 按原始切片号升序排列的 (source_sample_idx, rf_channel)
     attrs: dict
     dtypes: dict[str, np.dtype]
-    iq_reader: str = "auto"
+    iq_reader: str = DEFAULT_IQ_READER
 
     @cached_property
     def relative_path(self) -> Path:
         return Path(f"T{self.label:04b}") / f"{self.source.stem}.h5"
+
+    @property
+    def sample_type(self) -> str:
+        return self.attrs.get("sample_type", "positive")
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -85,22 +96,43 @@ class VideoFile:
         }
 
 
-def inspect_source(source: Path, manifest: CleaningManifest, iq_reader: str = "auto") -> VideoFile:
+def negative_pairs_by_file(manifest: CleaningManifest) -> dict[str, list[tuple[int, int]]]:
+    """按原时间片配对。not_selected 也可能有图传，不能将所有未保留通道判负。"""
+    pairs = defaultdict(list)
+    for stem, channels in manifest.keep_indices_by_file_channel.items():
+        label = manifest.file_labels[stem]
+        for ch, indices in channels.items():
+            for idx in indices:
+                if label == BACKGROUND_LABEL:
+                    pairs[stem].append((idx, ch))
+                elif label in UAV_LABELS and (stem, 1 - ch, idx) in manifest.drop_keys:
+                    pairs[stem].append((idx, 1 - ch))
+    return {stem: sorted(rows) for stem, rows in pairs.items()}
+
+
+def inspect_source(
+    source: Path, manifest: CleaningManifest, iq_reader: str = DEFAULT_IQ_READER,
+    negative_pairs: list[tuple[int, int]] | None = None,
+) -> IqExportJob:
     length = manifest.sample_length
     if length is None:
         raise ValueError("Missing sample_length in independent manifest")
     with h5py.File(source, "r") as src:
         count = count_paired_iq_samples(src, sample_length=length)
         selected = manifest.selected_indices_for_file(source.name, {0: count, 1: count})
+        pairs = negative_pairs if negative_pairs is not None else sorted(
+            (idx, ch) for ch, indices in selected.items() for idx in indices
+        )
+        channels = {ch for _, ch in pairs}
         # 一个文件内也可能随时间换路。仅检查实际导出的分量是否能无损共用一个数据集。
         dtypes = {}
         for component in ("I", "Q"):
-            types = {src[f"RF{ch}_{component}"].dtype for ch, indices in selected.items() if indices}
+            types = {src[f"RF{ch}_{component}"].dtype for ch in channels}
             if len(types) != 1 or next(iter(types)).kind not in "fiu":
                 raise ValueError(f"{source.name}: incompatible {component} dtypes {types}")
             dtypes[component] = types.pop()
 
-    pairs = sorted((idx, ch) for ch, indices in selected.items() for idx in indices)
+    label = manifest.file_labels[source.stem]
     stat = source.stat()
     attrs = {
         "source_file": source.name,
@@ -110,7 +142,12 @@ def inspect_source(source: Path, manifest: CleaningManifest, iq_reader: str = "a
         "sample_rate": DEFAULT_SAMPLE_RATE,
         "cleaning_manifest_sha256": manifest.sha256,
     }
-    return VideoFile(source, manifest.file_labels[source.stem], pairs, attrs, dtypes, iq_reader)
+    if negative_pairs is not None:
+        attrs.update(
+            sample_type="negative", detection_label=0,
+            negative_source="background" if label == BACKGROUND_LABEL else "paired_opposite",
+        )
+    return IqExportJob(source, label, pairs, attrs, dtypes, iq_reader)
 
 
 def copy_iq_row(
@@ -124,7 +161,7 @@ def copy_iq_row(
         output[row, left:left + batch.size] = batch
 
 
-def sample_chunk_sizes(item: VideoFile, idx: int, channel: int) -> tuple[int, int]:
+def sample_chunk_sizes(item: IqExportJob, idx: int, channel: int) -> tuple[int, int]:
     """在内存中压缩切片首、中、尾的完整块，返回 IQ 原始字节数和压缩字节数。"""
     length = item.shape[1]
     layout = iq_layout(length)
@@ -147,7 +184,7 @@ def sample_chunk_sizes(item: VideoFile, idx: int, channel: int) -> tuple[int, in
     return raw, stored
 
 
-def estimate_compressed_size(files: list[VideoFile]) -> tuple[int, int]:
+def estimate_compressed_size(files: list[IqExportJob]) -> tuple[int, int]:
     """按机型和通道分别估算，按各组待写入的 IQ 原始字节数加权。"""
     groups = defaultdict(list)
     for item in files:
@@ -169,8 +206,10 @@ def estimate_compressed_size(files: list[VideoFile]) -> tuple[int, int]:
     return round(estimate), sampled
 
 
-def validate_existing(path: Path, item: VideoFile) -> None:
+def validate_existing(path: Path, item: IqExportJob) -> None:
     with h5py.File(path, "r") as h5:
+        if h5.attrs.get("sample_type", "positive") != item.sample_type:
+            raise ValueError(f"正负样本不能共用输出目录：{path}")
         if not h5.attrs.get("complete") or any(h5.attrs.get(k) != v for k, v in item.attrs.items()):
             raise ValueError(f"Incomplete export or source/manifest mismatch: {path}")
         for key, dtype in item.dtypes.items():
@@ -185,7 +224,7 @@ def validate_existing(path: Path, item: VideoFile) -> None:
                 raise ValueError(f"Unexpected {key} metadata: {path}")
 
 
-def export_one(item: VideoFile, path: Path) -> None:
+def export_one(item: IqExportJob, path: Path) -> None:
     with (
         temporary_output(path) as pending,
         h5py.File(item.source, "r") as src,
@@ -206,19 +245,25 @@ def export_one(item: VideoFile, path: Path) -> None:
         dst.attrs["complete"] = True
 
 
-def inspect_sources(root: Path, manifest: CleaningManifest, iq_reader: str) -> list[VideoFile]:
-    file_ids = manifest.keep_file_ids(include_labels=set(UAV_LABELS))
+def inspect_sources(
+    root: Path, manifest: CleaningManifest, iq_reader: str, sample_type: str = "positive",
+) -> list[IqExportJob]:
+    negative = negative_pairs_by_file(manifest) if sample_type == "negative" else None
+    file_ids = set(negative) if negative is not None else manifest.keep_file_ids(include_labels=set(UAV_LABELS))
     if not file_ids:
-        raise ValueError("No retained UAV samples in cleaning manifest")
+        raise ValueError(f"No {sample_type} samples in cleaning manifest")
     sources = [root / f"{stem}.mat" for stem in sorted(file_ids)]
     missing = [p.name for p in sources if not p.is_file()]
     if missing:
         raise FileNotFoundError(f"Missing {len(missing)} required MAT files in {root}: {missing[:5]}")
 
-    return [inspect_source(p, manifest, iq_reader) for p in tqdm(sources, desc="检查 MAT", unit="文件")]
+    return [
+        inspect_source(p, manifest, iq_reader, negative[p.stem] if negative is not None else None)
+        for p in tqdm(sources, desc="检查 MAT", unit="文件")
+    ]
 
 
-def pending_files(dest: Path, files: list[VideoFile], resume: bool) -> list[VideoFile]:
+def pending_files(dest: Path, files: list[IqExportJob], resume: bool) -> list[IqExportJob]:
     if dest.exists() and not dest.is_dir():
         raise NotADirectoryError(dest)
     expected = {dest / item.relative_path for item in files}
@@ -227,6 +272,18 @@ def pending_files(dest: Path, files: list[VideoFile], resume: bool) -> list[Vide
         raise ValueError(f"Unexpected H5 in output directory: {min(existing - expected)}")
     if not resume and (existing or (dest / "manifest.csv").exists() or (dest / "dataset_summary.json").exists()):
         raise FileExistsError(f"Output already exists in {dest}. Use --resume or a new directory.")
+    # 仅剩报告时也不能跨模式覆盖。旧版正样本没有 sample_type 或负样本来源列。
+    summary = dest / "dataset_summary.json"
+    if summary.exists():
+        report = json.loads(summary.read_text(encoding="utf-8"))
+        if report.get("sample_type", "positive") != files[0].sample_type:
+            raise ValueError(f"正负样本不能共用输出目录：{summary}")
+    index = dest / "manifest.csv"
+    if index.exists():
+        with index.open(newline="", encoding="utf-8-sig") as f:
+            negative = "negative_source" in next(csv.reader(f), [])
+        if negative != (files[0].sample_type == "negative"):
+            raise ValueError(f"正负样本不能共用输出目录：{index}")
     pending = []
     for item in files:
         path = dest / item.relative_path
@@ -243,7 +300,7 @@ def space_with_margin(size: int) -> int:
     return size + (size + 9) // 10
 
 
-def report_space(pending: list[VideoFile], free: int, dry_run: bool) -> None:
+def report_space(pending: list[IqExportJob], free: int, dry_run: bool) -> None:
     needed = sum(item.iq_bytes for item in pending)
     print(f"待写入 {len(pending)} 个文件，压缩前 {needed / 1e9:.3f} GB，磁盘可用 {free / 1e9:.3f} GB")
     if not pending or (not dry_run and free >= needed):
@@ -258,12 +315,14 @@ def report_space(pending: list[VideoFile], free: int, dry_run: bool) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="按 Final Manifest 无损导出无人机图传 IQ，排除 T0000")
+    parser = argparse.ArgumentParser(description="按 Final Manifest 无损导出图传检测的正样本或负样本候选 IQ")
     parser.add_argument("--data-dir", type=Path, default=default_raw_data_dir(), help="原始 .mat 文件目录")
     parser.add_argument("--cleaning-manifest", type=Path, required=True, help="双通道最终清洗清单")
-    parser.add_argument("--output-dir", type=Path, required=True, help="独立的图传 IQ 输出目录")
+    parser.add_argument("--output-dir", type=Path, required=True, help="独立的 IQ 输出目录，正负样本须分开")
+    parser.add_argument("--sample-type", choices=("positive", "negative"), default="positive",
+                        help="默认 positive 导出图传，negative 导出 T0000 双路和图传对侧明确 drop 的切片")
     parser.add_argument("--workers", type=int, default=1, help="同时导出的 MAT 文件数，默认 1（串行）")
-    parser.add_argument("--iq-reader", choices=("auto", "h5py"), default="auto",
+    parser.add_argument("--iq-reader", choices=IQ_READERS, default=DEFAULT_IQ_READER,
                         help="默认 auto 尝试直接解压 MAT 的 gzip 块，h5py 始终使用常规读取")
     parser.add_argument("--dry-run", action="store_true", help="检查源文件，在内存中抽样估算压缩容量，不写入数据")
     parser.add_argument("--resume", action="store_true", help="跳过校验通过且压缩配置一致的完整文件")
@@ -273,12 +332,15 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def summarize(files: list[VideoFile], manifest: CleaningManifest) -> dict:
+def summarize(files: list[IqExportJob], manifest: CleaningManifest) -> dict:
     classes = Counter()
     channels = Counter()
+    sources = Counter()
     for item in files:
         classes[f"T{item.label:04b}"] += len(item.pairs)
         channels.update(str(ch) for _, ch in item.pairs)
+        if item.sample_type == "negative":
+            sources[item.attrs["negative_source"]] += len(item.pairs)
     layout = iq_layout(files[0].shape[1])
     summary = {
         "cleaning_manifest_sha256": manifest.sha256,
@@ -293,7 +355,12 @@ def summarize(files: list[VideoFile], manifest: CleaningManifest) -> dict:
         "source_mat_bytes": sum(item.attrs["source_size"] for item in files),
         "iq_bytes": sum(item.iq_bytes for item in files),
     }
-    print(f"图传 {summary['num_samples']} 条，CH0 {channels['0']}，CH1 {channels['1']}，共 {len(files)} 个文件")
+    name = "图传"
+    if sources:
+        name = "负样本候选"
+        summary.update(sample_type="negative", negative_source_counts=sources)
+        print(f"T0000 背景 {sources['background']} 条，图传对侧 {sources['paired_opposite']} 条")
+    print(f"{name} {summary['num_samples']} 条，CH0 {channels['0']}，CH1 {channels['1']}，共 {len(files)} 个文件")
     print(f"参与导出的源 MAT 共 {summary['source_mat_bytes'] / 1e9:.3f} GB（含双通道和未选切片）")
     print(f"I/Q 类型 {summary['dtypes']}，未压缩 IQ 共 {summary['iq_bytes'] / 1e9:.3f} GB")
     print(f"压缩配置 {layout['compression']} {layout['compression_opts']} 级，"
@@ -301,7 +368,7 @@ def summarize(files: list[VideoFile], manifest: CleaningManifest) -> dict:
     return summary
 
 
-def can_start_export(item: VideoFile, volume: Path, reserved: int = 0) -> bool:
+def can_start_export(item: IqExportJob, volume: Path, reserved: int = 0) -> bool:
     required = space_with_margin(item.iq_bytes)
     free = shutil.disk_usage(volume).free
     if free >= reserved + required:
@@ -312,7 +379,7 @@ def can_start_export(item: VideoFile, volume: Path, reserved: int = 0) -> bool:
                   f"可用 {free / 1e9:.3f} GB。释放空间后可用 --resume 续跑")
 
 
-def export_parallel(pending: list[VideoFile], dest: Path, volume: Path, workers: int, progress: tqdm) -> None:
+def export_parallel(pending: list[IqExportJob], dest: Path, volume: Path, workers: int, progress: tqdm) -> None:
     # Ctrl+C 由主进程处理，已开始的子任务可正常关闭 H5 并原子替换临时文件。
     with ProcessPoolExecutor(
         max_workers=workers, mp_context=get_context("spawn"),
@@ -346,9 +413,9 @@ def export_parallel(pending: list[VideoFile], dest: Path, volume: Path, workers:
                 future.cancel()
 
 
-def export_pending(pending: list[VideoFile], dest: Path, volume: Path, total: int, workers: int = 1) -> None:
+def export_pending(pending: list[IqExportJob], dest: Path, volume: Path, total: int, workers: int = 1) -> None:
     remaining = sum(len(item.pairs) for item in pending)
-    with tqdm(total=total, initial=total - remaining, desc="导出图传 IQ", unit="条") as progress:
+    with tqdm(total=total, initial=total - remaining, desc="导出 IQ", unit="条") as progress:
         workers = min(workers, len(pending))
         if sys.platform == "win32":
             workers = min(workers, 61)  # Windows 的 ProcessPoolExecutor 上限。
@@ -361,7 +428,7 @@ def export_pending(pending: list[VideoFile], dest: Path, volume: Path, total: in
             progress.update(len(item.pairs))
 
 
-def write_reports(dest: Path, files: list[VideoFile], summary: dict) -> None:
+def write_reports(dest: Path, files: list[IqExportJob], summary: dict) -> None:
     # 续跑时也从全部任务重建索引，包含先前完成的文件。
     rows = [
         {
@@ -371,6 +438,7 @@ def write_reports(dest: Path, files: list[VideoFile], summary: dict) -> None:
             "source_sample_idx": idx,
             "rf_channel": ch,
             "original_label": item.label,
+            **{k: item.attrs[k] for k in ("detection_label", "negative_source") if k in item.attrs},
         }
         for item in files
         for row, (idx, ch) in enumerate(item.pairs)
@@ -395,7 +463,7 @@ def main() -> None:
     if manifest.path in ((dest / "manifest.csv").resolve(), (dest / "dataset_summary.json").resolve()):
         raise ValueError("Input cleaning manifest conflicts with an output file")
 
-    files = inspect_sources(root, manifest, args.iq_reader)
+    files = inspect_sources(root, manifest, args.iq_reader, args.sample_type)
     pending = pending_files(dest, files, args.resume)
     summary = summarize(files, manifest)
     volume = next(p for p in (dest, *dest.parents) if p.exists())

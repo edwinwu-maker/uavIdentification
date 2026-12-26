@@ -54,7 +54,7 @@ python <script-or-command>
 │   ├── train_stft_deepcluster.py     # 通用单路 DeepCluster 训练与审核材料生成
 │   ├── refine_deepcluster_probe.py   # 混合簇逐审和可选的双探针误删保护
 │   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
-│   ├── export_video_iq.py            # 按最终清单导出单通道图传 IQ
+│   ├── export_detection_iq.py        # 按最终清单导出图传检测的单通道正样本或负样本候选 IQ
 │   └── eval_cleaning_audit.py        # 独立清洗盲审抽样与效果评估脚本
 ├── src/
 │   ├── data/
@@ -133,6 +133,18 @@ python <script-or-command>
 
 以下命令默认从仓库根目录运行。macOS 可将示例中的 `python` 换成本机虚拟环境解释器（`~/Desktop/venv/bin/python` 或 `~/venv-3.12/bin/python`）。
 
+### 原始 MAT 读取
+
+STFT、SCF/FAM、FFT 频谱图和正负样本 IQ 导出均默认使用 `--iq-reader auto`。对于仅使用 gzip 过滤器的标准单行数值数据集，直接按块解压。其他布局自动使用 h5py，跳过压缩或未分配的块由 h5py 单独读取。损坏的压缩块会报错。可用 `--iq-reader h5py` 强制常规读取。
+
+读取方式不改变数据精度。IQ 归档保留源类型，特征计算与 FFT 使用 `complex64`（I、Q 各为 `float32`）。h5py 每次最多读取 1,000,000 个点，向非连续视图写入时复用源精度缓冲区。
+
+例如，生成 RF0 和 RF1 的对比频谱图可运行
+
+```bash
+python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --paired
+```
+
 ### 预计算 STFT 特征
 
 支持 `--rf-mode normal|reverse|independent`（默认 `normal`；`reverse` 为反向基线，写入 `_reverse_h5`；推荐清洗流程使用 `independent`，写入 `_independent_h5`）。
@@ -144,16 +156,15 @@ python scripts/precompute_h5.py --feature stft \
   --device mps
 ```
 
-默认通过 `h5py` 串行读取（`--iq-reader h5py --reader-workers 0 --batch-size 1`）。对 gzip 压缩的 MAT 文件，可显式启用直接块解压与多进程预读加速：
+默认串行读取（`--iq-reader auto --reader-workers 0 --batch-size 1`）。可通过 `--reader-workers` 启用多进程预读。
 
 ```bash
 python scripts/precompute_h5.py --feature stft \
   --data-dir ~/Desktop/dataset/droneRFa \
   --rf-mode independent --device mps \
-  --iq-reader auto --reader-workers 3 --batch-size 1
+  --reader-workers 3 --batch-size 1
 ```
 
-- `--iq-reader auto` 对仅含 gzip 过滤器的标准数据集尝试直接解压，其他布局自动回退 `h5py`。
 - `--reader-workers` 为正时启动常驻读取进程，共享内存约占 `(进程数 + 1) × batch_size × sample_length × 8` 字节（上例约 320 MB），内存不足时优先减小批量或进程数。
 - 每个 STFT H5 先写入临时文件并在关闭后原子替换目标文件，避免中途失败污染已有输出。
 
@@ -168,13 +179,13 @@ python scripts/precompute_h5.py --feature scf \
   --device mps
 ```
 
-SCF 同样支持复用共享内存 MAT 预读与直接 gzip 块解压（默认 `--iq-reader h5py --reader-workers 0`），每个读取任务固定一条 IQ 样本（`--batch-size` 仅用于 STFT）：
+SCF 默认串行读取（`--iq-reader auto --reader-workers 0`），每个读取任务固定一条 IQ 样本（`--batch-size` 仅用于 STFT）。以下示例启用一个预读进程。
 
 ```bash
 python scripts/precompute_h5.py --feature scf \
   --data-dir ~/Desktop/dataset/droneRFa \
   --rf-mode independent --device mps \
-  --iq-reader auto --reader-workers 1
+  --reader-workers 1
 ```
 
 - 默认 100 ms（10,000,000 点）下，1 / 2 / 3 个预读进程的共享内存占用分别为 160 / 240 / 320 MB，跨 MAT 文件复用进程池。
@@ -271,29 +282,40 @@ done
 
 保持原始数据目录与 `--sample-length` 一致。训练时显式指定对应清洗目录。清单中 `candidate_decision`、`candidate_reason` 保留择优前的结论，t-SNE 也显示该阶段的决定。最终仅 `decision=keep` 写入训练数据。`not_selected` 表示两路均有效时未被选中的一路。
 
-#### 仅导出图传 IQ
+#### 导出图传检测正负样本 IQ
 
-`export_video_iq.py` 从原始 `.mat` 中按最终清单的 `source_sample_idx` 和 `rf_channel` 提取 `decision=keep` 的无人机时间片，排除 `T0000` 背景。本轮预计导出 325 个 H5，共 4,726 条图传（CH0 2,562 条，CH1 2,164 条）。
+`export_detection_iq.py` 从原始双路 `.mat` 中按最终清单的 `source_sample_idx` 和 `rf_channel` 提取 IQ。两种模式需要独立的输出目录。
+
+- 默认 `--sample-type positive` 提取 `decision=keep` 的无人机时间片，排除 `T0000`。本轮预计导出 325 个 H5，共 4,726 条图传（CH0 2,562 条，CH1 2,164 条）。
+- `--sample-type negative` 提取清单中 `T0000` 的双路背景，以及无人机同一源文件、同一时间片中与 `keep` 配对的 `drop` 通道。排除双路 `drop`、`quarantine` 和可能也有图传的 `not_selected`。本轮预计导出 341 个 H5，共 5,186 条候选（背景 460 条，对侧 4,726 条，CH0 2,394 条，CH1 2,792 条）。仅有正样本 IQ 归档无法恢复对侧或背景 IQ。
 
 ```bash
 manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv
-python scripts/export_video_iq.py --data-dir /path/to/DroneRFa \
+python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
   --cleaning-manifest "$manifest" --output-dir outputs/video_iq --dry-run
 
 # 预检通过后，按 MAT 文件并行导出
-python scripts/export_video_iq.py --data-dir /path/to/DroneRFa \
+python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
   --cleaning-manifest "$manifest" --output-dir outputs/video_iq --workers 4 --iq-reader auto
+
+# 负样本单独预检和导出，已有正样本无需重新导出
+python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
+  --cleaning-manifest "$manifest" --output-dir outputs/negative_iq --sample-type negative --dry-run
+python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
+  --cleaning-manifest "$manifest" --output-dir outputs/negative_iq --sample-type negative --workers 4
 ```
 
 `--data-dir` 指向直接存放原始 `.mat` 文件的目录，省略时使用项目默认原始数据目录。`--cleaning-manifest` 和 `--output-dir` 必填。`--workers` 必须是正整数，默认 `1` 串行导出。多核机器可先试 `--workers 4`，再与 `--workers 8` 比较吞吐量。并行导出优先提交待写入 IQ 字节数较大的 MAT，最终清单顺序保持不变。`--dry-run` 仅在主进程预检。
 
 默认 `--iq-reader auto` 在抽样和导出时直接解压仅使用 gzip 的标准数值 MAT 数据块，其他布局自动使用常规 h5py 读取。源块解压失败时会报错。可用 `--iq-reader h5py` 强制常规读取。两种模式共用相同的 H5 压缩配置。
 
-中断后可加 `--resume` 续跑，允许调整 `--workers` 和 `--iq-reader`。续跑会校验来源、清单、索引和压缩配置，仅对待写入的文件估算剩余空间。旧版未压缩 H5 请保留在原目录，另选新目录导出。
+中断后可在相同模式下加 `--resume` 续跑，允许调整 `--workers` 和 `--iq-reader`。续跑会校验样本类型、来源、清单、索引和压缩配置，仅对待写入的文件估算剩余空间。已有未记录样本类型的图传归档按正样本处理。旧版未压缩 H5 请保留在原目录，另选新目录导出。
 
-输出按机型分目录，每个有保留样本的源文件对应一个 H5。I、Q 分开保存，沿用原始数据类型，按原时间片编号升序排列，逐条记录原索引和物理通道。I、Q 使用 gzip 3 级和 Shuffle 无损压缩，每块包含同一条切片的 125,000 个点，短切片按实际长度分块。上述 IQ 归档不能直接作为 `precompute_h5.py` 的输入。回算 STFT 或 SCF/FAM 时仍按上节使用原始 `.mat` 和最终清单。
+输出按原始 T 编码分目录，每个有入选样本的源文件对应一个 H5。I、Q 分开保存，沿用原始数据类型，按原时间片编号、物理通道升序排列，逐条记录原索引和物理通道。I、Q 使用 gzip 3 级和 Shuffle 无损压缩，每块包含同一条切片的 125,000 个点，短切片按实际长度分块。上述 IQ 归档不能直接作为 `precompute_h5.py` 的输入。回算图传 STFT 或 SCF/FAM 时仍按上节使用原始 `.mat` 和最终清单。
 
-- 预检按机型、通道分组，使用固定种子 42 从每组最多抽取 3 条保留切片，在内存中压缩首、中、尾的完整块。按各组未压缩字节数加权估计压缩后 IQ 大小，不含 H5 元数据，不创建输出目录。4,726 条双分量 float64 的 756.16 GB 表示未压缩 IQ 量，实际占用取决于信号。
+负样本 H5 的 `/labels` 和清单的 `original_label` 保留原始 T 编码。H5 属性和 `manifest.csv` 额外记录 `detection_label=0`、`negative_source`（背景 `background` 或图传对侧 `paired_opposite`）。H5 属性和 `dataset_summary.json` 标记 `sample_type=negative`，汇总中用 `negative_source_counts` 统计两种来源。全量归档包含原盲审时间片，候选标签来自清洗决定。训练前应按原始文件分组，避免正负配对或同源切片跨集合，独立盲审样本仅用于评估。
+
+- 预检按机型、通道分组，使用固定种子 42 从每组最多抽取 3 条入选切片，在内存中压缩首、中、尾的完整块。按各组未压缩字节数加权估计压缩后 IQ 大小，不含 H5 元数据，不创建输出目录。按双分量 float64 计算，本轮正、负样本未压缩 IQ 分别为 756.16 GB 和 829.76 GB，实际占用取决于信号。
 - 正式导出时，若可用空间低于待写入的未压缩量，也会抽样并在低于建议值时告警。建议空间为预计压缩量与最大待写入文件未压缩 IQ 量中较大者再加 10%。
 - 主进程按每个文件未压缩 IQ 量的 110% 为已提交且尚未完成的任务预留空间。若剩余空间不足以再提交一个文件，会自动降低并发，等待已有任务完成后重新检查。若单独写入下一个文件仍空间不足，导出停止，可释放空间后续跑。
 - `manifest.csv` 记录逐条来源。`dataset_summary.json` 中的 `source_mat_bytes` 仅统计参与导出的完整 MAT 文件，含双通道及未选切片。`iq_layout` 记录压缩配置，`iq_bytes` 为保留 IQ 未压缩量，`h5_bytes` 为所有输出 H5 的实际总大小，`compression_ratio` 为后两者之比。

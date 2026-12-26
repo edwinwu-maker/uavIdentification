@@ -2,8 +2,9 @@
 
 Usage:
   python scripts/precompute_h5.py --feature stft --stft-freq-bins 256 --stft-time-bins 512
-  python scripts/precompute_h5.py --feature stft --rf-mode independent --iq-reader auto --reader-workers 3 --batch-size 1
-  python scripts/precompute_h5.py --feature scf --rf-mode independent --iq-reader auto --reader-workers 1 --device mps
+  python scripts/precompute_h5.py --feature stft --rf-mode independent --reader-workers 3 --batch-size 1
+  python scripts/precompute_h5.py --feature scf --rf-mode independent --reader-workers 1 --device mps
+  python scripts/precompute_h5.py --feature stft --iq-reader h5py
   python scripts/precompute_h5.py --feature scf --rf-mode independent --cleaning-manifest .../deepcluster_cleaning_manifest.csv
   python scripts/precompute_h5.py --feature stft --data-dir ~/Desktop/dataset/droneRFa --device mps
   python scripts/precompute_h5.py --feature stft --rf-mode reverse --device mps
@@ -25,6 +26,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from src.data.drone_rfa_io import DEFAULT_IQ_READER, IQ_READERS
 from src.preprocess.config import ScfConfig, StftConfig
 from src.preprocess.precompute import precompute
 from src.preprocess.scf import (
@@ -63,8 +65,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cleaning-manifest", type=str, default=None,
                         help="Optional deepcluster_cleaning_manifest.csv to keep only decision==keep IQ samples")
     parser.add_argument("--reader-workers", type=int, default=0, help="MAT reader processes (default: 0, serial)")
-    parser.add_argument("--iq-reader", choices=("h5py", "auto"), default="h5py",
-                        help="MAT IQ reader (auto tries direct gzip chunks, default: h5py)")
+    parser.add_argument("--iq-reader", choices=IQ_READERS, default=DEFAULT_IQ_READER,
+                        help="MAT IQ reader (auto tries direct gzip chunks, default: %(default)s)")
     # STFT 专用参数
     parser.add_argument("--batch-size", type=int, default=1, help="STFT batch size (stft only)")
     parser.add_argument("--stft-freq-bins", type=int, default=DEFAULT_OUTPUT_FREQ_BINS,

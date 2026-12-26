@@ -4,6 +4,7 @@ Usage:
   ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa
   ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --paired
   ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --device mps
+  ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --iq-reader h5py
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ import torch
 from tqdm import tqdm
 
 from src.data.drone_rfa_io import (
+    DEFAULT_IQ_READER,
+    IQ_READERS,
     count_iq_samples,
     count_paired_iq_samples,
     read_iq_samples,
@@ -51,9 +54,12 @@ class FftExportConfig:
     plot_bins: int = DEFAULT_PLOT_BINS
     device: str = "cpu"
     paired: bool = False
+    iq_reader: str = DEFAULT_IQ_READER
 
     def __post_init__(self) -> None:
         _validate_fft_params(self.sample_length, self.sample_rate, self.plot_bins)
+        if self.iq_reader not in IQ_READERS:
+            raise ValueError(f"Invalid IQ reader: {self.iq_reader}")
 
 
 def _validate_fft_params(sample_length: int, sample_rate: float, plot_bins: int) -> None:
@@ -153,6 +159,7 @@ def _read_channel_magnitude_db(
         sample_length=config.sample_length,
         start_sample_idx=sample_idx,
         end_sample_idx=sample_idx + 1,
+        iq_reader=config.iq_reader,
     )
     iq_tensor = torch.as_tensor(iq[0, 0], dtype=torch.complex64, device=config.device)
     return compute_fft_magnitude_db(iq_tensor, plot_bins=config.plot_bins)
@@ -199,11 +206,12 @@ def process_one_mat(
     plot_bins: int = DEFAULT_PLOT_BINS,
     device: str = "cpu",
     paired: bool = False,
+    iq_reader: str = DEFAULT_IQ_READER,
     plotter: FftSpectrumPlotter | None = None,
     freqs_mhz: np.ndarray | None = None,
 ) -> int:
     """读取一个原始 MAT 文件，固定导出 RF0/RF1 的 clean IQ FFT PNG（单通道或双通道对比），返回导图数。"""
-    config = FftExportConfig(sample_length, sample_rate, plot_bins, device, paired)
+    config = FftExportConfig(sample_length, sample_rate, plot_bins, device, paired, iq_reader)
     if plotter is not None and plotter.dual != paired:
         raise ValueError(f"plotter.dual ({plotter.dual}) does not match paired ({paired})")
     if freqs_mhz is None:
@@ -237,6 +245,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Output root (default: <data-dir-parent>/DroneRFa_fft_png, or DroneRFa_fft_paired_png with --paired)",
     )
     parser.add_argument("--paired", action="store_true", help="Export paired RF0/RF1 comparison PNGs")
+    parser.add_argument("--iq-reader", choices=IQ_READERS, default=DEFAULT_IQ_READER,
+                        help="MAT IQ reader (auto tries direct gzip chunks, default: %(default)s)")
     parser.add_argument("--sample-length", type=int, default=SAMPLE_LENGTH, help="IQ points per FFT sample")
     parser.add_argument("--plot-bins", type=int, default=DEFAULT_PLOT_BINS, help="Frequency bins for min-max downsampling")
     parser.add_argument("--device", type=str, default=default_device(), help='Torch device, e.g. "cpu", "cuda:0", or "mps"')
@@ -266,6 +276,7 @@ def main(argv: list[str] | None = None) -> None:
         plot_bins=args.plot_bins,
         device=device,
         paired=args.paired,
+        iq_reader=args.iq_reader,
     )
     freqs_mhz = build_fft_freq_axis(
         config.sample_length, sample_rate=config.sample_rate, plot_bins=config.plot_bins

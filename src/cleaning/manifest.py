@@ -147,6 +147,7 @@ class CleaningManifest:
     file_labels: Mapping[str, int]
     decision_counts: Mapping[str, int]
     sample_length: int | None = None
+    drop_keys: frozenset[tuple[str, int, int]] = frozenset()
 
     def keep_file_ids(self, *, include_labels: set[int] | None = None) -> set[str]:
         """返回满足类别筛选且至少包含一条 keep 样本的 file_id 集合。"""
@@ -191,6 +192,7 @@ def load_cleaning_manifest(
     file_labels: dict[str, int] = {}
     decision_counts: Counter[str] = Counter()
     seen_keys: set[tuple[str, int, int]] = set()
+    drop_keys: set[tuple[str, int, int]] = set()
 
     selected = set()
     unselected = set()
@@ -233,6 +235,8 @@ def load_cleaning_manifest(
             max_indices[file_id][rf_channel] = sample_idx
         if decision == "keep":
             keep_lists[file_id][rf_channel].append(sample_idx)
+        elif decision == "drop":
+            drop_keys.add(key)
 
     if unselected - selected:
         raise ValueError("not_selected requires a kept partner")
@@ -253,4 +257,5 @@ def load_cleaning_manifest(
         file_labels=file_labels,
         decision_counts={action: int(decision_counts[action]) for action in sorted(DECISIONS.union(decision_counts))},
         sample_length=sample_length,
+        drop_keys=frozenset(drop_keys),
     )
