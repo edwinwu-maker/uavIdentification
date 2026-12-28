@@ -36,7 +36,7 @@ conda activate droneRFa
 python <script-or-command>
 ```
 
-回归测试仅保留在本地，Git 会忽略 `tests/` 目录，新克隆的仓库不包含这些用例。本地已有 `tests/regression/` 时，可在项目根目录运行 `python -m pytest -q tests/regression`，检查文件划分、预计算、组批、训练回退、盲审与评估。测试使用合成数据，无需下载 DroneRFa。
+回归测试仅保留在本地，Git 会忽略 `tests/` 目录，新克隆的仓库不包含这些用例。本地已有 `tests/regression/` 时，可在项目根目录运行 `python -m pytest -q tests/regression -rs`，检查文件划分、预计算、组批、监督训练、聚类、探针、盲审与评估。测试使用合成数据，无需下载 DroneRFa。缺少 CUDA 时，测试报告会列出跳过的 CUDA 用例。
 
 ## 项目目录结构
 
@@ -145,7 +145,9 @@ STFT、SCF/FAM、FFT 频谱图和正负样本 IQ 导出均默认使用 `--iq-rea
 
 监督训练与评估加载 STFT、SCF 时统一返回 `torch.float32` 特征和 `torch.int64` 标签。DeepCluster 预加载、审核和导图也按需读取单精度特征，原文件保持不变。当 STFT 与模型输入尺寸相同且目标行连续时，直接读入预加载缓存并原地截断、缩放。
 
-监督训练与评估默认在主进程按采样顺序把特征直接读入批次缓冲区，同一文件的相邻行可合并读取。设置 `--num-workers` 为正数时仍由工作进程逐条加载并组批。评估每 32 批集中回传统计量，损失仍按实际批量和原顺序累加。
+监督训练与评估默认在主进程按采样顺序把特征直接读入批次缓冲区，同一文件的相邻行可合并读取。验证和测试按索引递增读取时，对无过滤器、每块一个样本、本机字节序的 `float32` 特征关闭 H5 块缓存，只保留当前文件的句柄。随机训练及其他文件布局继续使用原缓存。设置 `--num-workers` 为正数时仍由工作进程逐条加载并组批。
+
+原始 FFT 导图在独立的幅值数组中原地完成分贝转换，保留全长 FFT、频率坐标和每个分箱的最小值与最大值。
 
 例如，生成 RF0 和 RF1 的对比频谱图可运行
 
@@ -179,6 +181,8 @@ python scripts/precompute_h5.py --feature stft \
 ### 预计算 SCF/FAM 特征
 
 预计算默认每条读取 10,000,000 点（100 MHz 下对应 100 ms）；省略 `--segment-samples` 时整条样本做一次 FAM，默认每批处理 512 对频率通道。
+
+预计算时，若一批频率通道对可分为两个连续区间，程序将两段乘积按原顺序写入同一块 `complex64` 缓冲区，再执行一次整批 FFT 和网格归约。更复杂的索引和启用梯度的计算保留原索引读取方式。
 
 ```bash
 python scripts/precompute_h5.py --feature scf \
@@ -267,6 +271,8 @@ DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_cleaning_baselin
 程序在 `outputs/` 下创建并打印本轮结果目录。出现 `DONE` 后，将下方的 `run` 设为实际路径。审核和导出使用 `CH0_S2`、`CH1_A1` 两个目录。`CH0_B0` 仅提供离线重聚类前的训练结果。
 
 按照[审核文件填写规则](#审核文件填写规则)填写两路的 `cluster_review.csv`，然后[逐条审核混合簇](docs/deepcluster_review.md#混合簇逐审与可选误删保护)。默认完成混合簇审核即可。需要额外检查整簇剔除的样本时，显式运行 `fit-and-propose`。导出前确认最新的 `cluster_review.csv` 和 `sample_review.csv` 已写入各自工作目录。覆盖全部无人机类别，不传 `--passthrough-labels`。背景自动保留两路。
+
+`fit-and-propose` 首次提取双探针特征时默认逐批回传，两路特征仍保存在 `band_features.npz`。CUDA 整块回传暂仅用于独立验收。本地有回归用例时，可在 CUDA 设备上运行 `python -m pytest -q tests/regression/test_probe_transfer.py -k cuda -rs`，比较特征、缓存指纹、评分和送审顺序。
 
 ```bash
 run=outputs/S2_A1_seed43_XXXXXXXX
@@ -403,6 +409,7 @@ python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-chan
 - `--mod-embedding-beta` 为有限非负数，默认 0，保留原 128 维输出。β > 0 时，对进入融合层的调制子带分别取跨带最大值和均值，拼成 256 维。将原融合特征和独立调制特征分别做 FP32 L2 归一化，后者乘 β，再拼成 384 维供余弦分类头与 KMeans 使用。两路均非零时，整体归一化前的 `feat_norm` 约为 `sqrt(1 + β²)`。
 - 两路为单位向量时，整体归一化后的平方距离中，独立调制项系数为 `β² / (1 + β²)`。报告和权重中的 `training_summary.mod_distance_share` 记录最终聚类特征中调制部分的方差和占总方差和的比例，即全体样本两两平方距离中该部分的实际占比。
 - 默认训练全部 16 类无人机，K=60，30 轮，每轮训练 3 个内层 epoch。训练和全量编码批量均为 64，可分别用 `--batch-size`、`--encode-batch-size` 调小。默认使用时间循环平移、零附加噪声、seed 42，CUDA 默认开启 AMP，可用 `--no-amp` 关闭。
+- `--head-lr-scale 0` 冻结余弦分类头，每个外轮首次前向时归一化原型权重并在该轮内复用。新外轮重新计算原型。可训练的分类头仍逐批归一化。
 - 每个内轮有放回抽取 N 个样本。设样本所在簇大小为 n，`--cluster-sampling inverse`（默认）按 1/n 加权，`inverse-sqrt` 按 1/√n 加权，`power` 按 `n^(-α)` 加权并要求显式设置 `--cluster-sampling-alpha`。每个外轮汇总所有内轮的实际覆盖率、最高抽取次数和未抽到的样本数。最终簇大小及惯量以 `training_summary` 的 `final_cluster_counts` 和 `final_inertia` 为准，`final_reassignment_nmi` 比较末轮更新前与导出时的分配。
 - `--execution-mode` 默认 `default`，可选 `deterministic`。`--save-stability-trace` 同时保存采样记录，也可仅用 `--save-sampling-trace` 保存采样记录。
 - 已有训练或审核产物的工作目录会被拒绝。重跑时用 `--work-dir` 指定新目录。可用 `--reuse-review-dir` 复用数据指纹一致的逐样本审核，簇决定须重新确认。
@@ -429,6 +436,8 @@ CH0 冻结与循环内背景抑制、CH1 采样与消融对照及相关分析脚
 ### 训练模型
 
 STFT 与 SCF 统一使用单通道输入的 `DroneRFaResNet18`，保持对比实验的网络结构一致。该模型类从 `src.models` 导入，实现在 `src/models/networks.py`。
+
+CUDA 和 MPS 训练每批更新模型和进度条，每 32 批及轮末回传损失，显示最近一批的损失和学习率。CPU 训练仍逐批显示。评估每 32 批及末批回传统计量。训练与评估均按原顺序和每批实际样本数加权计算平均损失。
 
 #### 清洗前后对照
 
