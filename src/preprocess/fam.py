@@ -547,7 +547,19 @@ class _ExecutionBatch:
     l: torch.Tensor
     flat_idx: torch.Tensor
     reductions: list[_Reduction]
-    channel_slices: tuple[slice, slice] | None
+    # 每段按目标行、k 通道、l 通道排列，超过两段仍使用索引收集。
+    channel_slices: tuple[tuple[slice, slice, slice], ...]
+
+
+def _channel_slices(k: np.ndarray, l: np.ndarray) -> tuple[tuple[slice, slice, slice], ...]:
+    breaks = np.flatnonzero((np.diff(k) != 1) | (np.diff(l) != 1)) + 1
+    if len(breaks) > 1:
+        return ()
+    edges = [0, *breaks.tolist(), len(k)]
+    return tuple(
+        (slice(i, j), slice(int(k[i]), int(k[j - 1]) + 1), slice(int(l[i]), int(l[j - 1]) + 1))
+        for i, j in zip(edges, edges[1:])
+    )
 
 
 @functools.lru_cache(maxsize=1)
@@ -621,17 +633,12 @@ def _execution_plan(
                     reductions.append(_Reduction(rows, cols, ~valid))
 
         if reductions:
-            # 在 CPU 规划时检查两侧通道，跨对角线的批次通常不能直接切片。
-            channel_slices = None
-            if np.all(np.diff(k_np) == 1) and np.all(np.diff(l_np) == 1):
-                channel_slices = (slice(int(k_np[0]), int(k_np[-1]) + 1),
-                                  slice(int(l_np[0]), int(l_np[-1]) + 1))
             batches.append(_ExecutionBatch(
                 k=torch.as_tensor(k_np, device=device),
                 l=torch.as_tensor(l_np, device=device),
                 flat_idx=torch.as_tensor(np.concatenate(flat_parts), device=device),
                 reductions=reductions,
-                channel_slices=channel_slices,
+                channel_slices=_channel_slices(k_np, l_np),
             ))
     return batches
 
@@ -715,9 +722,15 @@ def compute_fam_grid(
     del x_tilde
     for batch in batches:
         # Step4：共轭侧由同一 FFT 幅值的反向频点给出。
-        if batch.channel_slices is not None and not torch.is_grad_enabled():
-            k, l = batch.channel_slices
+        slices = batch.channel_slices if not torch.is_grad_enabled() else ()
+        if len(slices) == 1:
+            _, k, l = slices[0]
             product = x_tilde_t[k] * x_tilde_t[l].conj()
+        elif len(slices) == 2 and dtype == torch.complex64:
+            # 跨对角线时按原顺序填满同一块缓冲区，后续 FFT 和归约仍整批执行。
+            product = x_tilde_t.new_empty((batch.k.numel(), frame_count))
+            for dest, k, l in slices:
+                torch.mul(x_tilde_t[k], x_tilde_t[l].conj(), out=product[dest])
         else:
             product = x_tilde_t.index_select(0, batch.k) * x_tilde_t.index_select(0, batch.l).conj()
         spectrum = torch.fft.fft(product, dim=1)
