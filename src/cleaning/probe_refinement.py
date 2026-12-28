@@ -29,6 +29,8 @@ from src.utils.files import compute_file_sha256, temporary_output, write_csv, wr
 
 PROBE_CLASSES = ("P1", "P2", "N1")
 REVIEW_STEMS = ("cluster_review", "sample_review")
+# CUDA 实机验收前保留逐批回传，独立测试时才开启整块回传。
+_BATCH_CUDA_PROBE_TRANSFERS = False
 
 
 def _read_csv_strict(path: Path, required: Sequence[str] = ()) -> list[dict[str, str]]:
@@ -179,6 +181,12 @@ def prepare_mixed(
     return _write_proposal(output, proposal, decisions, candidates, files)
 
 
+def _probe_transfer_buffer(device: str, rows: int) -> torch.Tensor | None:
+    if _BATCH_CUDA_PROBE_TRANSFERS and torch.device(device).type == "cuda":
+        return torch.empty((2, rows, 128, 8), dtype=torch.float32, device=device)
+    return None
+
+
 def _load_or_extract_band_features(
     model: StftCNN, samples, cache_path: Path, fingerprint: str, device: str, batch_size: int, chunk_size: int,
 ) -> tuple[str, np.ndarray, np.ndarray]:
@@ -205,18 +213,30 @@ def _load_or_extract_band_features(
     def capture(_module, args, output):
         nonlocal offset
         end = offset + len(output)
-        f4_all[offset:end] = output.cpu().numpy()
         # D2_D3 v1 的融合输入后半段是已应用增益的调制子带。
-        mod_all[offset:end] = args[0].chunk(2, dim=1)[1].cpu().numpy()
+        mod = args[0].chunk(2, dim=1)[1]
+        if buffer is None:
+            f4_all[offset:end] = output.cpu().numpy()
+            mod_all[offset:end] = mod.cpu().numpy()
+        else:
+            # hook 使用全局样本偏移，设备缓冲区只覆盖当前块。
+            rows = slice(offset - start, end - start)
+            buffer[0, rows].copy_(output)
+            buffer[1, rows].copy_(mod)
         offset = end
 
     with torch.inference_mode(), model.mil_head.fusion.register_forward_hook(capture):
         for start in range(0, len(samples), chunk_size):
             tensor = preload_pooled_stft(samples[start : start + chunk_size], output_size=512, num_workers=1)
+            buffer = _probe_transfer_buffer(device, len(tensor))
             for batch in tensor.split(batch_size):
                 model(batch.to(device))
+            if buffer is not None:
+                if offset != start + len(tensor):
+                    raise ValueError(f"Expected {start + len(tensor)} probe features, got {offset}")
+                f4_all[start:offset], mod_all[start:offset] = buffer.cpu().numpy()
             # batch 是整块张量的视图，下一块预加载前一并释放。
-            del batch, tensor
+            del batch, tensor, buffer
     if offset != len(samples):
         raise ValueError(f"Expected {len(samples)} probe features, got {offset}")
 
