@@ -188,10 +188,30 @@ def _read_iq_h5py(ds: h5py.Dataset, start: int, dest: np.ndarray) -> None:
             target[:] = block
 
 
+def _read_gzip_chunk(ds: h5py.Dataset, pos: int, expected_bytes: int) -> bytes | None:
+    try:
+        mask, data = ds.id.read_direct_chunk((0, pos))
+    except (OSError, RuntimeError):
+        # 仅未分配块回退读取填充值，避免每批扫描整个文件的 chunk 索引。
+        if ds.id.get_chunk_info_by_coord((0, pos)).byte_offset is not None:
+            raise
+        return None
+    if mask:
+        return None
+    try:
+        raw = zlib.decompress(data)
+    except zlib.error as exc:
+        raise ValueError(f"Invalid gzip chunk in {ds.file.filename} {ds.name} at {pos}: {exc}") from exc
+    if len(raw) != expected_bytes:
+        raise ValueError(f"Unexpected chunk length in {ds.file.filename} {ds.name} at {pos}")
+    return raw
+
+
 def read_iq_component(
     ds: h5py.Dataset, start: int, dest: np.ndarray, *, iq_reader: str = DEFAULT_IQ_READER, prefetch: bool = False,
+    boundary_chunk: dict[tuple[h5py.Dataset, int], bytes] | None = None,
 ) -> None:
-    """将单个 I 或 Q 区间读入一维缓冲区，保留精度时应使用与源相同的 dtype。"""
+    """将单个 I 或 Q 区间读入缓冲区。边界缓存仅用于同一数据集的一行连续导出。"""
     if iq_reader not in IQ_READERS:
         raise ValueError(f"Invalid IQ reader: {iq_reader}")
     end = start + dest.size
@@ -205,26 +225,20 @@ def read_iq_component(
         _prefetch_chunk_range(ds, start, end)
 
     # 样本边界通常不与 chunk 对齐，只复制两者交集。mask 为 1 表示该块跳过了压缩。
-    width = ds.chunks[1]
+    width, dtype = ds.chunks[1], ds.dtype
+    chunk_bytes = width * dtype.itemsize
     for pos in range(start // width * width, end, width):
         left, right = max(start, pos), min(end, pos + width)
-        try:
-            mask, data = ds.id.read_direct_chunk((0, pos))
-        except (OSError, RuntimeError):
-            # 仅未分配块回退读取填充值，避免每批扫描整个文件的 chunk 索引。
-            if ds.id.get_chunk_info_by_coord((0, pos)).byte_offset is not None:
-                raise
-            mask = 1
-        if mask:
+        raw = boundary_chunk.pop((ds, pos), None) if boundary_chunk else None
+        if raw is None:
+            raw = _read_gzip_chunk(ds, pos, chunk_bytes)
+        if raw is None:
             _read_iq_h5py(ds, left, dest[left - start:right - start])
             continue
-        try:
-            raw = zlib.decompress(data)
-        except zlib.error as exc:
-            raise ValueError(f"Invalid gzip chunk in {ds.file.filename} {ds.name} at {pos}: {exc}") from exc
-        if len(raw) != width * ds.dtype.itemsize:
-            raise ValueError(f"Unexpected chunk length in {ds.file.filename} {ds.name} at {pos}")
-        dest[left - start:right - start] = np.frombuffer(raw, ds.dtype)[left - pos:right - pos]
+        if boundary_chunk is not None and right < pos + width:
+            boundary_chunk.clear()
+            boundary_chunk[ds, pos] = raw
+        dest[left - start:right - start] = np.frombuffer(raw, dtype)[left - pos:right - pos]
 
 
 def read_selected_iq_samples(

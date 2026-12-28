@@ -31,7 +31,7 @@ import sys
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -162,9 +162,14 @@ def copy_iq_row(
 ) -> None:
     """从 start 开始复制一个分量，按目标行宽截断，避免跨切片或转为 complex64。"""
     length = output.shape[1]
+    read = read_iq_component
+    # 缓冲区容不下两个完整源块时，反复解压边界块的开销尤其大。缓存不跨行或分量。
+    if (iq_reader == "auto" and length > buffer.size and source.chunks
+            and source.chunks[1] * 2 > buffer.size and source.compression == "gzip"):
+        read = partial(read_iq_component, boundary_chunk={})
     for left in range(0, length, buffer.size):
         batch = buffer[:length - left]
-        read_iq_component(source, start + left, batch, iq_reader=iq_reader)
+        read(source, start + left, batch, iq_reader=iq_reader)
         output[row, left:left + batch.size] = batch
 
 
