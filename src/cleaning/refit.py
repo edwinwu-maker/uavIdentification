@@ -65,15 +65,20 @@ def refit(
 @torch.inference_mode()
 def encode(model: StftCNN, samples: Sequence[H5Sample], device: torch.device) -> np.ndarray:
     # 冻结模型只需一次前向，无需像多轮训练那样常驻所有 STFT。
+    device = torch.device(device)
     features = np.empty((len(samples), model.latent_dim), dtype=np.float32)
     for start in range(0, len(samples), _S2_CHUNK_SIZE):
         chunk = samples[start : start + _S2_CHUNK_SIZE]
         tensors = preload_pooled_stft(chunk, output_size=model.input_size, num_workers=1)
+        dest = torch.from_numpy(features[start : start + len(chunk)])
+        # 每 64 条独立归一化，CUDA 仅在整块就绪后回传，避免逐批同步。
+        encoded = torch.empty_like(dest, device=device) if device.type == "cuda" else dest
         for offset in range(0, len(chunk), 64):
             batch = tensors[offset : offset + 64].to(device)
-            rows = slice(start + offset, start + offset + len(batch))
-            features[rows] = normalize(model(batch).float(), dim=1).cpu().numpy()
-        del batch, tensors
+            encoded[offset : offset + len(batch)].copy_(normalize(model(batch).float(), dim=1))
+        if encoded is not dest:
+            dest.copy_(encoded)
+        del batch, tensors, encoded
     return features
 
 

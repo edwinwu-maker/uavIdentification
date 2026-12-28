@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -51,6 +55,34 @@ def _load_excluded_review_keys(exclude_review_csvs: Sequence[str | Path]) -> set
         ):
             excluded.add(key)
     return excluded
+
+
+def _render_audit_images(source_root: Path, dest_root: Path, rows: list[dict]) -> None:
+    """按文件集中读取，按已确定的盲审顺序发布，避免文件时间透露样本配对关系。"""
+    workers = min(8, os.cpu_count() or 1)
+    pending = deque()
+    with TemporaryDirectory(dir=dest_root) as staging:
+        with (
+            H5FileHandleCache(rdcc_nbytes=0, max_files=1) as cache,
+            StftReviewPlotter() as plotter,
+            ThreadPoolExecutor(max_workers=workers) as pool,
+        ):
+            # H5 只在主线程读取，限制同时持有的原始 STFT 数量。
+            for row in sorted(rows, key=lambda r: (r["source_file"], r["source_row_idx"])):
+                dataset = cache.get(source_root / row["source_file"])["stft"]
+                raw = read_feature(dataset, (row["source_row_idx"], 0))
+                target = Path(staging) / row["image_path"]
+                pending.append(pool.submit(plotter.save, raw, target, title=row["display_id"]))
+                if len(pending) >= 2 * workers:
+                    pending.popleft().result()
+            for future in pending:
+                future.result()
+
+        (dest_root / "audit_images").mkdir()
+        for row in rows:
+            source = Path(staging) / row["image_path"]
+            shutil.copyfile(source, dest_root / row["image_path"])
+            source.unlink()
 
 
 def sample_cleaning_audit_set(
@@ -126,24 +158,20 @@ def sample_cleaning_audit_set(
         rng.shuffle(selected_samples)
 
     # 按分层结果确定性写出盲审图片；仅显示 A000001 短编号，避免先入为主。
-    (dest_root / "audit_images").mkdir(parents=True, exist_ok=True)
+    dest_root.mkdir(parents=True, exist_ok=True)
     audit_rows: list[dict[str, object]] = []
-    with H5FileHandleCache() as h5_cache, StftReviewPlotter() as plotter:
-        for number, sample in enumerate(selected_samples, start=1):
-            identity = stft_sample_to_identity(sample)
-            review_id = make_review_id("A", source_identity_to_key(identity))
-            display_id = f"A{number:06d}"
-            rel_image_path = (Path("audit_images") / f"{display_id}_{review_id}.png").as_posix()
-            raw = read_feature(h5_cache.get(sample.path)["stft"], (sample.row_idx, 0))
-            plotter.save(raw, dest_root / rel_image_path, title=display_id)
-            audit_rows.append({
-                "display_id": display_id,
-                "review_id": review_id,
-                "image_path": rel_image_path,
-                **identity,
-                "manual_label": "",
-            })
-
+    for number, sample in enumerate(selected_samples, start=1):
+        identity = stft_sample_to_identity(sample)
+        review_id = make_review_id("A", source_identity_to_key(identity))
+        display_id = f"A{number:06d}"
+        audit_rows.append({
+            "display_id": display_id,
+            "review_id": review_id,
+            "image_path": f"audit_images/{display_id}_{review_id}.png",
+            **identity,
+            "manual_label": "",
+        })
+    _render_audit_images(source_root, dest_root, audit_rows)
     if paired:
         for row in audit_rows:
             row["paired"] = True
