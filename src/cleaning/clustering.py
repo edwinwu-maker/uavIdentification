@@ -90,11 +90,17 @@ class _CosineClassifier(nn.Module):
         super().__init__()
         self.scale, self.eps = float(scale), float(eps)
         self.weight = nn.Parameter(torch.empty(n_clusters, in_features, dtype=torch.float32))
+        self.register_buffer("_frozen_norm", None, persistent=False)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         # 始终在 float32 下完成余弦归一化与缩放 logits，保证 AMP 下数值稳定。
         norm_in = F.normalize(inputs.float(), dim=-1, eps=self.eps)
-        norm_w = F.normalize(self.weight.float(), dim=-1, eps=self.eps)
+        # 每个外轮新建分类头。冻结时在首次前向的 autocast 环境中归一化一次。
+        norm_w = self._frozen_norm
+        if self.weight.requires_grad or norm_w is None:
+            norm_w = F.normalize(self.weight.float(), dim=-1, eps=self.eps)
+            if not self.weight.requires_grad:
+                self._frozen_norm = norm_w
         return self.scale * F.linear(norm_in, norm_w)
 
 
