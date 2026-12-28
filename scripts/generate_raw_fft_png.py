@@ -107,9 +107,14 @@ def compute_fft_magnitude_db(
         raise ValueError(f"plot_bins must be positive, got {plot_bins}")
 
     n = int(iq_1d.numel())
+    # 半谱边界恰好落在分箱边界上时，只需移动分箱后的小包络。
+    late_shift = n > plot_bins and plot_bins % 2 == 0 and n % plot_bins == 0
     with torch.inference_mode():
-        fft_vals = torch.fft.fftshift(torch.fft.fft(iq_1d.to(dtype=torch.complex64)))
+        fft_vals = torch.fft.fft(iq_1d.to(dtype=torch.complex64))
+        if not late_shift:
+            fft_vals = torch.fft.fftshift(fft_vals)
         mag_db = 20.0 * torch.log10(fft_vals.abs() + EPS)
+        del fft_vals
 
         if n <= plot_bins:
             return mag_db.cpu().numpy()
@@ -129,7 +134,8 @@ def compute_fft_magnitude_db(
     mag_plot = np.empty(2 * plot_bins, dtype=np.float32)
     mag_plot[0::2] = mag_min
     mag_plot[1::2] = mag_max
-    return mag_plot
+    # 每个分箱对应 min、max 两点，平移半数分箱即 plot_bins 个点。
+    return np.roll(mag_plot, plot_bins) if late_shift else mag_plot
 
 
 def compute_fft_envelope(

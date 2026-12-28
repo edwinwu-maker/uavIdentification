@@ -547,6 +547,7 @@ class _ExecutionBatch:
     l: torch.Tensor
     flat_idx: torch.Tensor
     reductions: list[_Reduction]
+    channel_slices: tuple[slice, slice] | None
 
 
 @functools.lru_cache(maxsize=1)
@@ -620,11 +621,17 @@ def _execution_plan(
                     reductions.append(_Reduction(rows, cols, ~valid))
 
         if reductions:
+            # 在 CPU 规划时检查两侧通道，跨对角线的批次通常不能直接切片。
+            channel_slices = None
+            if np.all(np.diff(k_np) == 1) and np.all(np.diff(l_np) == 1):
+                channel_slices = (slice(int(k_np[0]), int(k_np[-1]) + 1),
+                                  slice(int(l_np[0]), int(l_np[-1]) + 1))
             batches.append(_ExecutionBatch(
                 k=torch.as_tensor(k_np, device=device),
                 l=torch.as_tensor(l_np, device=device),
                 flat_idx=torch.as_tensor(np.concatenate(flat_parts), device=device),
                 reductions=reductions,
+                channel_slices=channel_slices,
             ))
     return batches
 
@@ -708,9 +715,15 @@ def compute_fam_grid(
     del x_tilde
     for batch in batches:
         # Step4：共轭侧由同一 FFT 幅值的反向频点给出。
-        product = x_tilde_t.index_select(0, batch.k) * x_tilde_t.index_select(0, batch.l).conj()
-        z_mag = torch.fft.fft(product, dim=1).abs()
+        if batch.channel_slices is not None and not torch.is_grad_enabled():
+            k, l = batch.channel_slices
+            product = x_tilde_t[k] * x_tilde_t[l].conj()
+        else:
+            product = x_tilde_t.index_select(0, batch.k) * x_tilde_t.index_select(0, batch.l).conj()
+        spectrum = torch.fft.fft(product, dim=1)
         del product
+        z_mag = spectrum.abs()
+        del spectrum
 
         # Step5：按预计算区域归约，再对整批执行一次 scatter_reduce_。
         batch_max = []

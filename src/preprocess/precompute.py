@@ -169,9 +169,13 @@ def _write_feature_samples(src, h5f, mat_name, label, channel_selected, config: 
     jobs = _build_iq_jobs(channel_selected, config.batch_size if isinstance(config, StftConfig) else 1)
     axes = None
     read_time = compute_time = write_time = 0.0
-    with closing(iter_iq_batches(src, jobs, config, readers)) as batches:
+    # 进度条直接包装迭代器时会持有上一批 IQ，串行读取下一批时两份大数组同时存活。
+    with (
+        closing(iter_iq_batches(src, jobs, config, readers)) as batches,
+        tqdm(total=len(jobs), desc=mat_name) as progress,
+    ):
         start = perf_counter()
-        for row, channel, indices, iq in tqdm(batches, total=len(jobs), desc=mat_name):
+        for row, channel, indices, iq in batches:
             ready = perf_counter()
             if isinstance(config, StftConfig):
                 values = compute_stft(
@@ -184,11 +188,13 @@ def _write_feature_samples(src, h5f, mat_name, label, channel_selected, config: 
                 values, axes = _compute_scf_sample(iq, config)
             computed = perf_counter()
             write_samples(h5f, config.feature, row, values, label, channel, indices)
+            del iq, values
             finished = perf_counter()
             read_time += ready - start
             compute_time += computed - ready
             write_time += finished - computed
             start = finished
+            progress.update()
 
     if axes is None:
         logger.info("STFT %s | read/wait %.4fs | compute %.4fs | write %.4fs",
