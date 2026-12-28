@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from src.data.h5_index import build_h5_index
+from src.data.h5_index import _build_h5_index_with_layout
 from src.data.h5_schema import read_feature
 from src.utils.files import H5FileHandleCache
 
@@ -15,8 +15,10 @@ class H5FeatureDataset(Dataset):
     def __init__(self, h5_dir: str, *, feature_key: str) -> None:
         self.h5_dir = h5_dir
         self.feature_key = feature_key
-        self.index = build_h5_index(Path(h5_dir), feature_key)
+        self.index, self._single_row_files = _build_h5_index_with_layout(Path(h5_dir), feature_key)
         self._file_cache = H5FileHandleCache()
+        # 训练和验证共享索引，顺序扫描只保留当前文件，避免改变训练的随机读取策略。
+        self._sequential_cache = H5FileHandleCache(rdcc_nbytes=0, max_files=1)
 
     def __len__(self) -> int:
         return len(self.index)
@@ -27,14 +29,16 @@ class H5FeatureDataset(Dataset):
         feature = read_feature(dataset, sample.row_idx)
         return torch.from_numpy(feature), torch.tensor(sample.label, dtype=torch.int64)
 
-    def _read_batch(self, indices, mapping=None) -> list[torch.Tensor]:
+    def _read_batch(self, indices, mapping=None, *, sequential: bool = False) -> list[torch.Tensor]:
         """按采样顺序直写独立批次，只合并同文件内相邻且递增的行。"""
         samples = [self.index[i] for i in indices]
         labels = [s.label if mapping is None else mapping.to_model(s.label) for s in samples]
         start = 0
         while start < len(samples):
             first = samples[start]
-            dataset = self._file_cache.get(first.path)[self.feature_key]
+            direct = sequential and first.path in self._single_row_files
+            cache = self._sequential_cache if direct else self._file_cache
+            dataset = cache.get(first.path)[self.feature_key]
             if start == 0:
                 features = np.empty((len(samples), *dataset.shape[1:]), dtype=np.float32)
             end = start + 1
@@ -50,6 +54,7 @@ class H5FeatureDataset(Dataset):
 
     def close(self) -> None:
         self._file_cache.close()
+        self._sequential_cache.close()
 
 
 class StftDataset(H5FeatureDataset):

@@ -1,5 +1,7 @@
 """监督训练和评估使用的 DataLoader。"""
 
+from itertools import pairwise
+
 import torch
 from torch.utils.data import DataLoader, Dataset, Subset, default_convert
 
@@ -11,8 +13,11 @@ from src.data.h5_dataset import H5FeatureDataset
 class _FeatureBatches(Dataset):
     """仅给单进程 DataLoader 提供批量读取，保留原数据集的逐条访问行为。"""
 
-    def __init__(self, dataset):
+    def __init__(self, dataset, *, shuffle: bool):
         self.dataset = dataset
+        self.sequential = not shuffle and (
+            not isinstance(dataset, RemappedSubset) or all(i < j for i, j in pairwise(dataset.indices))
+        )
 
     def __len__(self):
         return len(self.dataset)
@@ -23,8 +28,10 @@ class _FeatureBatches(Dataset):
     def __getitems__(self, indices):
         ds = self.dataset
         if isinstance(ds, RemappedSubset):
-            return ds.subset.dataset._read_batch([ds.indices[i] for i in indices], ds.mapping)
-        return ds._read_batch(indices)
+            return ds.subset.dataset._read_batch(
+                [ds.indices[i] for i in indices], ds.mapping, sequential=self.sequential,
+            )
+        return ds._read_batch(indices, sequential=self.sequential)
 
 
 def _single_iq_batch(batch):
@@ -59,7 +66,7 @@ def build_dataloader(
         or (isinstance(dataset, RemappedSubset) and isinstance(dataset.subset.dataset, H5FeatureDataset))
     ):
         # __getitems__ 已返回完整的特征和标签，避免默认 collate 再 stack 一遍。
-        dataset = _FeatureBatches(dataset)
+        dataset = _FeatureBatches(dataset, shuffle=shuffle)
         kwargs["collate_fn"] = default_convert
     if num_workers > 0:
         kwargs["prefetch_factor"] = 1 if is_iq else 4

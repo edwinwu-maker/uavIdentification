@@ -39,11 +39,19 @@ def research_h5_files(root: Path) -> list[Path]:
     return [path for path in paths if path.stem.split("_")[0] not in NON_RESEARCH_CLASS_CODES]
 
 
-def _scan_h5_file(path: Path, feature: str, clustering: bool) -> tuple[Path, dict, list[H5Sample]]:
+def _scan_h5_file(path: Path, feature: str, clustering: bool) -> tuple[Path, dict, list[H5Sample], bool]:
     """读取单个 H5 文件的元数据与样本列表（不加载特征矩阵，关闭 chunk cache 省内存）。"""
     with h5py.File(path, "r", rdcc_nbytes=0) as h5f:
         meta = read_h5_metadata(h5f, feature, require_indices=clustering)
         settings = feature_settings(h5f, feature)
+        # 存储布局只决定读取策略，不参与跨文件特征参数一致性检查。
+        single_row_chunks = False
+        if not clustering:
+            ds = h5f[feature]
+            single_row_chunks = (
+                ds.dtype == np.float32 and ds.chunks == (1, *ds.shape[1:])
+                and ds.id.get_create_plist().get_nfilters() == 0
+            )
         if meta.rf_mode == "independent":
             cleaned = "cleaning_manifest_sha256" in h5f.attrs
             if cleaned == clustering:
@@ -68,7 +76,7 @@ def _scan_h5_file(path: Path, feature: str, clustering: bool) -> tuple[Path, dic
         )
         for row, label in enumerate(meta.labels)
     ]
-    return path, settings, file_samples
+    return path, settings, file_samples, single_row_chunks
 
 
 def _h5_worker_count(num_workers: int | None) -> int:
@@ -83,7 +91,7 @@ def _file_chunks(items: list, target: int) -> list[list]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
-def _scan_h5_chunk(args: tuple[list[Path], str, bool]) -> list[tuple[Path, dict, list[H5Sample]]]:
+def _scan_h5_chunk(args: tuple[list[Path], str, bool]) -> list[tuple[Path, dict, list[H5Sample], bool]]:
     paths, feature, clustering = args
     return [_scan_h5_file(path, feature, clustering) for path in paths]
 
@@ -96,6 +104,20 @@ def build_h5_index(
     include_labels: Collection[int] | None = None,
     num_workers: int | None = None,
 ) -> list[H5Sample]:
+    samples, _ = _build_h5_index_with_layout(
+        root, feature, clustering=clustering, include_labels=include_labels, num_workers=num_workers,
+    )
+    return samples
+
+
+def _build_h5_index_with_layout(
+    root: Path,
+    feature: str,
+    *,
+    clustering: bool = False,
+    include_labels: Collection[int] | None = None,
+    num_workers: int | None = None,
+) -> tuple[list[H5Sample], set[str]]:
     allowed_labels = None if include_labels is None else set(include_labels)
     candidate_paths: list[Path] = []
     for path in research_h5_files(root):
@@ -108,7 +130,7 @@ def build_h5_index(
         candidate_paths.append(path)
 
     if not candidate_paths:
-        return []
+        return [], set()
 
     workers = _h5_worker_count(num_workers)
     if workers > 1 and len(candidate_paths) >= _PARALLEL_SCAN_THRESHOLD:
@@ -121,8 +143,11 @@ def build_h5_index(
         scanned = [_scan_h5_file(path, feature, clustering) for path in candidate_paths]
 
     samples: list[H5Sample] = []
+    single_row_files = set()
     reference: dict = {}
-    for path, settings, file_samples in scanned:
+    for path, settings, file_samples, single_row_chunks in scanned:
+        if single_row_chunks:
+            single_row_files.add(str(path))
         for key, value in settings.items():
             source, expected = reference.setdefault(key, (path, value))
             if not np.array_equal(value, expected):
@@ -130,4 +155,4 @@ def build_h5_index(
                     f"Inconsistent H5 {key}: {source} = {expected}, {path} = {value}"
                 )
         samples.extend(file_samples)
-    return samples
+    return samples, single_row_files
