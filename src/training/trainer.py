@@ -1,9 +1,12 @@
 from dataclasses import dataclass
 
+import torch
 from tqdm import tqdm
 
 from src.evaluation.evaluator import evaluate
 from src.training.model_io import save_model
+
+_GPU_LOSS_BATCHES = 32
 
 
 @dataclass
@@ -19,8 +22,24 @@ def _train_one_epoch(model, train_loader, optimizer, criterion, device, epoch):
     """执行一轮训练，返回按实际样本数加权的平均损失。"""
     model.train()
     loss_sum, count = 0.0, 0
-    with tqdm(train_loader, total=len(train_loader), desc=f"Epoch {epoch}", leave=False, unit="batch") as batch_bar:
-        for inputs, labels in batch_bar:
+    group_losses = torch.device(device).type in ("cuda", "mps")
+    losses, sizes = [], []
+
+    def show_loss(value):
+        batch_bar.set_postfix({"batch_loss": f"{value:.4f}", "lr": f"{optimizer.param_groups[0]['lr']:.6f}"})
+
+    def flush():
+        nonlocal loss_sum
+        # 只延后标量回传，保持每步更新以及 Python 浮点数逐批加权的顺序。
+        values = torch.stack(losses).tolist()
+        for value, size in zip(values, sizes):
+            loss_sum += value * size
+        show_loss(values[-1])
+        losses.clear()
+        sizes.clear()
+
+    with tqdm(total=len(train_loader), desc=f"Epoch {epoch}", leave=False, unit="batch") as batch_bar:
+        for inputs, labels in train_loader:
             inputs = inputs.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
             optimizer.zero_grad()
@@ -28,10 +47,20 @@ def _train_one_epoch(model, train_loader, optimizer, criterion, device, epoch):
             loss.backward()
             optimizer.step()
 
-            batch_loss, batch_size = loss.item(), inputs.size(0)
-            loss_sum += batch_loss * batch_size
+            batch_size = inputs.size(0)
             count += batch_size
-            batch_bar.set_postfix({"batch_loss": f"{batch_loss:.4f}", "lr": f"{optimizer.param_groups[0]['lr']:.6f}"})
+            if group_losses:
+                losses.append(loss.detach().reshape(()))
+                sizes.append(batch_size)
+                if len(losses) == _GPU_LOSS_BATCHES:
+                    flush()
+            else:
+                batch_loss = loss.item()
+                loss_sum += batch_loss * batch_size
+                show_loss(batch_loss)
+            batch_bar.update()
+        if losses:
+            flush()
     return loss_sum / count
 
 
