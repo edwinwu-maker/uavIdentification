@@ -57,6 +57,10 @@ def feature_loaders(args: argparse.Namespace, *, training: bool):
         mapping = build_class_mapping(NUM_ORIGINAL_CLASSES, args.exclude_labels)
         subsets = [RemappedSubset(split, mapping) for split in splits]
         logger.info("Class mapping (model -> original): %s", mapping.original_labels)
+        present = {dataset.index[i].label for ds in subsets for i in ds.indices}
+        missing = sorted(set(mapping.original_labels) - present)
+        if missing:
+            logger.warning("Selected data contains labels %s, missing model labels %s", sorted(present), missing)
         files = [len({dataset.index[i].path for i in ds.indices}) for ds in subsets]
         if training:
             logger.info("Split manifest %s: %s", "reused" if reused else "created", args.split_manifest)
