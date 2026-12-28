@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import Dataset
 
@@ -25,6 +26,27 @@ class H5FeatureDataset(Dataset):
         dataset = self._file_cache.get(sample.path)[self.feature_key]
         feature = read_feature(dataset, sample.row_idx)
         return torch.from_numpy(feature), torch.tensor(sample.label, dtype=torch.int64)
+
+    def _read_batch(self, indices, mapping=None) -> list[torch.Tensor]:
+        """按采样顺序直写独立批次，只合并同文件内相邻且递增的行。"""
+        samples = [self.index[i] for i in indices]
+        labels = [s.label if mapping is None else mapping.to_model(s.label) for s in samples]
+        start = 0
+        while start < len(samples):
+            first = samples[start]
+            dataset = self._file_cache.get(first.path)[self.feature_key]
+            if start == 0:
+                features = np.empty((len(samples), *dataset.shape[1:]), dtype=np.float32)
+            end = start + 1
+            # 异序 float64 需要先读出原始数据再舍入，逐行限制临时数组大小。
+            if dataset.dtype.isnative or dataset.dtype.type != np.float64:
+                while (end < len(samples) and samples[end].path == first.path
+                       and samples[end].row_idx == first.row_idx + end - start):
+                    end += 1
+            rows = slice(first.row_idx, first.row_idx + end - start)
+            read_feature(dataset, rows, out=features[start:end])
+            start = end
+        return [torch.from_numpy(features), torch.tensor(labels, dtype=torch.int64)]
 
     def close(self) -> None:
         self._file_cache.close()
