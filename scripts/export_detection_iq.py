@@ -1,15 +1,22 @@
-"""按 Final Manifest 从原始 DroneRFa MAT 无损提取图传检测的正样本或负样本候选 IQ。
+r"""按最终清洗清单导出图传检测 IQ，在仓库根目录运行：
 
-在仓库根目录运行，先抽样估算 gzip 无损压缩容量，去掉 --dry-run 开始导出。
-默认串行，--workers 4 表示最多同时导出 4 个 MAT 文件，优先处理待导出数据量大的文件。
-默认 --iq-reader auto 对仅使用 gzip 的标准 MAT 数据集直接解压，可用 --iq-reader h5py 切换为常规读取。
-默认导出图传。--sample-type negative 提取背景双路和图传对侧明确 drop 的切片，须另用输出目录。
-中断后可加 --resume。旧版未压缩 H5 请保留在原目录，另选新目录导出。
-  manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv
-  python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --dry-run
-  python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_video_iq --workers 4 --iq-reader auto
-  python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_negative --sample-type negative --dry-run
-  python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" --output-dir /data/DroneRFa_negative --sample-type negative --workers 4
+manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv
+python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" \
+  --sample-type positive --output-dir /data/DroneRFa_detection_iq/positive
+python scripts/export_detection_iq.py --data-dir /data/DroneRFa --cleaning-manifest "$manifest" \
+  --sample-type negative --output-dir /data/DroneRFa_detection_iq/negative
+
+按上述清单导出后的目录结构（仅列出部分 T 编码）：
+/data/DroneRFa_detection_iq/
+├── positive/                 # 图传
+│   ├── manifest.csv
+│   ├── dataset_summary.json
+│   └── T0010/T0010_D00_S0000.h5
+└── negative/                 # 负样本候选
+    ├── manifest.csv
+    ├── dataset_summary.json
+    ├── T0000/T0000_D00_S0000.h5  # 背景
+    └── T0010/T0010_D00_S0000.h5  # 图传对侧通道
 """
 
 from __future__ import annotations
