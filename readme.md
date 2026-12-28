@@ -36,6 +36,8 @@ conda activate droneRFa
 python <script-or-command>
 ```
 
+回归测试仅保留在本地，Git 会忽略 `tests/` 目录，新克隆的仓库不包含这些用例。本地已有 `tests/regression/` 时，可在项目根目录运行 `python -m pytest -q tests/regression`，检查文件划分、预计算、组批、训练回退、盲审与评估。测试使用合成数据，无需下载 DroneRFa。
+
 ## 项目目录结构
 
 ```text
@@ -47,6 +49,7 @@ python <script-or-command>
 │   ├── common.py                     # 监督训练和评估公共 CLI 参数
 │   ├── train.py                      # 统一训练入口，支持 --feature stft|scf
 │   ├── evaluate.py                   # 统一评估入口，支持 --feature stft|scf
+│   ├── derive_cleaned_split.py       # 从原始划分派生清洗后的训练划分
 │   ├── precompute_h5.py              # 统一预计算入口，支持 --feature stft|scf
 │   ├── generate_h5_png.py            # 统一 H5 导图入口，支持 --feature stft|scf
 │   ├── generate_raw_fft_png.py       # 从原始 .mat IQ 生成单通道 FFT 频谱 PNG
@@ -141,6 +144,8 @@ STFT、SCF/FAM、FFT 频谱图和正负样本 IQ 导出均默认使用 `--iq-rea
 `--iq-reader` 控制 MAT 读取方式。IQ 归档保留源类型，特征计算与 FFT 使用 `complex64`（I、Q 各为 `float32`）。常规 MAT 读取每次最多读取 1,000,000 个点。本机字节序的双精度数据可直接读成单精度，向复数实部和虚部写入时，单个临时缓冲区最多占 4 MB。异序双精度仍由 NumPy 转换以保持舍入一致。
 
 监督训练与评估加载 STFT、SCF 时统一返回 `torch.float32` 特征和 `torch.int64` 标签。DeepCluster 预加载、审核和导图也按需读取单精度特征，原文件保持不变。当 STFT 与模型输入尺寸相同且目标行连续时，直接读入预加载缓存并原地截断、缩放。
+
+监督训练与评估默认在主进程按采样顺序把特征直接读入批次缓冲区，同一文件的相邻行可合并读取。设置 `--num-workers` 为正数时仍由工作进程逐条加载并组批。评估每 32 批集中回传统计量，损失仍按实际批量和原顺序累加。
 
 例如，生成 RF0 和 RF1 的对比频谱图可运行
 
@@ -245,6 +250,8 @@ python scripts/generate_h5_png.py --feature scf --paired --h5-dir ~/Desktop/data
 
 DeepCluster 多轮训练仍预加载全部单精度 STFT。CH0 离线 S2 只需一次编码，每次最多加载 256 条，仍按每批 64 条前向计算。特征方差按列分块统计，背景白化和探针评分按样本分块计算。统计累加、原型均值、采样权重、白化和探针拟合与评分保留双精度，聚类输入保持单精度。
 
+整份 STFT 已常驻 CUDA 时，训练脚本在完成输入摘要后释放主存副本。流式传输仍保留主存输入。训练阶段只有首批编译前向失败且参数和缓冲区未变时才允许回退到 eager。若 BatchNorm 已更新或已完成前面的批次，程序会停止，避免重复训练。请使用新目录从头复现。
+
 复用已冻结的结果时，设置 `manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv`，直接跳到下方的 H5 回算步骤。复现实验时，在仓库根目录用已激活的 Python 环境执行以下 Bash 命令，每次使用新目录。
 
 #### 正式双路基线
@@ -312,7 +319,7 @@ python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
 
 `--data-dir` 指向直接存放原始 `.mat` 文件的目录，省略时使用项目默认原始数据目录。`--cleaning-manifest` 和 `--output-dir` 必填。`--workers` 必须是正整数，默认 `1` 串行导出。多核机器可先试 `--workers 4`，再与 `--workers 8` 比较吞吐量。并行导出优先提交待写入 IQ 字节数较大的 MAT，最终清单顺序保持不变。`--dry-run` 仅在主进程预检。
 
-默认 `--iq-reader auto` 在抽样和导出时直接解压仅使用 gzip 的标准数值 MAT 数据块，其他布局自动使用常规 h5py 读取。源块解压失败时会报错。可用 `--iq-reader h5py` 强制常规读取。两种模式共用相同的 H5 压缩配置。
+默认 `--iq-reader auto` 在抽样和导出时直接解压仅使用 gzip 的标准数值 MAT 数据块，其他布局自动使用常规 h5py 读取。若源块宽度超过复制缓冲区的一半，连续导出同一行时最多复用一个已解压的边界块。源块解压失败时会报错。可用 `--iq-reader h5py` 强制常规读取。两种模式共用相同的 H5 压缩配置。
 
 中断后可在相同模式下加 `--resume` 续跑，允许调整 `--workers` 和 `--iq-reader`。续跑会校验样本类型、来源、清单、索引和压缩配置，仅对待写入的文件估算剩余空间。已有未记录样本类型的图传归档按正样本处理。旧版未压缩 H5 请保留在原目录，另选新目录导出。
 
@@ -422,6 +429,24 @@ CH0 冻结与循环内背景抑制、CH1 采样与消融对照及相关分析脚
 ### 训练模型
 
 STFT 与 SCF 统一使用单通道输入的 `DroneRFaResNet18`，保持对比实验的网络结构一致。该模型类从 `src.models` 导入，实现在 `src/models/networks.py`。
+
+#### 清洗前后对照
+
+先用清洗前的特征生成并保留原始文件划分。清洗会改变各类别的文件数量，相同种子重新划分也可能使测试文件进入训练集。用最终清洗清单筛选原始划分，再将派生 CSV 用于清洗后的训练。下例中的 `full` 是已有文件，`manifest` 使用上文冻结清单。
+
+```bash
+full=outputs/splits/full_16class_seed42.csv
+clean=outputs/splits/clean_seed42.csv
+python scripts/derive_cleaned_split.py --split-manifest "$full" --cleaning-manifest "$manifest" --output "$clean"
+python scripts/train.py --feature stft --data-dir outputs/clean_stft --split-manifest "$clean" \
+  --model-path outputs/models/clean_stft.pth
+```
+
+派生命令只保留原划分中至少有一条 `keep` 的文件，保留原始标签和集合归属，不覆盖已有 CSV。若保留类别缺少训练、验证或测试文件，命令会报错。当前冻结清单保留 341 个文件、15 个类别，`T0001` 和 `T0100` 没有保留样本。默认分类头仍有 17 个输出，加载时会提示缺少的类别。
+
+对照评估时，两组权重都使用同一份清洗前的特征目录、原始 `--split-manifest` 和相同的类别选项。分别指定 `--model-path`，并在下一次评估前归档混淆矩阵。只在清洗后测试集上评估会改变参与比较的样本。
+
+#### 常规训练
 
 ```bash
 python scripts/train.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 \
