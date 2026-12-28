@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from logging import Logger
@@ -162,6 +163,10 @@ class EpochConfig:
     augment_noise_std: float
 
 
+class _RetryEagerForward(RuntimeError):
+    """仅首批编译前向失败且训练状态未变时，允许切回 eager。"""
+
+
 def _train_deepcluster_epoch(
     model: nn.Module,
     runtime: TrainingRuntime,
@@ -174,6 +179,7 @@ def _train_deepcluster_epoch(
     epoch: int,
     epoch_seed: int,
     sequence: list[str] | None,
+    allow_compile_retry: bool = False,
 ) -> tuple[float, float, float, torch.Tensor]:
     """返回首末内轮损失、末内轮伪标签准确率，以及各样本在全部内轮的抽取次数。"""
     device, amp_dtype = runtime.device, runtime.amp_dtype
@@ -205,6 +211,8 @@ def _train_deepcluster_epoch(
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
     autocast_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if amp_dtype is not None else nullcontext()
     model.train()
+    # BatchNorm 可能在首次前向抛错前已更新。只在允许回退时保留首批前的参数与缓冲区。
+    initial_state = {k: v.clone() for k, v in model.state_dict().items()} if allow_compile_retry else None
 
     time_bins = runtime.stft_tensors.shape[-1]
     base_idx = torch.arange(time_bins, device=device) if config.augment_time_roll and time_bins > 1 else None
@@ -241,7 +249,23 @@ def _train_deepcluster_epoch(
             if head_optimizer is not None:
                 head_optimizer.zero_grad(set_to_none=True)
             with autocast_ctx:
-                feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
+                try:
+                    feats = model(inputs) if mod_batch is None else model(inputs, mod_spectrum=mod_batch)
+                except (ValueError, torch.cuda.OutOfMemoryError):
+                    raise
+                except Exception as exc:
+                    if not allow_compile_retry:
+                        raise
+                    if initial_state is not None:
+                        current = model.state_dict()
+                        if current.keys() == initial_state.keys() and all(
+                            torch.equal(v, initial_state[k]) for k, v in current.items()
+                        ):
+                            raise _RetryEagerForward(str(exc)) from exc
+                    raise RuntimeError(
+                        f"Compiled training may have updated state, refusing to replay epoch {epoch}: {exc}"
+                    ) from exc
+                initial_state = None
                 logits = head(feats)
                 loss = F.cross_entropy(logits, labels)
             if inner_epoch == inner_epochs:
@@ -300,7 +324,7 @@ def validate_training_schedule(
 
 def train_deepcluster(
     model: StftCNN,
-    stft_tensors: torch.Tensor,
+    stft_tensors: torch.Tensor | Callable[[], torch.Tensor],
     *,
     device: torch.device,
     batch_size: int = 64,
@@ -322,7 +346,9 @@ def train_deepcluster(
     stability: dict | None = None,
     deterministic: bool = False,
 ) -> DeepClusterResult:
-    """基于预加载 STFT 张量交替执行编码、L2-KMeans 伪标签与余弦分类头训练。"""
+    """以预加载 STFT 张量或一次性加载函数为输入，交替执行编码、聚类和训练。"""
+    if callable(stft_tensors):
+        stft_tensors = stft_tensors()
     if not isinstance(stft_tensors, torch.Tensor) or stft_tensors.ndim != 4 or stft_tensors.shape[0] < 2:
         raise ValueError("DeepCluster stft_tensors must be a 4D tensor (N, C, H, W) with N >= 2")
     sampling_alpha = resolve_sampling_alpha(cluster_sampling, cluster_sampling_alpha)
@@ -346,6 +372,8 @@ def train_deepcluster(
     diagnostics = TrainingDiagnostics(
         stft_tensors, epochs=epochs, save_sampling_trace=save_sampling_trace, stability=stability, logger=logger,
     )
+    # 诊断已完成原始输入摘要。流式传输时 runtime 自身仍持有 CPU 张量。
+    del stft_tensors
     config = EpochConfig(
         batch_size=batch_size, learning_rate=learning_rate, inner_epochs=inner_epochs,
         sampling_alpha=sampling_alpha, head_lr_scale=head_lr_scale, cosine_scale=cosine_scale,
@@ -376,11 +404,9 @@ def train_deepcluster(
                 metrics = _train_deepcluster_epoch(
                     exec_model, runtime, assignments, cluster_counts, prototypes, encoder_optimizer, config,
                     epoch=epoch, epoch_seed=seed + epoch, sequence=sequence,
+                    allow_compile_retry=exec_model is not model and stability is None,
                 )
-            except Exception as exc:
-                # 显存不足时停止，避免整轮回退重放已经完成的优化步。
-                if stability is not None or exec_model is model or isinstance(exc, (ValueError, torch.cuda.OutOfMemoryError)):
-                    raise
+            except _RetryEagerForward as exc:
                 if logger is not None:
                     logger.warning("DeepCluster compiled train failed (%s), falling back to eager mode", exc)
                 exec_model = model

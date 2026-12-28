@@ -127,13 +127,21 @@ def _train(
     samples: list[H5Sample],
     device: torch.device,
 ) -> tuple[DeepClusterResult, float]:
-    # 预加载张量只在训练期间持有，生成审核图与 t-SNE 前即可释放。
-    preload_start = time.perf_counter()
-    stft_tensors = preload_pooled_stft(samples, output_size=StftCNN.input_size, device=device)
-    logger.info(
-        "Preloaded %d pooled STFT tensors into RAM (%.1f MiB) in %.2fs",
-        len(samples), stft_tensors.nbytes / (1024 * 1024), time.perf_counter() - preload_start,
-    )
+    # 由训练函数持有预加载结果，整集转入 CUDA 后入口不再保留数 GiB 的 CPU 引用。
+    start = 0.0
+
+    def load_stft() -> torch.Tensor:
+        nonlocal start
+        preload_start = time.perf_counter()
+        tensors = preload_pooled_stft(samples, output_size=StftCNN.input_size, device=device)
+        logger.info(
+            "Preloaded %d pooled STFT tensors into RAM (%.1f MiB) in %.2fs",
+            len(samples), tensors.nbytes / (1024 * 1024), time.perf_counter() - preload_start,
+        )
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        start = training_clock(device)
+        return tensors
 
     model = StftCNN(
         mod_tau=args.mod_tau, stft_time_topk=args.stft_time_topk, periodicity_alpha=args.periodicity_alpha,
@@ -146,12 +154,9 @@ def _train(
         args.periodicity_target, args.mod_embedding_beta, model.latent_dim, sum(p.numel() for p in model.parameters()),
     )
 
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
     stability = {} if args.save_stability_trace else None
-    start = training_clock(device)
     result = train_deepcluster(
-        model, stft_tensors, device=device, **_training_schedule(args),
+        model, load_stft, device=device, **_training_schedule(args),
         augment_time_roll=args.augment_time_roll, augment_noise_std=args.augment_noise_std,
         cluster_sampling=args.cluster_sampling, cluster_sampling_alpha=args.cluster_sampling_alpha,
         save_sampling_trace=args.save_sampling_trace, stability=stability,
