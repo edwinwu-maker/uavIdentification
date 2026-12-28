@@ -113,8 +113,10 @@ def compute_fft_magnitude_db(
         fft_vals = torch.fft.fft(iq_1d.to(dtype=torch.complex64))
         if not late_shift:
             fft_vals = torch.fft.fftshift(fft_vals)
-        mag_db = 20.0 * torch.log10(fft_vals.abs() + EPS)
+        # abs 生成独立的实数缓冲区，后续分贝转换可原地完成，不改动原始 IQ。
+        mag_db = fft_vals.abs()
         del fft_vals
+        mag_db.add_(EPS).log10_().mul_(20.0)
 
         if n <= plot_bins:
             return mag_db.cpu().numpy()
