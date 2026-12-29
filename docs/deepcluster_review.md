@@ -15,7 +15,7 @@
 按 [双路候选清洗与人工择优](../readme.md#双路候选清洗与人工择优) 准备 512×512 候选 H5，在仓库根目录运行正式基线。
 
 ```bash
-DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_cleaning_baselines
+DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_deepcluster_baselines
 ```
 
 在本次打印的结果目录中，等待 `DONE` 标记出现后，打开两路各自的 `cluster_review_sheets/`。使用各自的 `deepcluster_assignments.csv` 核对簇号和样本，填写同目录的 `cluster_review.csv` 和 `sample_review.csv`。重新训练后禁止按旧簇号迁移审核决定。
@@ -35,14 +35,14 @@ DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_cleaning_baselin
 run=outputs/S2_A1_seed43_XXXXXXXX
 channel=CH0_S2
 session="$run/${channel}_mixed"
-python scripts/refine_deepcluster_probe.py prepare-mixed --work-dir "$run/$channel" \
+python scripts/review_deepcluster_samples.py prepare-mixed --work-dir "$run/$channel" \
   --data-dir outputs/candidates --output-dir "$session"
 ```
 
 有单独的簇级审核表时加 `--cluster-review <CSV>`。程序将混合簇中所有尚未逐条确认的样本放入审核包，包含未确认的拼图代表。普通隔离簇和已确认单样本保持原决定。只分发 `$session/candidate_review/public/`，打开其中的 `review.html`。可辨认的图传（含弱图传）选 `video`，非图传选 `other`，无法判断选 `uncertain`。导出 CSV 后合并。
 
 ```bash
-python scripts/refine_deepcluster_probe.py apply --proposal-dir "$session" \
+python scripts/review_deepcluster_samples.py apply --proposal-dir "$session" \
   --candidate-review ~/Downloads/candidate_review.csv --write-work-dir
 ```
 
@@ -51,9 +51,9 @@ python scripts/refine_deepcluster_probe.py apply --proposal-dir "$session" \
 **可选的误删保护** 只针对已确认整簇剔除且没有单样本确认的记录。默认读取第一轮的 `applied/`，也可以通过 `--review-dir` 指定同一轮的合并结果。混合簇零候选时可直接使用首轮快照。两路探针阈值默认均为 0.5，任一命中即送审。分数不会自动改变去留。
 
 ```bash
-python scripts/refine_deepcluster_probe.py fit-and-propose --session-dir "$session"
+python scripts/review_deepcluster_samples.py fit-and-propose --session-dir "$session"
 # 打开 $session/proposal/candidate_review/public/review.html，将本轮导出文件另存为 drop.csv
-python scripts/refine_deepcluster_probe.py apply --proposal-dir "$session/proposal" \
+python scripts/review_deepcluster_samples.py apply --proposal-dir "$session/proposal" \
   --candidate-review ~/Downloads/drop.csv --write-work-dir
 ```
 

@@ -1,10 +1,10 @@
 """Generate clean FFT spectrum PNGs directly from raw DroneRFa IQ files (always RF0 and RF1).
 
 Usage:
-  ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa
-  ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --paired
-  ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --device mps
-  ~/venv-3.12/bin/python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --iq-reader h5py
+  ~/venv-3.12/bin/python scripts/plot_raw_fft.py --data-dir ~/Desktop/dataset/droneRFa
+  ~/venv-3.12/bin/python scripts/plot_raw_fft.py --data-dir ~/Desktop/dataset/droneRFa --paired
+  ~/venv-3.12/bin/python scripts/plot_raw_fft.py --data-dir ~/Desktop/dataset/droneRFa --device mps
+  ~/venv-3.12/bin/python scripts/plot_raw_fft.py --data-dir ~/Desktop/dataset/droneRFa --iq-reader h5py
 """
 
 from __future__ import annotations

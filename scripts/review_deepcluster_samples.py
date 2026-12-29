@@ -1,16 +1,16 @@
 """DeepCluster 混合簇逐审和可选双探针误删保护。在仓库根目录运行。
 
 先用工作目录中的簇拼图填写 cluster_review.csv，生成混合簇审核包：
-  ~/venv-3.12/bin/python scripts/refine_deepcluster_probe.py prepare-mixed \
+  ~/venv-3.12/bin/python scripts/review_deepcluster_samples.py prepare-mixed \
     --work-dir outputs/run/CH0_S2 --data-dir outputs/candidates --output-dir outputs/mixed_ch0
 
 打开 outputs/mixed_ch0/candidate_review/public/review.html，逐条标注后合并：
-  ~/venv-3.12/bin/python scripts/refine_deepcluster_probe.py apply \
+  ~/venv-3.12/bin/python scripts/review_deepcluster_samples.py apply \
     --proposal-dir outputs/mixed_ch0 --candidate-review ~/Downloads/candidate_review.csv
 
 可选：复用已确认的单样本标签检查 Drop。审核新页面后再次合并，按需回写：
-  ~/venv-3.12/bin/python scripts/refine_deepcluster_probe.py fit-and-propose --session-dir outputs/mixed_ch0
-  ~/venv-3.12/bin/python scripts/refine_deepcluster_probe.py apply \
+  ~/venv-3.12/bin/python scripts/review_deepcluster_samples.py fit-and-propose --session-dir outputs/mixed_ch0
+  ~/venv-3.12/bin/python scripts/review_deepcluster_samples.py apply \
     --proposal-dir outputs/mixed_ch0/proposal --candidate-review ~/Downloads/drop.csv --write-work-dir
 """
 

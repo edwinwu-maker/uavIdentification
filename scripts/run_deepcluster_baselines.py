@@ -1,7 +1,7 @@
 """依次训练 CH0 B0、离线 S2 重聚类、训练 CH1 A1。
 
 在仓库根目录运行：
-  DATA_DIR=/path/to/stft_h5 DEVICE=cuda:0 python -u -m scripts.run_cleaning_baselines
+  DATA_DIR=/path/to/stft_h5 DEVICE=cuda:0 python -u -m scripts.run_deepcluster_baselines
 """
 
 import os

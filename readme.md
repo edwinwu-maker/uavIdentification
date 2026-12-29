@@ -51,16 +51,16 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 ├── readme.md                         # 项目说明文档
 ├── requirements.txt                  # 项目依赖列表
 ├── scripts/
-│   ├── precompute_h5.py              # 统一预计算入口，支持 --feature stft|scf
-│   ├── generate_h5_png.py            # 统一 H5 导图入口，支持 --feature stft|scf
-│   ├── generate_raw_fft_png.py       # 从原始 .mat IQ 生成单通道 FFT 频谱 PNG
-│   ├── run_cleaning_baselines.py     # 正式双路基线，CH0 B0 → 离线 S2 → CH1 A1
+│   ├── precompute_features.py        # 预计算 STFT 或 SCF/FAM 特征并写入 H5
+│   ├── plot_features.py              # 从特征 H5 绘制 STFT 或 SCF/FAM 图
+│   ├── plot_raw_fft.py               # 从原始 .mat IQ 绘制单通道或双通道对比 FFT 频谱
+│   ├── run_deepcluster_baselines.py  # 正式双路基线，CH0 B0 → 离线 S2 → CH1 A1
 │   ├── train_stft_deepcluster.py     # 通用单路 DeepCluster 训练与审核材料生成
-│   ├── refine_deepcluster_probe.py   # 混合簇逐审和可选的双探针误删保护
+│   ├── review_deepcluster_samples.py # 混合簇逐审和可选的双探针误删保护
 │   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
 │   ├── export_detection_iq.py        # 按最终清单导出图传检测的单通道正样本或负样本候选 IQ
 │   ├── split_detection_iq.py         # 按原始 MAT 生成图传检测 IQ 的固定三集划分
-│   └── eval_cleaning_audit.py        # 独立清洗盲审抽样与效果评估脚本
+│   └── audit_cleaning.py             # 独立清洗盲审抽样与效果评估
 ├── src/
 │   ├── data/
 │   │   ├── labels.py                 # 类别定义、T 编码与标签解析
@@ -143,7 +143,7 @@ DeepCluster 预加载、审核和导图按需读取单精度特征。当 STFT �
 例如，生成 RF0 和 RF1 的对比频谱图可运行
 
 ```bash
-python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --paired
+python scripts/plot_raw_fft.py --data-dir ~/Desktop/dataset/droneRFa --paired
 ```
 
 ### 预计算 STFT 特征
@@ -151,7 +151,7 @@ python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --p
 双路清洗使用 `--rf-mode independent`，生成 `_independent_h5` 目录。历史对照的默认模式 `normal` 对 `S0000-S0111` 选 RF0，对 `S1000-S1111` 选 RF1，`reverse` 交换两组通道。`T0000` 始终保留双路。
 
 ```bash
-python scripts/precompute_h5.py --feature stft \
+python scripts/precompute_features.py --feature stft \
   --data-dir ~/Desktop/dataset/droneRFa \
   --rf-mode independent \
   --device mps
@@ -160,7 +160,7 @@ python scripts/precompute_h5.py --feature stft \
 默认串行读取（`--iq-reader auto --reader-workers 0 --batch-size 1`）。可通过 `--reader-workers` 启用多进程预读。
 
 ```bash
-python scripts/precompute_h5.py --feature stft \
+python scripts/precompute_features.py --feature stft \
   --data-dir ~/Desktop/dataset/droneRFa \
   --rf-mode independent --device mps \
   --reader-workers 3 --batch-size 1
@@ -176,7 +176,7 @@ python scripts/precompute_h5.py --feature stft \
 预计算时，若一批频率通道对可分为两个连续区间，程序将两段乘积按原顺序写入同一块 `complex64` 缓冲区，再执行一次整批 FFT 和网格归约。更复杂的索引和启用梯度的计算保留原索引读取方式。
 
 ```bash
-python scripts/precompute_h5.py --feature scf \
+python scripts/precompute_features.py --feature scf \
   --data-dir ~/Desktop/dataset/droneRFa \
   --rf-mode independent \
   --device mps
@@ -185,7 +185,7 @@ python scripts/precompute_h5.py --feature scf \
 SCF 默认串行读取（`--iq-reader auto --reader-workers 0`），每个读取任务固定一条 IQ 样本（`--batch-size` 仅用于 STFT）。以下示例启用一个预读进程。
 
 ```bash
-python scripts/precompute_h5.py --feature scf \
+python scripts/precompute_features.py --feature scf \
   --data-dir ~/Desktop/dataset/droneRFa \
   --rf-mode independent --device mps \
   --reader-workers 1
@@ -202,18 +202,18 @@ python scripts/precompute_h5.py --feature scf \
 
 ### 生成特征图片
 
-STFT 和 SCF/FAM 可视化统一先通过 `precompute_h5.py --feature stft|scf` 预计算 `.h5`（局部预览可配合 `--include-labels`），再批量导出图片：
+STFT 和 SCF/FAM 可视化统一先通过 `precompute_features.py --feature stft|scf` 预计算 `.h5`（局部预览可配合 `--include-labels`），再批量导出图片：
 
 ```bash
 # 沿用上方 independent 预计算示例的输出目录
 stft=~/Desktop/dataset/DroneRFa_stft_16class_independent_h5
 scf=~/Desktop/dataset/DroneRFa_scf_16class_independent_smooth_h5
 # 逐通道导图
-python scripts/generate_h5_png.py --feature stft --h5-dir "$stft"
-python scripts/generate_h5_png.py --feature scf --h5-dir "$scf"
+python scripts/plot_features.py --feature stft --h5-dir "$stft"
+python scripts/plot_features.py --feature scf --h5-dir "$scf"
 # 从未清洗的 independent H5 导出上下双通道对比图片
-python scripts/generate_h5_png.py --feature stft --paired --h5-dir "$stft"
-python scripts/generate_h5_png.py --feature scf --paired --h5-dir "$scf"
+python scripts/plot_features.py --feature stft --paired --h5-dir "$stft"
+python scripts/plot_features.py --feature scf --paired --h5-dir "$scf"
 ```
 
 图片默认保存到 H5 目录旁：`normal`/`reverse` 为 `<feature>_png/`，未传 `--paired` 的 `independent` 为 `<feature>_independent_png/`，传 `--paired` 时为 `<feature>_paired_png/`（仅接受未清洗的 `independent` H5），按类别子目录组织且文件名包含实际 RF 通道编号。STFT 显示逐样本 z-score 归一化功率（色条不表示可跨图比较的绝对功率），SCF/FAM 经过 dB 压缩与主定义域 z-score 归一化。
@@ -233,9 +233,9 @@ DeepCluster 多轮训练仍预加载全部单精度 STFT。CH0 离线 S2 只需�
 候选 H5 每个完整时间片有两行，按 RF0、RF1 分块写入。按 `(文件名, source_sample_idx)` 配对，不能按相邻行配对。正式基线使用 512×512 STFT，两路各 7,815 条无人机候选，CH0 另有来自 16 个 T0000 文件的 230 条背景样本。
 
 ```bash
-python scripts/precompute_h5.py --feature stft --rf-mode independent --include-labels {0..16} \
+python scripts/precompute_features.py --feature stft --rf-mode independent --include-labels {0..16} \
   --stft-freq-bins 512 --stft-time-bins 512 --output-dir outputs/candidates
-DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_cleaning_baselines
+DATA_DIR=outputs/candidates DEVICE=cuda:0 python -m scripts.run_deepcluster_baselines
 ```
 
 程序在 `outputs/` 下创建并打印本轮结果目录。出现 `DONE` 后，将下方的 `run` 设为实际路径。审核和导出使用 `CH0_S2`、`CH1_A1` 两个目录。`CH0_B0` 仅提供离线重聚类前的训练结果。
@@ -264,7 +264,7 @@ manifest="$run/final/deepcluster_cleaning_manifest.csv"
 
 ```bash
 for feature in stft scf; do
-  python scripts/precompute_h5.py --rf-mode independent --feature "$feature" --cleaning-manifest "$manifest" --output-dir "outputs/clean_$feature"
+  python scripts/precompute_features.py --rf-mode independent --feature "$feature" --cleaning-manifest "$manifest" --output-dir "outputs/clean_$feature"
 done
 ```
 
@@ -302,7 +302,7 @@ python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
 
 中断后可在相同模式下加 `--resume` 续跑，允许调整 `--workers` 和 `--iq-reader`。续跑会校验样本类型、来源、清单、索引和压缩配置，仅对待写入的文件估算剩余空间。已有未记录样本类型的图传归档按正样本处理。旧版未压缩 H5 请保留在原目录，另选新目录导出。
 
-输出按原始 T 编码分目录，每个有入选样本的源文件对应一个 H5。I、Q 分开保存，沿用原始数据类型，按原时间片编号、物理通道升序排列，逐条记录原索引和物理通道。I、Q 使用 gzip 3 级和 Shuffle 无损压缩，每块包含同一条切片的 125,000 个点，短切片按实际长度分块。上述 IQ 归档不能直接作为 `precompute_h5.py` 的输入。回算图传 STFT 或 SCF/FAM 时仍按上节使用原始 `.mat` 和最终清单。
+输出按原始 T 编码分目录，每个有入选样本的源文件对应一个 H5。I、Q 分开保存，沿用原始数据类型，按原时间片编号、物理通道升序排列，逐条记录原索引和物理通道。I、Q 使用 gzip 3 级和 Shuffle 无损压缩，每块包含同一条切片的 125,000 个点，短切片按实际长度分块。上述 IQ 归档不能直接作为 `precompute_features.py` 的输入。回算图传 STFT 或 SCF/FAM 时仍按上节使用原始 `.mat` 和最终清单。
 
 负样本 H5 的 `/labels` 和清单的 `original_label` 保留原始 T 编码。H5 属性和 `manifest.csv` 额外记录 `detection_label=0`、`negative_source`（背景 `background` 或图传对侧 `paired_opposite`）。H5 属性和 `dataset_summary.json` 标记 `sample_type=negative`，汇总中用 `negative_source_counts` 统计两种来源。全量归档包含原清洗盲审时间片。后续实验通过 V2 清单排除整对盲审样本并按 MAT 分组。
 
@@ -372,10 +372,10 @@ with closing(DetectionIQDataset(root / "positive", root / "negative")) as datase
 清洗盲审沿用历史抽样规则，按机型、距离和 S 高位分层。该规则只用于清洗审计。每层最多抽 15 对，任一通道进入开发审核即排除整对。完成全部开发审核后再抽样。若另用 `usable.csv` 拟合探针，请将该文件也列入 `--exclude-review-csv`。请由独立审核者按随机编号看图，隐藏元数据，逐行填写 `manual_label`，不得回填至开发审核。
 
 ```bash
-python scripts/eval_cleaning_audit.py sample --paired --data-dir outputs/candidates --output-dir "$run/audit" \
+python scripts/audit_cleaning.py sample --paired --data-dir outputs/candidates --output-dir "$run/audit" \
   --exclude-review-csv "$run/CH0_S2/sample_review.csv" "$run/CH1_A1/sample_review.csv"
 # 完成 audit.csv 的独立标注后运行
-python scripts/eval_cleaning_audit.py evaluate --audit-csv "$run/audit/audit.csv" --cleaning-manifest "$manifest"
+python scripts/audit_cleaning.py evaluate --audit-csv "$run/audit/audit.csv" --cleaning-manifest "$manifest"
 ```
 
 查看报告的 `paired.overall` 及分组结果。成对指标仅使用两路都有明确标注的时间片。原规则漏选率为仅反向通道有效的对数除以至少一路有效的对数。累计结果描述抽样集，不能直接当作全量数据比例。顶层指标按物理通道样本统计。

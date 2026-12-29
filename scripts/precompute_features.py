@@ -1,19 +1,19 @@
 """将 DroneRFa 原始 .mat IQ 文件预计算为单通道 STFT 或 SCF/FAM .h5 文件。
 
 Usage:
-  python scripts/precompute_h5.py --feature stft --stft-freq-bins 256 --stft-time-bins 512
-  python scripts/precompute_h5.py --feature stft --rf-mode independent --reader-workers 3 --batch-size 1
-  python scripts/precompute_h5.py --feature scf --rf-mode independent --reader-workers 1 --device mps
-  python scripts/precompute_h5.py --feature stft --iq-reader h5py
-  python scripts/precompute_h5.py --feature scf --rf-mode independent --cleaning-manifest .../deepcluster_cleaning_manifest.csv
-  python scripts/precompute_h5.py --feature stft --data-dir ~/Desktop/dataset/droneRFa --device mps
-  python scripts/precompute_h5.py --feature stft --rf-mode reverse --device mps
-  python scripts/precompute_h5.py --feature scf --rf-mode reverse --device mps
-  python scripts/precompute_h5.py --feature scf --sample-length 10000000 --fam-frame-policy aligned --device mps
-  python scripts/precompute_h5.py --feature stft --data-dir ... --output-dir ... --batch-size 1
-  python scripts/precompute_h5.py --feature scf --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/scf_100ms_h5 --device mps
-  python scripts/precompute_h5.py --feature scf --data-dir ... --segment-samples 1000000 --fam-nfft 1024 --fam-hop 256 --alpha-max 0.2
-  python scripts/precompute_h5.py --feature stft --data-dir ... --include-labels 0 2 3 4 --cleaning-manifest .../deepcluster_cleaning_manifest.csv
+  python scripts/precompute_features.py --feature stft --stft-freq-bins 256 --stft-time-bins 512
+  python scripts/precompute_features.py --feature stft --rf-mode independent --reader-workers 3 --batch-size 1
+  python scripts/precompute_features.py --feature scf --rf-mode independent --reader-workers 1 --device mps
+  python scripts/precompute_features.py --feature stft --iq-reader h5py
+  python scripts/precompute_features.py --feature scf --rf-mode independent --cleaning-manifest .../deepcluster_cleaning_manifest.csv
+  python scripts/precompute_features.py --feature stft --data-dir ~/Desktop/dataset/droneRFa --device mps
+  python scripts/precompute_features.py --feature stft --rf-mode reverse --device mps
+  python scripts/precompute_features.py --feature scf --rf-mode reverse --device mps
+  python scripts/precompute_features.py --feature scf --sample-length 10000000 --fam-frame-policy aligned --device mps
+  python scripts/precompute_features.py --feature stft --data-dir ... --output-dir ... --batch-size 1
+  python scripts/precompute_features.py --feature scf --data-dir ~/Desktop/dataset/droneRFa --output-dir ~/Desktop/dataset/scf_100ms_h5 --device mps
+  python scripts/precompute_features.py --feature scf --data-dir ... --segment-samples 1000000 --fam-nfft 1024 --fam-hop 256 --alpha-max 0.2
+  python scripts/precompute_features.py --feature stft --data-dir ... --include-labels 0 2 3 4 --cleaning-manifest .../deepcluster_cleaning_manifest.csv
 """
 
 from __future__ import annotations

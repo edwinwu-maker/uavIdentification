@@ -1,9 +1,9 @@
 """独立的数据清洗盲审抽样与效果评估脚本（与 DeepCluster 训练解耦）。
 
 Usage:
-  python scripts/eval_cleaning_audit.py sample --paired --data-dir ... --output-dir audit --exclude-review-csv rf0/sample_review.csv rf1/sample_review.csv
-  python scripts/eval_cleaning_audit.py sample --data-dir ... --output-dir outputs/cleaning_audit_benchmark --per-stratum 15 --exclude-review-csv .../sample_review.csv
-  python scripts/eval_cleaning_audit.py evaluate --audit-csv outputs/cleaning_audit_benchmark/audit.csv --cleaning-manifest .../deepcluster_cleaning_manifest.csv
+  python scripts/audit_cleaning.py sample --paired --data-dir ... --output-dir audit --exclude-review-csv rf0/sample_review.csv rf1/sample_review.csv
+  python scripts/audit_cleaning.py sample --data-dir ... --output-dir outputs/cleaning_audit_benchmark --per-stratum 15 --exclude-review-csv .../sample_review.csv
+  python scripts/audit_cleaning.py evaluate --audit-csv outputs/cleaning_audit_benchmark/audit.csv --cleaning-manifest .../deepcluster_cleaning_manifest.csv
 """
 
 from __future__ import annotations

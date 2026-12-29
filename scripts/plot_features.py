@@ -1,12 +1,12 @@
 """从预计算 STFT 或 SCF/FAM .h5 文件批量导出单通道或双通道对比 PNG 图像。
 
 Usage:
-  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature stft --h5-dir .../DroneRFa_stft_16class_independent_h5
-  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature stft --paired --h5-dir .../DroneRFa_stft_16class_independent_h5
-  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature scf --paired --h5-dir .../DroneRFa_scf_16class_independent_h5
-  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
-  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
-  ~/venv-3.12/bin/python scripts/generate_h5_png.py --feature scf --h5-dir ... --save-root outputs/figures/scf_png
+  ~/venv-3.12/bin/python scripts/plot_features.py --feature stft --h5-dir .../DroneRFa_stft_16class_independent_h5
+  ~/venv-3.12/bin/python scripts/plot_features.py --feature stft --paired --h5-dir .../DroneRFa_stft_16class_independent_h5
+  ~/venv-3.12/bin/python scripts/plot_features.py --feature scf --paired --h5-dir .../DroneRFa_scf_16class_independent_h5
+  ~/venv-3.12/bin/python scripts/plot_features.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
+  ~/venv-3.12/bin/python scripts/plot_features.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
+  ~/venv-3.12/bin/python scripts/plot_features.py --feature scf --h5-dir ... --save-root outputs/figures/scf_png
 """
 
 from __future__ import annotations

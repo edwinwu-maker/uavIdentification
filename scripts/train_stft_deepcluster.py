@@ -1,6 +1,6 @@
 """训练 D2_D3 v1，每次选择一个 RF 通道并生成独立审核材料。
 
-正式双路清洗请运行 python -m scripts.run_cleaning_baselines。单路验证示例：
+正式双路清洗请运行 python -m scripts.run_deepcluster_baselines。单路验证示例：
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 1
   ~/venv-3.12/bin/python scripts/train_stft_deepcluster.py --data-dir outputs/candidates --rf-channels 0 --work-dir outputs/rf0_new --reuse-review-dir outputs/D2_D3_rf0
 """

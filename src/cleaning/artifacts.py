@@ -48,7 +48,7 @@ def execution_info(device: torch.device, mode: str, compiled: list[bool]) -> dic
     return dict(
         revision=revision,
         code={path: compute_file_sha256(REPO_ROOT / path) for path in (
-            "scripts/train_stft_deepcluster.py", "scripts/run_cleaning_baselines.py",
+            "scripts/train_stft_deepcluster.py", "scripts/run_deepcluster_baselines.py",
             "src/cleaning/dataset.py", "src/cleaning/clustering.py", "src/cleaning/refit.py",
             "src/cleaning/training_runtime.py", "src/cleaning/diagnostics.py", "src/cleaning/artifacts.py",
             "src/models/networks.py",
