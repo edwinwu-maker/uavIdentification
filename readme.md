@@ -1,6 +1,6 @@
 # 无人机图传检测
 
-本项目基于 DroneRFa 射频数据集，目标是判断已知机型新录波的单通道 IQ 时间片中是否含有图传信号。当前提供 STFT 和 SCF/FAM 特征预计算、可视化、DeepCluster 清洗与盲审、IQ 归档和固定划分。IQ 二分类模型的训练和评估入口尚未实现。
+本项目基于 DroneRFa 射频数据集，目标是判断已知机型新录波的单通道 IQ 时间片中是否含有图传信号。当前提供 STFT 和 SCF/FAM 特征预计算、可视化、DeepCluster 清洗与盲审、IQ 归档、固定划分和训练期在线 IQ 增强。IQ 二分类模型的训练和评估入口尚未实现。
 
 已有正负 IQ 归档和划分清单时，直接[加载 V2 固定划分](#图传检测-iq-固定划分-v2)。本轮共保留 8,658 条样本。图传标签为 1，背景和图传对侧候选标签为 0。原始 T 编码用于追溯来源和分层统计。
 
@@ -40,7 +40,7 @@ Git 忽略 `tests/` 目录，新克隆的仓库不包含本地测试。已有用
 
 ```bash
 python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/test_export_detection_iq.py \
-  tests/test_float32_loading.py tests/test_deepcluster_performance_optimizations.py -rs
+  tests/test_float32_loading.py tests/test_iq_augmentation.py tests/test_deepcluster_performance_optimizations.py -rs
 ```
 
 ## 项目目录结构
@@ -88,6 +88,7 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 │   │   └── networks.py               # STFT DeepCluster 编码器
 │   ├── preprocess/
 │   │   ├── config.py                 # 预计算参数
+│   │   ├── iq_augmentation.py        # 训练集在线 IQ 增强，含 Nyquist 杂散和带边保护
 │   │   ├── iq_prefetch.py            # STFT 与 SCF 共用的多进程共享内存 IQ 预读
 │   │   ├── precompute.py             # MAT 筛选与特征计算调度
 │   │   ├── h5_writer.py              # H5 布局和样本写入
@@ -366,6 +367,41 @@ with closing(DetectionIQDataset(root / "positive", root / "negative")) as datase
 三个 `Subset` 共享同一个归档。示例在 `with` 块内读取批次，退出时统一关闭 H5 句柄。通过 `dataset.index[train.indices[i]]` 可追溯训练集第 `i` 条的来源。
 
 后续训练只在训练集拟合预处理参数，用验证集选模型和阈值，冻结后再测。除 Precision、Recall、F1、ROC-AUC 外，分别统计对侧和纯背景误报率，以及各机型、距离、物理通道的召回率。测试背景仅 3 个 MAT，报告时列出文件数、样本数和误报数。
+
+#### 训练集在线 IQ 增强
+
+在上例的 `with` 块内，加载 V2 划分后可按下例处理训练批次。先将 IQ 放到训练设备，再增强，之后才计算表征或送入模型。验证集和测试集直接使用原始批次。增强只接收 `[B, 2, N]` 的 `torch.float32`，不改写输入或标签。整批未触发时复用输入存储。
+
+```python
+from src.preprocess.iq_augmentation import IQAugmentationConfig, augment_iq_batch
+from src.utils.device import resolve_device
+
+device = resolve_device(None)
+train_loader = build_dataloader(train, device=device, shuffle=True)
+config = IQAugmentationConfig()
+# 在轮次循环外初始化，复用同一随机流，独立于模型初始化和 DataLoader 洗牌。
+generator = torch.Generator(device=device).manual_seed(43)
+for iq, labels in train_loader:
+    iq = augment_iq_batch(iq.to(device), sample_rate=dataset.sample_rate, config=config, generator=generator)
+    # 后续表征或模型使用增强后的 IQ 和原标签。
+```
+
+每条样本以 `probability=0.8` 进入增强流程，正负样本共用以下分布。各操作独立触发，按表中顺序执行。将任一概率设为 0 可关闭对应操作。
+
+| 顺序 | 概率参数 | 默认值 | 操作 |
+|---|---|---:|---|
+| 1 | `time_roll_probability` | 0.5 | I、Q 同步循环平移，`max_roll_ms=10` 时在 ±10 ms 内均匀抽取整数采样点 |
+| 2 | `inversion_probability` | 0.3 | 对 IQ 取共轭，保持 I、翻转 Q 符号 |
+| 3 | `frequency_shift_probability` | 0.5 | 按 `shift_mhz=(1, 5)` 均匀抽取整数 MHz，正负等概率，整窗同步搬移 |
+| 4 | `awgn_probability` | 0.5 | 按 `awgn_ratio_db=(10, 20)` 均匀抽取 dB 值，对 I、Q 加独立高斯白噪声 |
+
+频移按原始采样率（整数 Hz）逐窗计算一次全窗 FFT。抽查 V2 训练集的 18 条录波时，Nyquist 附近的杂散延伸到多个相邻频点，距带边约 100 kHz 时功率接近局部噪声底。因此默认清零 Nyquist 及两侧各 100 kHz 的频点（`nyquist_guard_hz=100000`）。这是固定保护带，换用其他采集设备时需要重新核对宽度。
+
+频移以清除杂散后的总功率为分母，检查候选方向将越界的能量占比。占比超过 `max_edge_power_ratio=0.01` 时换候选，最多尝试 3 次（`max_shift_attempts`）。全部失败则原样保留进入频移算子的 IQ。通过时先清除越界频点，再逆变换并用周期复指数搬移。
+
+AWGN 按前三项操作完成后每条录波的总功率定标，dB 参数表示录波与新增噪声的功率比，不能当作真实图传 SNR。
+
+消融时优先比较 E0（`probability=0`）、E1（仅 AWGN）、E2（仅频移）、E5（AWGN 和频移）与 E8（默认全部开启）。例如 E5 使用 `IQAugmentationConfig(time_roll_probability=0, inversion_probability=0)`。再补充 E3（仅平移）、E4（仅镜像）、E6（E5 加平移）和 E7（E5 加镜像）。
 
 #### 新实验的独立盲审
 
