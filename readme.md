@@ -1,12 +1,12 @@
-# 无人机识别
+# 无人机图传检测
 
-本项目基于 DroneRFa 无人机射频信号数据集，提供 STFT 频谱图和 SCF/FAM 特征的预计算、可视化、训练与测试脚本。
+本项目基于 DroneRFa 射频数据集，目标是判断已知机型新录波的单通道 IQ 时间片中是否含有图传信号。当前提供 STFT 和 SCF/FAM 特征预计算、可视化、DeepCluster 清洗与盲审、IQ 归档和固定划分。IQ 二分类模型的训练和评估入口尚未实现。
 
-无人机信号研究对象为 `T0001-T10000` 共 16 类，保留 `T0000` 背景类，训练和评估共 17 类（`T0001` 与其他低质量类统一经 DeepCluster 清洗流程判定去留）；`T10001-T11000` 飞控器不纳入研究。
+已有正负 IQ 归档和划分清单时，直接[加载 V2 固定划分](#图传检测-iq-固定划分-v2)。本轮共保留 8,658 条样本。图传标签为 1，背景和图传对侧候选标签为 0。原始 T 编码用于追溯来源和分层统计。
 
-原始标签为 T 编码的二进制整数值（全部 25 类对应 `0-24`，研究类别为 `0-16`），H5 和 split manifest 保留原始标签；模型内部连续映射为 `0-16`，混淆矩阵显示原始标签。`precompute_h5.py` 和 `generate_h5_png.py` 默认处理输入目录中的所有 DroneRFa 类别（含飞控器）；训练/评估的 H5 加载及 DeepCluster 清洗自动排除飞控器，无需额外指定排除飞控器标签。
+原始数据含 25 类，T 编码对应整数 0–24。清洗范围包括 `T0001-T10000` 的 16 类无人机及 `T0000` 背景，排除 `T10001-T11000` 飞控器。本轮有 14 个机型保留了图传正样本。预计算和 H5 导图默认处理输入目录中的全部类别。
 
-`T0000` 始终按 `RF0`、`RF1` 的顺序生成独立单通道样本。其他文件默认按 `S` 编码选择通道（`--rf-mode normal`），`S0000-S0111` 使用 `RF0`，`S1000-S1111` 使用 `RF1`。`--rf-mode reverse` 交换这两组的通道，保留原始标签。推荐离线清洗与双路对比使用 `--rf-mode independent`，保留双路独立候选，详见下文“双路候选清洗与人工择优”。各模式的 STFT 和 SCF/FAM 特征均为 `(N, 1, H, W)`，H5 的 `rf_mode` 属性记录选择模式，逐样本 `/rf_channel` 数据集记录实际通道。
+清洗时使用 `--rf-mode independent` 保留双路独立候选。图传检测按清洗结果选路，V2 按正样本的实际 `rf_channel` 分层。预计算仍支持按 S 编码选路的历史对照模式。
 
 ## 数据集
 
@@ -24,19 +24,24 @@
 macOS 上可使用 `~/Desktop/venv` 或 `~/venv-3.12` 运行项目和验证代码。根据本机环境任选一条命令。
 
 ```bash
-~/Desktop/venv/bin/python <script-or-command>
+~/Desktop/venv/bin/python scripts/split_detection_iq.py --help
 # 或
-~/venv-3.12/bin/python <script-or-command>
+~/venv-3.12/bin/python scripts/split_detection_iq.py --help
 ```
 
 Windows 上使用 `droneRFa` conda 环境：
 
 ```powershell
 conda activate droneRFa
-python <script-or-command>
+python scripts/split_detection_iq.py --help
 ```
 
-回归测试仅保留在本地，Git 会忽略 `tests/` 目录，新克隆的仓库不包含这些用例。本地已有 `tests/regression/` 时，可在项目根目录运行 `python -m pytest -q tests/regression -rs`，检查文件划分、预计算、组批、监督训练、聚类、探针、盲审与评估。测试使用合成数据，无需下载 DroneRFa。缺少 CUDA 时，测试报告会列出跳过的 CUDA 用例。
+Git 忽略 `tests/` 目录，新克隆的仓库不包含本地测试。已有用例时，在仓库根目录运行以下命令可检查 IQ 导出、固定划分、组批、预计算、聚类、探针和盲审。测试使用合成数据，缺少 CUDA 时会列出跳过的用例。
+
+```bash
+python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/test_export_detection_iq.py \
+  tests/test_float32_loading.py tests/test_deepcluster_performance_optimizations.py -rs
+```
 
 ## 项目目录结构
 
@@ -46,10 +51,6 @@ python <script-or-command>
 ├── readme.md                         # 项目说明文档
 ├── requirements.txt                  # 项目依赖列表
 ├── scripts/
-│   ├── common.py                     # 监督训练和评估公共 CLI 参数
-│   ├── train.py                      # 统一训练入口，支持 --feature stft|scf
-│   ├── evaluate.py                   # 统一评估入口，支持 --feature stft|scf
-│   ├── derive_cleaned_split.py       # 从原始划分派生清洗后的训练划分
 │   ├── precompute_h5.py              # 统一预计算入口，支持 --feature stft|scf
 │   ├── generate_h5_png.py            # 统一 H5 导图入口，支持 --feature stft|scf
 │   ├── generate_raw_fft_png.py       # 从原始 .mat IQ 生成单通道 FFT 频谱 PNG
@@ -58,18 +59,17 @@ python <script-or-command>
 │   ├── refine_deepcluster_probe.py   # 混合簇逐审和可选的双探针误删保护
 │   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
 │   ├── export_detection_iq.py        # 按最终清单导出图传检测的单通道正样本或负样本候选 IQ
+│   ├── split_detection_iq.py         # 按原始 MAT 生成图传检测 IQ 的固定三集划分
 │   └── eval_cleaning_audit.py        # 独立清洗盲审抽样与效果评估脚本
 ├── src/
 │   ├── data/
 │   │   ├── labels.py                 # 类别定义、T 编码与标签解析
 │   │   ├── drone_rfa_io.py           # MAT 读取、RF 选择与 IQ 样本切片
 │   │   ├── h5_schema.py              # H5 格式校验、特征参数和按需读取
-│   │   ├── h5_index.py               # 共享样本索引与跨文件一致性校验
-│   │   ├── h5_dataset.py             # STFT、SCF 监督学习 Dataset
+│   │   ├── h5_index.py               # DeepCluster 的 STFT 候选索引与跨文件校验
 │   │   ├── detection_iq_dataset.py   # 按正负样本清单读取 float32 IQ 和二分类标签
-│   │   ├── loader.py                 # DataLoader 构造
-│   │   ├── class_filter.py           # 类别过滤和连续映射
-│   │   └── splits.py                 # 文件级数据划分
+│   │   ├── detection_iq_splits.py    # 校验并加载冻结的 IQ 划分
+│   │   └── loader.py                 # IQ 归档和划分子集的 DataLoader
 │   ├── cleaning/
 │   │   ├── dataset.py                # 候选与背景索引、聚类样本预加载与变换
 │   │   ├── clustering.py             # 伪标签聚类、采样、原型头训练与最终拟合
@@ -83,12 +83,9 @@ python <script-or-command>
 │   │   ├── manifest.py               # 清单读取和样本筛选
 │   │   ├── visualization.py          # t-SNE 与处置图
 │   │   └── audit.py                  # 清洗效果盲审
-│   ├── evaluation/
-│   │   ├── evaluator.py              # 验证与测试循环
-│   │   └── metrics.py                # 分类指标和混淆矩阵
 │   ├── models/
-│   │   ├── __init__.py               # 统一导出两个模型类
-│   │   └── networks.py               # 分类 ResNet-18 与聚类轻量 CNN
+│   │   ├── __init__.py               # 导出 StftCNN
+│   │   └── networks.py               # STFT DeepCluster 编码器
 │   ├── preprocess/
 │   │   ├── config.py                 # 预计算参数
 │   │   ├── iq_prefetch.py            # STFT 与 SCF 共用的多进程共享内存 IQ 预读
@@ -98,9 +95,6 @@ python <script-or-command>
 │   │   ├── stft.py                   # STFT 频谱图特征生成
 │   │   ├── scf.py                    # 单通道 SCF/FAM 网格生成
 │   │   └── fam.py                    # PyTorch FAM/SCF 计算与默认坐标范围，支持 CPU/CUDA/MPS
-│   ├── training/
-│   │   ├── model_io.py               # 模型权重保存与加载
-│   │   └── trainer.py                # 模型训练循环
 │   └── utils/
 │       ├── logger.py                 # 全局日志与命令记录工具
 │       ├── device.py                 # 设备选择与随机种子工具
@@ -117,21 +111,20 @@ python <script-or-command>
 │   └── DroneRFa：用于侦测低空无人机的大规模无人机射频信号数据集.pdf
 └── outputs/
     ├── README.md                     # 统一实验输出目录规划
-    ├── models/                       # 模型权重输出目录
-    ├── figures/                      # 图片和曲线输出目录
-    ├── logs/                         # 训练与评估日志输出目录
-    └── metrics/                      # 指标、曲线数据和混淆矩阵输出目录
+    ├── logs/                         # 命令与运行日志
+    ├── S2_A1_seed43_*/               # 双路清洗、模型权重、审核与盲审产物
+    └── splits/detection_iq_seed42/   # 本轮 IQ 固定划分
 ```
 
-`outputs/` 是统一实验输出目录。日志、模型权重、图片和指标数组默认分别写入 `logs/`、`models/`、`figures/`、`metrics/`。
+Git 忽略 `outputs/` 下的生成文件。跨机器复现实验时，请一并保留原始归档、清洗结果及完整的划分目录。
 
 ## H5 数据兼容性
 
-默认目录和模型名中的 `16class` 沿用历史命名。监督学习默认包含 16 类无人机和背景，共 17 类。
+默认 H5 目录中的 `16class` 沿用历史名称。各模式的 STFT、SCF/FAM 特征形状均为 `(N, 1, H, W)`。H5 属性 `rf_mode` 记录通道选择模式，逐样本的 `/rf_channel` 记录实际通道。
 
-监督训练、评估和 DeepCluster 在构建索引时检查所用文件的 RF 模式、IQ 切片长度、特征尺寸和计算参数。STFT 比较 FFT、窗长和步长。SCF 还比较分段、FAM 参数、坐标轴、动态范围及归一化方式。请分目录存放不同配置。PNG 导出按文件校验。
+DeepCluster 建立 STFT 索引时核对各文件的 RF 模式、IQ 切片长度、特征尺寸、FFT 点数、窗长和步长。聚类和清洗导出均要求 `source_sample_idx`。S2 单独读取背景，避免背景样本进入无人机候选索引。已按清单回算的 `independent` 文件不能再次用于候选聚类。
 
-旧 H5 缺少 `rf_mode` 时，根据非背景文件的 S 编码和实际通道推断。背景文件可与两种模式搭配。缺失输出尺寸时使用矩阵形状。缺少 `source_sample_idx` 的文件仍可用于监督学习，聚类和清洗导出需要原始样本编号。若缺少实际通道、无法确定关键计算参数或仍为旧版双通道格式，请重新预计算。读取时不会修改原文件。
+PNG 导出按文件校验 STFT 尺寸或 SCF 坐标轴。旧特征 H5 缺少 `rf_mode` 时，读取器结合非背景文件的 S 编码和实际通道推断历史选路模式。读取过程保留原文件。
 
 ## 常用命令
 
@@ -143,9 +136,7 @@ STFT、SCF/FAM、FFT 频谱图和正负样本 IQ 导出均默认使用 `--iq-rea
 
 `--iq-reader` 控制 MAT 读取方式。IQ 归档保留源类型，特征计算与 FFT 使用 `complex64`（I、Q 各为 `float32`）。常规 MAT 读取每次最多读取 1,000,000 个点。本机字节序的双精度数据可直接读成单精度，向复数实部和虚部写入时，单个临时缓冲区最多占 4 MB。异序双精度仍由 NumPy 转换以保持舍入一致。
 
-监督训练与评估加载 STFT、SCF 时统一返回 `torch.float32` 特征和 `torch.int64` 标签。DeepCluster 预加载、审核和导图也按需读取单精度特征，原文件保持不变。当 STFT 与模型输入尺寸相同且目标行连续时，直接读入预加载缓存并原地截断、缩放。
-
-监督训练与评估默认在主进程按采样顺序把特征直接读入批次缓冲区，同一文件的相邻行可合并读取。验证和测试按索引递增读取时，对无过滤器、每块一个样本、本机字节序的 `float32` 特征关闭 H5 块缓存，只保留当前文件的句柄。随机训练及其他文件布局继续使用原缓存。设置 `--num-workers` 为正数时仍由工作进程逐条加载并组批。
+DeepCluster 预加载、审核和导图按需读取单精度特征。当 STFT 与模型输入尺寸相同且目标行连续时，直接读入预加载缓存并原地截断、缩放。
 
 原始 FFT 导图在独立的幅值数组中原地完成分贝转换，保留全长 FFT、频率坐标和每个分箱的最小值与最大值。
 
@@ -157,7 +148,7 @@ python scripts/generate_raw_fft_png.py --data-dir ~/Desktop/dataset/droneRFa --p
 
 ### 预计算 STFT 特征
 
-支持 `--rf-mode normal|reverse|independent`（默认 `normal`；`reverse` 为反向基线，写入 `_reverse_h5`；推荐清洗流程使用 `independent`，写入 `_independent_h5`）。
+双路清洗使用 `--rf-mode independent`，生成 `_independent_h5` 目录。历史对照的默认模式 `normal` 对 `S0000-S0111` 选 RF0，对 `S1000-S1111` 选 RF1，`reverse` 交换两组通道。`T0000` 始终保留双路。
 
 ```bash
 python scripts/precompute_h5.py --feature stft \
@@ -203,47 +194,26 @@ python scripts/precompute_h5.py --feature scf \
 - 默认 100 ms（10,000,000 点）下，1 / 2 / 3 个预读进程的共享内存占用分别为 160 / 240 / 320 MB，跨 MAT 文件复用进程池。
 - 与 STFT 一致，每个 SCF H5 先写入同目录临时文件并在关闭后原子替换目标文件，同时保留跨帧数策略覆盖保护。
 
-#### 100 ms SCF 帧数策略对照
+#### 100 ms SCF 帧数策略
 
 `--fam-frame-policy smooth` 为默认策略，`aligned` 与旧版一致。`smooth` 从原帧数向下寻找满足频点对齐且素因子只有 2、3、5 的最大帧数，额外舍弃超过 2% 或无候选时回退。默认 `nfft=1024`、`hop=256` 下，第二级 FFT 从 39,056 帧变为 38,880 帧，不额外补零。样本边界保持不变，参与 FAM 的信号比原来少了末尾 45,056 点（约 0.451 ms）。频率分辨率和网格内最大值会变化，特别要留意尾部突发信号。
 
-新 H5 记录请求的 `fam_frame_policy` 和实际 `fam_frame_count`，旧文件按 `aligned` 读取。`smooth` 默认在目录名末尾的 `_h5` 前添加 `_smooth`。预计算拒绝跨策略覆盖同名 SCF 文件，训练索引会拒绝混合策略或帧数不一致的文件。
-
-下面用相同的单通道选择规则、文件划分和随机种子进行对照。在仓库根目录执行，使用新的实验目录。评估脚本会写入固定的混淆矩阵路径，示例在每轮结束后将它归档。若该路径已有结果，请先另存。
-
-```bash
-(
-  set -e
-  raw="$HOME/Desktop/dataset/droneRFa"
-  run="outputs/scf_100ms_ab"
-  cm="outputs/metrics/scf_16class_confusion_matrix.npy"
-  test ! -e "$cm" || { echo "请先另存 $cm"; exit 1; }
-  mkdir "$run"
-  for policy in aligned smooth; do
-    data="$run/${policy}_h5"
-    python scripts/precompute_h5.py --feature scf --device mps --data-dir "$raw" \
-      --sample-length 10000000 --fam-frame-policy "$policy" --output-dir "$data"
-    common=(--feature scf --device mps --data-dir "$data" --split-manifest "$run/split.csv" --model-path "$run/$policy.pth")
-    python -c 'from src.utils.device import set_random_seed; from scripts.train import main; set_random_seed(42); main()' "${common[@]}"
-    python scripts/evaluate.py "${common[@]}" --cm-image-path "$run/$policy.png"
-    mv "$cm" "$run/$policy.npy"
-  done
-)
-```
-
-比较两组预计算时间、准确率和 Macro-F1。混淆矩阵每行对应真实类别，对角元素除以该行总数即该类别的召回率。
+新 H5 记录请求的 `fam_frame_policy` 和实际 `fam_frame_count`。`smooth` 默认在目录名末尾的 `_h5` 前添加 `_smooth`。预计算拒绝跨策略覆盖同名 SCF 文件。比较两种策略时，请分目录保存特征。
 
 ### 生成特征图片
 
 STFT 和 SCF/FAM 可视化统一先通过 `precompute_h5.py --feature stft|scf` 预计算 `.h5`（局部预览可配合 `--include-labels`），再批量导出图片：
 
 ```bash
-# 从预计算 H5 生成单通道 STFT/SCF 图片
-python scripts/generate_h5_png.py --feature stft --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5
-python scripts/generate_h5_png.py --feature scf --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5
+# 沿用上方 independent 预计算示例的输出目录
+stft=~/Desktop/dataset/DroneRFa_stft_16class_independent_h5
+scf=~/Desktop/dataset/DroneRFa_scf_16class_independent_smooth_h5
+# 逐通道导图
+python scripts/generate_h5_png.py --feature stft --h5-dir "$stft"
+python scripts/generate_h5_png.py --feature scf --h5-dir "$scf"
 # 从未清洗的 independent H5 导出上下双通道对比图片
-python scripts/generate_h5_png.py --feature stft --paired --h5-dir ~/Desktop/dataset/DroneRFa_stft_16class_independent_h5
-python scripts/generate_h5_png.py --feature scf --paired --h5-dir ~/Desktop/dataset/DroneRFa_scf_16class_independent_h5
+python scripts/generate_h5_png.py --feature stft --paired --h5-dir "$stft"
+python scripts/generate_h5_png.py --feature scf --paired --h5-dir "$scf"
 ```
 
 图片默认保存到 H5 目录旁：`normal`/`reverse` 为 `<feature>_png/`，未传 `--paired` 的 `independent` 为 `<feature>_independent_png/`，传 `--paired` 时为 `<feature>_paired_png/`（仅接受未清洗的 `independent` H5），按类别子目录组织且文件名包含实际 RF 通道编号。STFT 显示逐样本 z-score 归一化功率（色条不表示可跨图比较的绝对功率），SCF/FAM 经过 dB 压缩与主定义域 z-score 归一化。
@@ -290,7 +260,7 @@ manifest="$run/final/deepcluster_cleaning_manifest.csv"
 
 #### H5 回算
 
-只有经清单回算的 independent H5 可用于监督训练。
+如需对清洗结果导图或分析特征，可从原始 MAT 与最终清单回算 `independent` H5。导出检测 IQ 可直接从下一节开始。
 
 ```bash
 for feature in stft scf; do
@@ -298,7 +268,7 @@ for feature in stft scf; do
 done
 ```
 
-保持原始数据目录与 `--sample-length` 一致。训练时显式指定对应清洗目录。清单中 `candidate_decision`、`candidate_reason` 保留择优前的结论，t-SNE 也显示该阶段的决定。最终仅 `decision=keep` 写入训练数据。`not_selected` 表示两路均有效时未被选中的一路。
+保持原始数据目录与 `--sample-length` 一致。清单中 `candidate_decision`、`candidate_reason` 保留择优前的结论，t-SNE 也显示该阶段的决定。回算只写入 `decision=keep` 的样本。`not_selected` 表示两路均有效时未被选中的一路。
 
 #### 导出图传检测正负样本 IQ
 
@@ -307,20 +277,23 @@ done
 - 默认 `--sample-type positive` 提取 `decision=keep` 的无人机时间片，排除 `T0000`。本轮预计导出 325 个 H5，共 4,726 条图传（CH0 2,562 条，CH1 2,164 条）。
 - `--sample-type negative` 提取清单中 `T0000` 的双路背景，以及无人机同一源文件、同一时间片中与 `keep` 配对的 `drop` 通道。排除双路 `drop`、`quarantine` 和可能也有图传的 `not_selected`。本轮预计导出 341 个 H5，共 5,186 条候选（背景 460 条，对侧 4,726 条，CH0 2,394 条，CH1 2,792 条）。仅有正样本 IQ 归档无法恢复对侧或背景 IQ。
 
+以下示例与 [V2 固定划分](#图传检测-iq-固定划分-v2) 使用相同的归档路径。已有正负归档时可跳过导出。
+
 ```bash
+data=~/Desktop/DroneRFa_detection_iq
 manifest=outputs/S2_A1_seed43_760_oc5c/final/deepcluster_cleaning_manifest.csv
 python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
-  --cleaning-manifest "$manifest" --output-dir outputs/video_iq --dry-run
+  --cleaning-manifest "$manifest" --output-dir "$data/positive" --dry-run
 
 # 预检通过后，按 MAT 文件并行导出
 python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
-  --cleaning-manifest "$manifest" --output-dir outputs/video_iq --workers 4 --iq-reader auto
+  --cleaning-manifest "$manifest" --output-dir "$data/positive" --workers 4 --iq-reader auto
 
 # 负样本单独预检和导出，已有正样本无需重新导出
 python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
-  --cleaning-manifest "$manifest" --output-dir outputs/negative_iq --sample-type negative --dry-run
+  --cleaning-manifest "$manifest" --output-dir "$data/negative" --sample-type negative --dry-run
 python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
-  --cleaning-manifest "$manifest" --output-dir outputs/negative_iq --sample-type negative --workers 4
+  --cleaning-manifest "$manifest" --output-dir "$data/negative" --sample-type negative --workers 4
 ```
 
 `--data-dir` 指向直接存放原始 `.mat` 文件的目录，省略时使用项目默认原始数据目录。`--cleaning-manifest` 和 `--output-dir` 必填。`--workers` 必须是正整数，默认 `1` 串行导出。多核机器可先试 `--workers 4`，再与 `--workers 8` 比较吞吐量。并行导出优先提交待写入 IQ 字节数较大的 MAT，最终清单顺序保持不变。`--dry-run` 仅在主进程预检。
@@ -331,7 +304,7 @@ python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
 
 输出按原始 T 编码分目录，每个有入选样本的源文件对应一个 H5。I、Q 分开保存，沿用原始数据类型，按原时间片编号、物理通道升序排列，逐条记录原索引和物理通道。I、Q 使用 gzip 3 级和 Shuffle 无损压缩，每块包含同一条切片的 125,000 个点，短切片按实际长度分块。上述 IQ 归档不能直接作为 `precompute_h5.py` 的输入。回算图传 STFT 或 SCF/FAM 时仍按上节使用原始 `.mat` 和最终清单。
 
-负样本 H5 的 `/labels` 和清单的 `original_label` 保留原始 T 编码。H5 属性和 `manifest.csv` 额外记录 `detection_label=0`、`negative_source`（背景 `background` 或图传对侧 `paired_opposite`）。H5 属性和 `dataset_summary.json` 标记 `sample_type=negative`，汇总中用 `negative_source_counts` 统计两种来源。全量归档包含原盲审时间片，候选标签来自清洗决定。训练前应按原始文件分组，避免正负配对或同源切片跨集合，独立盲审样本仅用于评估。
+负样本 H5 的 `/labels` 和清单的 `original_label` 保留原始 T 编码。H5 属性和 `manifest.csv` 额外记录 `detection_label=0`、`negative_source`（背景 `background` 或图传对侧 `paired_opposite`）。H5 属性和 `dataset_summary.json` 标记 `sample_type=negative`，汇总中用 `negative_source_counts` 统计两种来源。全量归档包含原清洗盲审时间片。后续实验通过 V2 清单排除整对盲审样本并按 MAT 分组。
 
 - 预检按机型、通道分组，使用固定种子 42 从每组最多抽取 3 条入选切片，在内存中压缩首、中、尾的完整块。按各组未压缩字节数加权估计压缩后 IQ 大小，不含 H5 元数据，不创建输出目录。按双分量 float64 计算，本轮正、负样本未压缩 IQ 分别为 756.16 GB 和 829.76 GB，实际占用取决于信号。
 - 正式导出时，若可用空间低于待写入的未压缩量，也会抽样并在低于建议值时告警。建议空间为预计压缩量与最大待写入文件未压缩 IQ 量中较大者再加 10%。
@@ -342,30 +315,61 @@ python scripts/export_detection_iq.py --data-dir /path/to/DroneRFa \
 
 `DetectionIQDataset` 先读取各目录的 `manifest.csv`，核对 H5 元数据、清洗清单指纹、采样率和窗口长度。仅在取样时读取 I、Q 并直接写入同一块 `float32` 数组。可先只传正样本目录检查数据，负样本就绪后再传入 `negative_dir`。指定的目录缺文件时会报错。
 
-```python
-from contextlib import closing
-
-import torch
-
-from src.data.detection_iq_dataset import DetectionIQDataset
-from src.data.loader import build_dataloader
-
-with closing(DetectionIQDataset("outputs/video_iq", negative_dir="outputs/negative_iq")) as dataset:
-    print(len(dataset), dataset.index[0])
-    loader = build_dataloader(dataset, device=torch.device("cpu"), shuffle=False)
-    iq, labels = next(iter(loader))
-    print(iq.shape, iq.dtype, labels.shape, labels.dtype)
-```
-
 - 单个样本返回 `(iq, label)`。IQ 形状为 `[2, sample_length]`，第 0 行为 I，第 1 行为 Q。标量标签为 `torch.int64`，图传为 1，背景及图传对侧候选为 0。
 - 索引先正后负，各自保留 CSV 顺序。`dataset.index[i]` 保留原始 T 标签、源文件、通道和负样本来源。`source_sample_idx` 是原始时间片编号，`output_row_idx` 是对应 IQ 归档的行号。
 - 默认 `batch_size=1`、`num_workers=0`。100 MS/s 下的 100 ms 单窗批次形状为 `[1, 2, 10000000]`，数组占 80 MB。批次大小为 1 时直接增加批次维。启用多进程后每个工作进程预取 1 批 IQ，仅 CUDA 启用锁页内存。预取、设备传输和模型还会占用额外内存。
 
-示例用于检查归档，未划分训练、验证和测试集，也未筛除盲审样本。现有 `train.py` 与 `evaluate.py` 仍接收 STFT 或 SCF 特征。
+#### 图传检测 IQ 固定划分 V2
+
+本轮评估已知机型在新录波文件中的单通道图传检测能力。先按文件主名和 `source_sample_idx` 从两份归档中排除与原清洗盲审相交的 627 对，再把每个 MAT 的其余样本整体分给一个集合。后续切窗、特征和增强继承原归属。原盲审与监督集仍可能同源，仅用于清洗审计。DeepCluster 已接触全库，结果限于冻结清洗库内的跨文件评估。
+
+已有 `outputs/splits/detection_iq_seed42/` 时直接使用下方 Python 示例。仅在首次生成该划分时运行以下命令。脚本使用本轮固定配额和种子 42，仅写清单，不复制 IQ，拒绝覆盖已有目录。
+
+```bash
+data=~/Desktop/DroneRFa_detection_iq
+python scripts/split_detection_iq.py --positive-dir "$data/positive" --negative-dir "$data/negative" \
+  --audit-csv outputs/S2_A1_seed43_760_oc5c/audit/audit.csv \
+  --output-dir outputs/splits/detection_iq_seed42
+```
+
+| 集合 | 无人机 / 背景 MAT | RF0 / RF1 正样本 | 对侧负样本 | 背景负样本 | 合计 |
+|---|---:|---:|---:|---:|---:|
+| train | 195 / 10 | 1,338 / 1,121 | 2,459 | 284 | 5,202 |
+| val | 65 / 3 | 446 / 374 | 820 | 88 | 1,728 |
+| test | 65 / 3 | 446 / 374 | 820 | 88 | 1,728 |
+
+无人机按 T、D（缺失记 `unknown`）和**正样本实际 `rf_channel`** 联合分层。S 仅保留在文件名中，不用于选路或分配。配对负样本跟随正样本，T0000 双路背景单独分配。三集均覆盖 14 个机型和 24 个机型距离组合。40 个无人机分层中，只有 `T1011/unknown/RF1` 因仅有两个源文件而缺席验证集。`T1001/D10/RF1` 三个文件各分一集。
+
+6∶2∶2 沿用 [DroneRFa 原论文第 4.3 节](https://www.sciengine.com/cfs/files/pdfs/view/1009-5896/39B200E0DB2042BCB1A7DCEA59D18468.pdf#page=7) 的比例，文件隔离参考 [Luan 等第 5.1.3 和 5.6 节的同库分组对照](https://www.mdpi.com/2504-446X/10/9/709)。正样本通道分层依据本项目的[配对盲审结果](outputs/S2_A1_seed43_760_oc5c/baseline/cleaning_audit_report.md#配对时间片与原-s-规则)。本轮每个无人机文件仅有一个保留的正样本通道，数据版本或分层条件变化时需重新核定配额。
+
+`file_split.csv` 记录源文件归属。仅按文件过滤会把 1,254 条盲审记录带回三集。`sample_split.csv` 和 `excluded_audit.csv` 分别记录三集与排除样本的物理身份和归档行号。`split_summary.json` 保存分层统计、求解环境和清单指纹。后续实验用 `load_detection_iq_splits()` 一起校验并读取这四个文件。
+
+```python
+from contextlib import closing
+from pathlib import Path
+
+import torch
+
+from src.data.detection_iq_dataset import DetectionIQDataset
+from src.data.detection_iq_splits import load_detection_iq_splits
+from src.data.loader import build_dataloader
+
+root = Path.home() / "Desktop/DroneRFa_detection_iq"
+with closing(DetectionIQDataset(root / "positive", root / "negative")) as dataset:
+    train, val, test = load_detection_iq_splits(dataset, "outputs/splits/detection_iq_seed42")
+    print(len(train), len(val), len(test))  # 5202 1728 1728
+    loader = build_dataloader(train, device=torch.device("cpu"), shuffle=True)
+    iq, labels = next(iter(loader))
+    print(iq.shape, iq.dtype, labels.shape, labels.dtype)
+```
+
+三个 `Subset` 共享同一个归档。示例在 `with` 块内读取批次，退出时统一关闭 H5 句柄。通过 `dataset.index[train.indices[i]]` 可追溯训练集第 `i` 条的来源。
+
+后续训练只在训练集拟合预处理参数，用验证集选模型和阈值，冻结后再测。除 Precision、Recall、F1、ROC-AUC 外，分别统计对侧和纯背景误报率，以及各机型、距离、物理通道的召回率。测试背景仅 3 个 MAT，报告时列出文件数、样本数和误报数。
 
 #### 新实验的独立盲审
 
-独立盲审按机型、距离和 S 高位分层，每层最多抽 15 对，任一通道进入开发审核即排除整对。完成全部开发审核后再抽样。若另用 `usable.csv` 拟合探针，请将该文件也列入 `--exclude-review-csv`。请由独立审核者按随机编号看图，隐藏元数据，逐行填写 `manual_label`，不得回填至开发审核。
+清洗盲审沿用历史抽样规则，按机型、距离和 S 高位分层。该规则只用于清洗审计。每层最多抽 15 对，任一通道进入开发审核即排除整对。完成全部开发审核后再抽样。若另用 `usable.csv` 拟合探针，请将该文件也列入 `--exclude-review-csv`。请由独立审核者按随机编号看图，隐藏元数据，逐行填写 `manual_label`，不得回填至开发审核。
 
 ```bash
 python scripts/eval_cleaning_audit.py sample --paired --data-dir outputs/candidates --output-dir "$run/audit" \
@@ -431,75 +435,14 @@ CH0 冻结与循环内背景抑制、CH1 采样与消融对照及相关分析脚
 - `sample_review.csv`：仅填写 `manual_label`（`video` / `other` / `uncertain`，自动映射为 `keep` / `drop` / `quarantine`）和 `confirmed=true`。已确认的逐样本决定优先于整簇决定；空标签表示未标注，不等同于 `uncertain`。
 - `audit.csv`：与开发审核隔离的独立盲审集，使用相同 `video/other/uncertain` 标签，仅用于评估，不得回填开发审核。
 
-`export_deepcluster_manifest.py` 为轻量导出，不复制 H5，生成 `deepcluster_cleaning_manifest.csv`、`deepcluster_cleaning_report.json`、双路择优表与对比图，并在有坐标时生成决策 t-SNE 图（自动保留 `T0000` 并排除飞控器，通过源 H5 SHA256 核验一致性）。下游评估须固定原始文件划分与同一测试集，不得清洗后重新随机划分。
+`export_deepcluster_manifest.py` 为轻量导出，不复制 H5，生成 `deepcluster_cleaning_manifest.csv`、`deepcluster_cleaning_report.json`、双路择优表与对比图，并在有坐标时生成决策 t-SNE 图（自动保留 `T0000` 并排除飞控器，通过源 H5 SHA256 核验一致性）。
 
-### 训练模型
+## 历史机型分类实验
 
-STFT 与 SCF 统一使用单通道输入的 `DroneRFaResNet18`，保持对比实验的网络结构一致。该模型类从 `src.models` 导入，实现在 `src/models/networks.py`。
-
-CUDA 和 MPS 训练每批更新模型和进度条，每 32 批及轮末回传损失，显示最近一批的损失和学习率。CPU 训练仍逐批显示。评估每 32 批及末批回传统计量。训练与评估均按原顺序和每批实际样本数加权计算平均损失。
-
-#### 清洗前后对照
-
-先用清洗前的特征生成并保留原始文件划分。清洗会改变各类别的文件数量，相同种子重新划分也可能使测试文件进入训练集。用最终清洗清单筛选原始划分，再将派生 CSV 用于清洗后的训练。下例中的 `full` 是已有文件，`manifest` 使用上文冻结清单。
+STFT／SCF 机型分类、清洗前后对照及按类别屏蔽的实验已退役。Git 提交 `7816963` 保留旧代码和使用说明。可在另一个工作目录复现历史实验，保留当前目录中的 IQ 划分实现。
 
 ```bash
-full=outputs/splits/full_16class_seed42.csv
-clean=outputs/splits/clean_seed42.csv
-python scripts/derive_cleaned_split.py --split-manifest "$full" --cleaning-manifest "$manifest" --output "$clean"
-python scripts/train.py --feature stft --data-dir outputs/clean_stft --split-manifest "$clean" \
-  --model-path outputs/models/clean_stft.pth
+git worktree add --detach ../uavIdentification-legacy 7816963
 ```
 
-派生命令只保留原划分中至少有一条 `keep` 的文件，保留原始标签和集合归属，不覆盖已有 CSV。若保留类别缺少训练、验证或测试文件，命令会报错。当前冻结清单保留 341 个文件、15 个类别，`T0001` 和 `T0100` 没有保留样本。默认分类头仍有 17 个输出，加载时会提示缺少的类别。
-
-对照评估时，两组权重都使用同一份清洗前的特征目录、原始 `--split-manifest` 和相同的类别选项。分别指定 `--model-path`，并在下一次评估前归档混淆矩阵。只在清洗后测试集上评估会改变参与比较的样本。
-
-#### 常规训练
-
-```bash
-python scripts/train.py --feature stft --data-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 \
-  --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
-python scripts/train.py --feature scf --data-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5 \
-  --split-manifest outputs/splits/full_16class_seed42.csv --batch-size 64
-```
-
-可通过 `--device` 指定设备，例如 `cuda:0`、`mps` 或 `cpu`。
-
-### 测试模型
-
-```bash
-python scripts/evaluate.py \
-  --feature stft \
-  --data-dir ~/Desktop/dataset/DroneRFa_stft_16class_h5 \
-  --split-manifest outputs/splits/full_16class_seed42.csv \
-  --model-path outputs/models/best_stft_16class_model.pth
-
-python scripts/evaluate.py \
-  --feature scf \
-  --data-dir ~/Desktop/dataset/DroneRFa_scf_16class_h5 \
-  --split-manifest outputs/splits/full_16class_seed42.csv \
-  --model-path outputs/models/best_scf_16class_model.pth
-```
-
-测试脚本会输出 accuracy、precision、recall、F1-score 和 loss，并将混淆矩阵数组保存到 `outputs/metrics/`，混淆矩阵图片保存到 `outputs/figures/`。
-
-## 可选类别屏蔽实验
-
-可通过 `--exclude-labels` 排除任意原始研究标签。标签与 T 编码的二进制值一致，例如 `T1101` 和 `T1110` 对应 `--exclude-labels 13 14`。程序会在模型内部重映射为连续标签，混淆矩阵坐标仍显示原始标签。
-
-```bash
-# STFT：训练与常规评估
-python scripts/train.py --feature stft --data-dir "$STFT_H5" \
-  --split-manifest "$MANIFEST" --exclude-labels 13 14 --device cuda:0
-python scripts/evaluate.py --feature stft --data-dir "$STFT_H5" \
-  --split-manifest "$MANIFEST" --exclude-labels 13 14 --device cuda:0
-
-# SCF：训练与常规评估
-python scripts/train.py --feature scf --data-dir "$SCF_H5" \
-  --split-manifest "$MANIFEST" --exclude-labels 13 14 --device cuda:0
-python scripts/evaluate.py --feature scf --data-dir "$SCF_H5" \
-  --split-manifest "$MANIFEST" --exclude-labels 13 14 --device cuda:0
-```
-
-未显式指定模型路径或混淆矩阵路径时，屏蔽实验自动在文件名中附加排除标签。
+旧实验的特征 H5、划分 CSV、模型权重与本地测试需另行保留。旧 CSV 只有文件归属，无法表示本轮 IQ 盲审排除范围。

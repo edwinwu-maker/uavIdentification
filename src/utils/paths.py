@@ -1,6 +1,5 @@
 import os
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -54,18 +53,6 @@ def log_dir() -> Path:
     return output_dir() / "logs"
 
 
-def model_dir() -> Path:
-    return output_dir() / "models"
-
-
-def figures_dir() -> Path:
-    return output_dir() / "figures"
-
-
-def metrics_dir() -> Path:
-    return output_dir() / "metrics"
-
-
 def default_h5_dir(
     feature: str, data_dir: str | None = None, *, rf_mode="normal", cleaned=False, fam_frame_policy="aligned",
     stft_shape: tuple[int, int] | None = None,
@@ -79,26 +66,3 @@ def default_h5_dir(
     if feature == "stft" and stft_shape is not None and stft_shape != (1024, 1024):
         suffix += f"_{stft_shape[0]}x{stft_shape[1]}"
     return str(parent / f"DroneRFa_{feature}_16class{suffix}_h5")
-
-
-@dataclass(frozen=True)
-class FeaturePaths:
-    model_name: str
-    cm_array_name: str
-    cm_image_name: str
-
-
-def feature_paths(feature: str) -> FeaturePaths:
-    stem = f"{feature}_16class"
-    return FeaturePaths(f"best_{stem}_model.pth", f"{stem}_confusion_matrix.npy", f"{stem}_confusion_matrix.png")
-
-
-def add_exclusion_suffix(path: str | Path, excluded_labels) -> str:
-    """为屏蔽类别实验生成独立输出名；未屏蔽时保持原路径。"""
-
-    labels = sorted(set(excluded_labels or ()))
-    if not labels:
-        return str(path)
-    output_path = Path(path)
-    suffix = "_exclude_" + "_".join(str(label) for label in labels)
-    return str(output_path.with_name(f"{output_path.stem}{suffix}{output_path.suffix}"))

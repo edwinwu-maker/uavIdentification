@@ -16,7 +16,7 @@ import torch
 from tqdm import tqdm
 
 from src.data.h5_index import H5Sample, _file_chunks, _h5_worker_count, build_h5_index, research_h5_files
-from src.data.h5_schema import feature_settings, read_feature, read_h5_metadata
+from src.data.h5_schema import read_feature, read_h5_metadata, stft_settings
 from src.data.labels import BACKGROUND_LABEL
 from src.preprocess.stft import clip_scale_and_pool_stft
 
@@ -31,7 +31,7 @@ _WORKER_BATCH_SIZE: int = 64
 
 def scan_clean_stft_h5(data_dir: str | Path, *, labels: Collection[int] | None = None) -> list[H5Sample]:
     root = Path(data_dir).expanduser().resolve()
-    samples = build_h5_index(root, "stft", clustering=True, include_labels=labels)
+    samples = build_h5_index(root, include_labels=labels)
     if not samples:
         raise ValueError(f"No clean T0001-T10000 STFT samples found in {root}")
     return samples
@@ -61,14 +61,14 @@ def select_bg_samples(
 
     # 参考文件来自已通过聚类尺寸及特征参数校验的 UAV 索引。
     with h5py.File(uav_reference_path, "r", rdcc_nbytes=0) as h5f:
-        reference = feature_settings(h5f, "stft")
+        reference = stft_settings(h5f)
         reference["rf_mode"] = read_h5_metadata(h5f, "stft", require_indices=True).rf_mode
 
     samples: list[H5Sample] = []
     for path in paths:
         with h5py.File(path, "r", rdcc_nbytes=0) as h5f:
             meta = read_h5_metadata(h5f, "stft", require_indices=True)
-            settings = feature_settings(h5f, "stft")
+            settings = stft_settings(h5f)
             if meta.rf_mode != "independent":
                 raise ValueError(f"Background H5 must use rf_mode='independent', got {meta.rf_mode!r}: {path}")
             if "cleaning_manifest_sha256" in h5f.attrs:
