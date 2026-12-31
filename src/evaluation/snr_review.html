@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>图传信噪比 · 人工盲审</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#173047;--muted:#526a7e;--teal:#007765;--rule:#dce4ea;--blue:#285db3}
+body{background:#f2f5f8;color:var(--ink);font:14px/1.5 system-ui,sans-serif;margin:auto;padding:16px 22px;max-width:1520px;font-variant-numeric:tabular-nums}
+header,nav,.line,.group{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+header,.line{justify-content:space-between}
+h1,h2,p{margin:0}
+h1{font-size:21px;letter-spacing:.02em}
+h2{font-size:15px}
+small,.muted,label{color:var(--muted);font-size:13px}
+svg{background:var(--teal);border-radius:9px}
+button,input,textarea{font:inherit;color:inherit;border:1px solid #bfceda;border-radius:7px;background:white;padding:6px 10px;min-width:0}
+button{cursor:pointer;white-space:nowrap}
+button:hover:enabled,button:focus-visible{border-color:var(--teal);background:#edf8f6}
+button:disabled{opacity:.45;cursor:default}
+button[aria-pressed=true],#export,#export:hover,button[aria-pressed=true]:hover{background:var(--teal);border-color:var(--teal);color:white}
+button[data-mode=off_s][aria-pressed=true]{background:var(--blue);border-color:var(--blue)}
+nav{margin:15px 0 10px}
+#current{font:600 16px ui-monospace,monospace;overflow-wrap:anywhere}
+#jump{width:116px}
+progress{width:92px;height:9px;accent-color:var(--teal)}
+.push{margin-left:auto}
+main{display:grid;grid-template-columns:minmax(0,1fr) 370px;align-items:start;gap:14px}
+section,aside{background:white;border:1px solid var(--rule);border-radius:13px;padding:15px}
+fieldset{border:0;padding:0;min-width:0;margin:0}
+hr{border:0;border-top:1px solid var(--rule);margin:12px 0}
+#chart{width:100%;height:clamp(390px,60vh,670px);display:block;touch-action:none;cursor:crosshair;margin-top:6px}
+#cursor{font:13px ui-monospace,monospace}
+#scale{display:inline-block;background:linear-gradient(90deg,#09182e,#205080,#159d9d,#88dda1,#ffde72);vertical-align:middle;width:85px;height:8px;border-radius:3px}
+#preview{background:#eaf6f4;border-radius:8px;padding:12px;margin:10px 0;color:#005f54}
+#score{font-size:24px;font-weight:650}
+#power{font-size:12px}
+#band{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0}
+#choices{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+#choices button{flex:auto}
+#band input,textarea{display:block;width:100%;margin-top:4px}
+textarea{resize:vertical}
+#timeline{margin-top:10px}
+#pan{flex:1;min-width:80px;accent-color:var(--teal);padding:0}
+#timeline button,.times button{padding:3px 7px;font-size:13px}
+.times{max-height:180px;overflow:auto;margin:4px 0 8px}
+.segment{display:grid;grid-template-columns:1fr 1fr auto;gap:5px;margin-bottom:5px}
+.segment span{min-width:0;display:flex;align-items:center;gap:2px}
+.segment input{width:100%;font-size:13px;padding:4px;appearance:textfield}
+.segment input::-webkit-inner-spin-button{appearance:none}
+.segment small{grid-column:1/-1;color:var(--teal);font-size:12px}
+#off_s small{color:var(--blue)}
+#idleStats,#idleStatus{display:block;margin-bottom:4px}
+#idleStatus[data-level=ok]{color:var(--teal)}
+#idleStatus[data-level=notice]{color:#89540b}
+#idleStatus[data-level=error]{color:#a83d24}
+.clear{border:0;padding:2px 5px;font-size:12px;color:var(--muted)}
+#warning,#storage{color:#a83d24;font-weight:500}
+#warning:not(:empty){background:#fff2e9;padding:8px 12px;margin:10px 0;border-radius:6px}
+#saved{color:var(--teal)}
+@media(max-width:940px){main{grid-template-columns:1fr}body{padding:12px}#chart{height:450px}.push{margin-left:0}}
+</style>
+<header>
+  <div class="group">
+    <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><path d="M5 18h5l3-8 5 15 4-12 2 5h5" stroke="white" stroke-width="2" fill="none" stroke-linejoin="round"/></svg>
+    <h1>图传信噪比 · 人工盲审</h1>
+  </div>
+  <div class="group">
+    <small id="saved"></small>
+    <button id="import">导入 CSV</button><input id="file" type="file" accept=".csv" hidden>
+    <button id="export">导出 review.csv</button>
+  </div>
+</header>
+<nav>
+  <button id="prev">← 上一窗</button><strong id="current"></strong><span id="position" class="muted"></span>
+  <button id="next">下一窗 →</button><button id="pending">下一未审</button>
+  <input id="jump" placeholder="序号或盲号" aria-label="跳转序号或盲号"><button id="go">跳转</button>
+  <div class="group push"><progress id="progress"></progress><span id="count"></span></div>
+</nav>
+<div id="storage" role="alert"></div>
+<div id="warning" role="alert"></div>
+<fieldset id="editor" disabled>
+<main>
+  <section>
+    <div class="line">
+      <h2>时频图与带内功率</h2>
+      <div id="tools" class="group">
+        <button data-mode="band_hz">F　选频带</button>
+        <button data-mode="on_s">A　加活动段</button>
+        <button data-mode="off_s">B　加空闲段</button>
+      </div>
+    </div>
+    <div class="group" id="timeline">
+      <button id="zoomIn">＋ 放大</button><button id="zoomOut">− 缩小</button>
+      <button id="left" aria-label="向前平移">←</button>
+      <input id="pan" type="range" aria-label="平移时间轴" min="0" max="10000">
+      <button id="right" aria-label="向后平移">→</button>
+      <button id="full">全窗</button><small id="view"></small>
+    </div>
+    <canvas id="chart" aria-label="上图纵向拖动选择频带，横向拖动选择活动或空闲时间段"></canvas>
+    <div class="line"><small>弱 <span id="scale"></span> 强　·　单窗相对色阶</small><span id="cursor"></span></div>
+    <hr>
+    <p>先看完整录波，再尽量在前、中、后各选一段代表性活动，就近选空闲参照。段数不限，避开边缘、突发干扰和归属不明的信号。请勿按预览 SNR 高低挑选区间。</p>
+    <p id="hint"></p>
+    <small>图上滚轮以指针为中心缩放，滑块平移。左右键翻页，回车跳到下一未审窗，Esc 取消拖动。区间左闭右开。暂停或换设备前请导出 CSV。</small>
+  </section>
+  <aside>
+    <h2>审核结论</h2>
+    <div id="choices">
+      <button data-value="confirmed">1　确认选区</button>
+      <button data-value="unavailable">2　不可估</button>
+      <button data-value="pending">0　待审核</button>
+    </div>
+    <small>确认图传频带、活动段和空闲参照可信。请避开带内干扰，无法分离或无可靠空闲段时选不可估。</small>
+    <label><textarea id="notes" rows="2" placeholder="备注，目标有争议时请写「归属争议」" aria-label="审核备注"></textarea></label>
+    <hr>
+    <div class="line"><h2>人工选区</h2><div class="group"><button id="undo">撤销</button><button id="reset">重置本窗</button></div></div>
+    <div id="preview">
+      <div class="line"><span>代表性活动片段带内 SNR</span><output id="score">—</output></div>
+      <div id="power"></div>
+    </div>
+    <small>预览仅供参考，入选以原始 IQ 复算为准。起止时间可直接输入，− / ＋ 每次移动一帧（<span id="step"></span>）。</small>
+    <div id="band">
+      <label>下界（MHz）<input id="lo" type="number" step="any"></label>
+      <label>上界（MHz）<input id="hi" type="number" step="any"></label>
+    </div>
+    <div class="line"><strong>活动段 ON · 起止 ms</strong><button class="clear" data-clear="on_s">清空</button></div>
+    <div class="times" id="on_s"></div>
+    <div class="line"><strong>空闲段 OFF · 起止 ms</strong><button class="clear" data-clear="off_s">清空</button></div>
+    <div class="times" id="off_s"></div>
+    <small id="idleStats"></small>
+    <small id="idleStatus" role="status"></small>
+    <small id="rules"></small>
+  </aside>
+</main>
+</fieldset>
+<script>
+"use strict";
+const pack = __REVIEW_PACKAGE__;
+const {rate,length:nSamples,fft,hop,minOn,minIdle,sampleEps,timeEps,maxSpread,groupBins,stepDb} = pack.rules;
+const duration = nSamples/rate, half = rate/2;
+const ids = pack.ids, key = "snr-review:" + pack.version + ":" + pack.package;
+const frameStep = hop/rate, frameCount = Math.floor((nSamples-fft)/hop)+1;
+const histories = new Map();
+let viewStart = 0, span = duration;
+const el = id => document.getElementById(id);
+const decisions = {0:"pending",1:"confirmed",2:"unavailable"};
+const fields = ["package_id","blind_id","decision","band_hz","on_s","off_s","notes"];
+const empty = () => ({decision:"pending",band_hz:[],on_s:[],off_s:[],notes:""});
+const warn = message => { el("warning").textContent = message; };
+const fmt = n => Number(n.toFixed(5));
+const db = value => 10 * Math.log10(Math.max(value, 1e-30));
+let rows = new Map(), index = 0, sample = null, row = null, script = null;
+let mode = "band_hz", drag = null;
+
+el("step").textContent = fmt(1000*frameStep) + " ms";
+for (const id of ["lo","hi"]) {
+  el(id).min = -half/1e6;
+  el(id).max = half/1e6;
+}
+el("rules").textContent = "活动累计至少 " + minOn + " 帧，空闲累计至少 " + minIdle*1000 +
+  " ms。原始 IQ 复算后，本底波动超过 " + maxSpread + " dB 的估计值保留，但不进入正式曲线。";
+
+function restoreDecision(r) {
+  if (r.decision === "confirmed" && valid({...r,decision:"pending"}) && regionError(r))
+    r.decision = "pending";
+  return r;
+}
+function complete(r) {
+  return r.band_hz.length === 2 && r.on_s.length && r.off_s.length;
+}
+function valid(r) {
+  const pair = (v,a,b) => Array.isArray(v) && v.length === 2 && v.every(Number.isFinite) &&
+    a <= v[0] && v[0] < v[1] && v[1] <= b;
+  if (!Object.values(decisions).includes(r.decision) || typeof r.notes !== "string" ||
+      !Array.isArray(r.band_hz) || (r.band_hz.length && !pair(r.band_hz,-half,half))) return false;
+  if (![r.on_s,r.off_s].every(list => Array.isArray(list) &&
+      list.every((v,i) => pair(v,0,duration) && (!i || list[i-1][1] <= v[0])))) return false;
+  const all = [...r.on_s,...r.off_s].sort((a,b) => a[0]-b[0]);
+  return all.every((v,i) => !i || v[0] >= all[i-1][1]) &&
+    (r.decision !== "confirmed" || complete(r));
+}
+function persist() {
+  try {
+    localStorage.setItem(key, JSON.stringify({index, rows:[...rows]}));
+    el("saved").textContent = "本机已暂存";
+    el("storage").textContent = "";
+  } catch {
+    el("saved").textContent = "";
+    el("storage").textContent = "浏览器暂存不可用，请及时导出 CSV 备份。";
+  }
+}
+function pending(i) { return !rows.has(ids[i]) || rows.get(ids[i]).decision === "pending"; }
+function progress() {
+  const n = ids.filter((_,i) => !pending(i)).length;
+  el("progress").value = n / ids.length;
+  el("count").textContent = "已审 " + n + " / " + ids.length;
+  el("pending").disabled = n === ids.length;
+}
+function remember() {
+  const id = ids[index];
+  if (!histories.has(id)) histories.set(id,[]);
+  const history = histories.get(id);
+  history.push(row);
+  if (history.length > 100) history.shift();
+  el("undo").disabled = false;
+}
+function change(patch) {
+  remember();
+  row = {...row, ...patch};
+  rows.set(ids[index],row);
+  warn("");
+  persist();
+  render();
+}
+function edit(patch) {
+  // 选区发生变化时清除旧判决，避免把重新编辑的估计送入正式评估。
+  const revised = {...patch, decision:"pending"};
+  if (!valid({...row, ...revised})) {
+    warn("活动段与空闲段不能重叠，且时间必须位于 0–" + fmt(duration*1000) + " ms 内。");
+    render();
+    return;
+  }
+  change(revised);
+}
+function setMode(value) {
+  mode = value;
+  for (const b of el("tools").children) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+  el("hint").textContent = mode === "band_hz" ?
+    "在上图纵向拖出频带，或拖动任一白色边界线微调。也可直接输入频率上下界。" :
+    "在任一图横向拖出" + (mode === "on_s" ? "活动段" : "空闲段") + "。各段不能重叠，点击 × 删除。";
+}
+function editEndpoint(k,i,edge,value) {
+  const segments = row[k].map(v => v.slice());
+  segments[i][edge] = value;
+  segments.sort((a,b) => a[0]-b[0]);
+  edit({[k]:segments});
+}
+function render(full=false) {
+  progress();
+  el("undo").disabled = !histories.get(ids[index])?.length;
+  el("lo").value = row.band_hz.length ? row.band_hz[0]/1e6 : "";
+  el("hi").value = row.band_hz.length ? row.band_hz[1]/1e6 : "";
+  for (const k of ["on_s","off_s"]) {
+    const box = el(k), scroll = box.scrollTop;
+    box.replaceChildren();
+    if (!row[k].length) box.textContent = "未选择";
+    row[k].forEach((pair,i) => {
+      const segment = document.createElement("div");
+      segment.className = "segment";
+      pair.forEach((v,edge) => {
+        const label = document.createElement("span"), input = document.createElement("input");
+        const name = (k === "on_s" ? "活动" : "空闲") + (i+1) + (edge ? "结束" : "开始");
+        input.type = "number";
+        input.step = "any";
+        input.value = Number((v*1000).toFixed(10));
+        input.setAttribute("aria-label",name + "毫秒");
+        input.onchange = () => editEndpoint(k,i,edge,input.valueAsNumber/1000);
+        input.onkeydown = e => {
+          if (e.key === "Enter") { e.preventDefault(); input.blur(); }
+        };
+        const step = direction => {
+          const button = document.createElement("button");
+          button.textContent = direction < 0 ? "−" : "＋";
+          button.title = name + (direction < 0 ? "提前" : "推后") + "一帧";
+          button.onclick = () => editEndpoint(k,i,edge,(v*rate + direction*hop)/rate);
+          return button;
+        };
+        label.append(step(-1),input,step(1));
+        segment.append(label);
+      });
+      const remove = document.createElement("button");
+      remove.textContent = "×";
+      remove.title = "移除这个时间段";
+      remove.onclick = () => edit({[k]:row[k].filter((_,j) => i !== j)});
+      segment.append(remove,document.createElement("small"));
+      box.append(segment);
+    });
+    box.scrollTop = scroll;
+  }
+  renderIdleStatus(row);
+  for (const button of el("choices").children)
+    button.setAttribute("aria-pressed", String(row.decision === button.dataset.value));
+  el("notes").value = row.notes;
+  if (full) setView(0,duration);
+  else draw(row);
+}
+
+// 频率前缀和只驻留当前窗，拖动上下界时每帧只需做一次差分。
+const canvas = el("chart"), ctx = canvas.getContext("2d"), heat = document.createElement("canvas");
+function prepare(s) {
+  const nt = frameCount, nf = fft/groupBins;
+  const binary = atob(s.power);
+  delete s.power;
+  if (binary.length !== nt*nf) throw Error("预览尺寸与采样参数不符");
+  // 码值 0 对应零功率，其他码值按峰值还原。直方图用于求色阶分位数。
+  const levels = Float64Array.from({length:256},(_,i) => i ? s.peak*10**((i-255)*stepDb/10) : 0);
+  const hist = new Uint32Array(256);
+  s.sum = new Float64Array(nt*(nf+1));
+  for (let t=0; t<nt; t++) {
+    const offset = t*(nf+1);
+    for (let f=0; f<nf; f++) {
+      const code = binary.charCodeAt(t*nf+f);
+      hist[code]++;
+      s.sum[offset+f+1] = s.sum[offset+f]+levels[code];
+    }
+  }
+  function quantile(q) {
+    let n = 0;
+    return hist.findIndex(count => (n+=count) > q*nt*nf);
+  }
+  heat.width = nt;
+  heat.height = nf;
+  const pixels = heat.getContext("2d"), image = pixels.createImageData(nt,nf);
+  const low = quantile(.02), scale = 4/Math.max(6/stepDb,quantile(.997)-low);
+  const colors = [[9,24,46],[32,80,128],[21,157,157],[136,221,161],[255,222,114]];
+  const palette = new Uint8ClampedArray(256*4);
+  for (let code=0; code<256; code++) {
+    const c = Math.min(4,Math.max(0,(code-low)*scale)), i = Math.min(3, Math.floor(c));
+    for (let k=0;k<3;k++) palette[4*code+k] = colors[i][k]+(c-i)*(colors[i+1][k]-colors[i][k]);
+    palette[4*code+3] = 255;
+  }
+  const rgba = new Uint32Array(palette.buffer), output = new Uint32Array(image.data.buffer);
+  for (let t=0; t<nt; t++) for (let f=0; f<nf; f++)
+    output[(nf-1-f)*nt+t] = rgba[binary.charCodeAt(t*nf+f)];
+  pixels.putImageData(image,0,0);
+}
+// 与 Python 的 band_bins 和 frame_runs 一致，先找原始频点和完整帧。
+const bin = f => Math.ceil(f/(rate/fft)) + fft/2;
+const run = ([a,b]) => [Math.ceil((a*rate-sampleEps)/hop), Math.floor((b*rate+sampleEps-fft)/hop)+1];
+function frames(pair) {
+  const [i,j] = run(pair);
+  return Math.max(0,j-i);
+}
+function bandTrace(sum,band) {
+  const [a,b] = band.map(bin);
+  if (!(a < b)) return [];
+  const stride = fft/groupBins+1;
+  // 不足一组的边缘按所含原始频点数折算。
+  function prefix(t,k) {
+    const j = t*stride+Math.floor(k/groupBins), frac = k%groupBins/groupBins;
+    return frac ? sum[j]+frac*(sum[j+1]-sum[j]) : sum[j];
+  }
+  return Float64Array.from({length:frameCount},(_,t) => prefix(t,b)-prefix(t,a));
+}
+function meanPower(powers,list) {
+  if (!powers.length) return 0;
+  let total = 0, n = 0;
+  for (const pair of list) {
+    const [start,end] = run(pair);
+    if (end <= start) return 0;
+    for (let t=start; t<end; t++) total += powers[t];
+    n += end-start;
+  }
+  return n ? total/n : 0;
+}
+function curve(r) {
+  const powers = bandTrace(sample.sum,r.band_hz);
+  const on = meanPower(powers,r.on_s), off = meanPower(powers,r.off_s);
+  const level = p => p > 0 ? db(p).toFixed(2) + " dB" : "—";
+  el("score").textContent = on > off && off > 0 ? level((on-off)/off) : "—";
+  el("power").textContent = !powers.length ? "请选取至少覆盖一个原始频点的频带" :
+    "ON " + level(on) + "　·　OFF " + level(off) +
+    (on && off && on <= off ? "　活动功率未高于空闲，请核对" : "");
+  if (r === row) for (const k of ["on_s","off_s"]) {
+    r[k].forEach((pair,i) => {
+      el(k).children[i].lastChild.textContent = fmt(1000*(pair[1]-pair[0])) + " ms · " +
+        frames(pair) + " 帧 · " + level(meanPower(powers,[pair]));
+    });
+  }
+  return powers.map(db);
+}
+function setView(start,width) {
+  if (!sample) return;
+  cancel();
+  span = Math.min(duration,Math.max(8*frameStep,width));
+  viewStart = Math.max(0,Math.min(duration-span,start));
+  el("pan").value = span === duration ? 0 : 10000*viewStart/(duration-span);
+  el("view").textContent = fmt(viewStart*1000) + "–" + fmt((viewStart+span)*1000) + " ms";
+  el("left").disabled = viewStart === 0;
+  el("right").disabled = viewStart === duration-span;
+  el("zoomOut").disabled = el("full").disabled = el("pan").disabled = span === duration;
+  el("zoomIn").disabled = span <= 8*frameStep;
+  draw(row);
+}
+function zoom(factor,anchor=viewStart+span/2) {
+  const width = Math.min(duration,Math.max(8*frameStep,span*factor));
+  setView(anchor-(anchor-viewStart)*width/span,width);
+}
+el("zoomIn").onclick = () => zoom(.5);
+el("zoomOut").onclick = () => zoom(2);
+el("full").onclick = () => setView(0,duration);
+el("left").onclick = () => setView(viewStart-span/2,span);
+el("right").onclick = () => setView(viewStart+span/2,span);
+el("pan").oninput = e => setView((duration-span)*e.target.valueAsNumber/10000,span);
+canvas.onwheel = e => {
+  const p = point(e);
+  if (!sample || !p.inside || e.ctrlKey || e.metaKey || drag) return;
+  e.preventDefault();
+  zoom(e.deltaY < 0 ? .8 : 1.25,p.t);
+};
+function axes() {
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  const left = 55, right = width-35, top = 26;
+  const bottom = Math.round(height*.64), graph = bottom+42, end = height-32;
+  return {width,height,left,right,top,bottom,graph,end,
+    x:t => left + (t-viewStart)*(right-left)/span, y:f => top+(half-f)*(bottom-top)/rate};
+}
+function draw(r) {
+  if (!sample) return;
+  const {width,height,left,right,top,bottom,graph,end,x,y} = axes();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = width*dpr;
+  canvas.height = height*dpr;
+  ctx.scale(dpr,dpr);
+  ctx.font = "12px system-ui";
+  function label(text,px,py,align="right") {
+    ctx.textAlign = align;
+    ctx.fillStyle = "#526a7e";
+    ctx.fillText(text,px,py);
+  }
+  function line(x1,y1,x2,y2,color,w=1) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    ctx.moveTo(x1,y1);
+    ctx.lineTo(x2,y2);
+    ctx.stroke();
+  }
+  label("基带频率（MHz）",left,16,"left");
+  // 热图像素中心对齐原始帧中心，缩放时与功率曲线共用同一时间轴。
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left,top,right-left,bottom-top);
+  ctx.clip();
+  ctx.drawImage(heat,x(frameStep/2),top,frameCount*frameStep*(right-left)/span,bottom-top);
+  ctx.restore();
+  for (const f of [-half,-half/2,0,half/2,half]) label(fmt(f/1e6),left-8,y(f)+4);
+  if (r.band_hz.length) {
+    const [lo,hi] = r.band_hz.map(y);
+    ctx.fillStyle = "#07142791";
+    ctx.fillRect(left,top,right-left,hi-top);
+    ctx.fillRect(left,lo,right-left,bottom-lo);
+    for (const p of [lo,hi]) line(left,p,right,p,"white",2);
+  }
+  label("带内功率（dB）",left,graph-12,"left");
+  ctx.fillStyle = "#f5f8fb";
+  ctx.fillRect(left,graph,right-left,end-graph);
+  const power = curve(r);
+  if (power.length) {
+    const min = Math.floor(Math.min(...power))-1, max = Math.ceil(Math.max(...power))+1;
+    const py = v => graph + (max-v)*(end-graph)/(max-min);
+    for (const v of [min,(max+min)/2,max]) {
+      line(left,py(v),right,py(v),"#dce4ea");
+      label(v,left-8,py(v)+4);
+    }
+    ctx.strokeStyle = "#233954";
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.save();
+    ctx.rect(left,graph,right-left,end-graph);
+    ctx.clip();
+    ctx.beginPath();
+    const first = Math.max(0,Math.floor(viewStart/frameStep)-1);
+    const last = Math.min(frameCount,Math.ceil((viewStart+span)/frameStep));
+    for (let i=first;i<last;i++) ctx.lineTo(x((i+1)*frameStep),py(power[i]));
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (const k of ["on_s","off_s"]) {
+    const active = k === "on_s";
+    for (const [start,stop] of r[k]) {
+      const a = Math.max(viewStart,start), b = Math.min(viewStart+span,stop);
+      if (a >= b) continue;
+      ctx.fillStyle = active ? "#00a77c30" : "#417df634";
+      ctx.fillRect(x(a),graph,x(b)-x(a),end-graph);
+      ctx.fillStyle = active ? "#00866f" : "#3365c3";
+      ctx.fillRect(x(a),graph,x(b)-x(a),3);
+      ctx.fillStyle = active ? "#46ffc6" : "#86b4ff";
+      ctx.fillRect(x(a),bottom+2,x(b)-x(a),5);
+    }
+  }
+  const ticks = Math.max(2,Math.min(10,Math.floor((right-left)/76)));
+  for (let i=0;i<=ticks;i++) {
+    const t = viewStart+span*i/ticks;
+    label(fmt(t*1000),x(t),end+16,"center");
+  }
+  label("时间（ms）",(left+right)/2,height-1,"center");
+}
+
+function point(event) {
+  const {left,right,top,bottom,end} = axes();
+  const rect = canvas.getBoundingClientRect(), x = event.clientX-rect.left, y = event.clientY-rect.top;
+  return {x,y,inside:x>=left && x<=right && y>=top && y<=end,
+    t:Math.min(duration,Math.round((viewStart+Math.min(1,Math.max(0,(x-left)/(right-left)))*span)*rate)/rate),
+    f:Math.round((.5-Math.min(1,Math.max(0,(y-top)/(bottom-top))))*rate)};
+}
+function selection(p) {
+  const {key, start} = drag;
+  if (key === "band_hz") {
+    if (start === p.f) return null;
+    return {band_hz:[Math.min(start,p.f),Math.max(start,p.f)]};
+  }
+  if (start === p.t) return null;
+  const segments = [...row[key], [Math.min(start,p.t),Math.max(start,p.t)]].sort((a,b) => a[0]-b[0]);
+  return {[key]:segments};
+}
+canvas.onpointerdown = event => {
+  const p = point(event), a = axes();
+  if (!sample || !p.inside || event.button !== 0 || drag) return;
+  let start = p.t;
+  if (mode === "band_hz") {
+    if (p.y>a.bottom) return;
+    start = p.f;
+    const edge = row.band_hz.findIndex(f => Math.abs(a.y(f)-p.y)<8);
+    if (edge>=0) start = row.band_hz[1-edge];
+  }
+  drag = {start,key:mode,pointer:event.pointerId};
+  canvas.setPointerCapture(event.pointerId);
+};
+canvas.onpointermove = event => {
+  const p = point(event);
+  el("cursor").textContent = p.inside ? (1000*p.t).toFixed(5) + " ms" +
+    (p.y<=axes().bottom ? "  ·  " + (p.f/1e6).toFixed(2) + " MHz" : "") : "";
+  if (!drag || drag.pointer !== event.pointerId) return;
+  const patch = selection(p);
+  if (patch) draw({...row,...patch});
+};
+canvas.onpointerup = event => {
+  if (!drag || drag.pointer !== event.pointerId) return;
+  const patch = selection(point(event));
+  drag = null;
+  if (patch) edit(patch);
+  else render();
+};
+function cancel() {
+  if (drag) { drag = null; draw(row); }
+}
+canvas.onpointercancel = cancel;
+canvas.onpointerleave = () => { el("cursor").textContent = ""; };
+window.onresize = () => draw(row);
+for (const button of el("tools").children) button.onclick = () => setMode(button.dataset.mode);
+for (const b of document.querySelectorAll("[data-clear]")) b.onclick = () => edit({[b.dataset.clear]:[]});
+el("lo").onchange = el("hi").onchange = () => {
+  if (!el("lo").value || !el("hi").value) return warn("请同时填写频带上下界。");
+  const band = [el("lo").valueAsNumber*1e6,el("hi").valueAsNumber*1e6];
+  if (!(band[0] >= -half && band[1] <= half && band[0] < band[1]))
+    return warn("频带须位于 " + -half/1e6 + " 至 " + half/1e6 + " MHz 内，且下界小于上界。");
+  edit({band_hz:band});
+};
+function idleDuration(r) {
+  return r.off_s.reduce((total,[a,b]) => total + (b-a), 0);
+}
+function renderIdleStatus(r) {
+  const on = r.on_s, off = r.off_s, status = el("idleStatus");
+  const total = list => list.reduce((n,[a,b]) => n+(b-a),0);
+  const coverage = list => ["前","中","后"].filter((_,i) =>
+    list.some(([a,b]) => a < duration*(i+1)/3 && b > duration*i/3)).join("、") || "无";
+  const statsFor = list => list.length + " 段 / " + fmt(1000*total(list)) + " ms / " +
+    list.reduce((n,v) => n+frames(v),0) + " 帧，覆盖 " + coverage(list);
+  let stats = "活动 " + statsFor(on) + "。空闲 " + statsFor(off) + "。";
+  if (on.length && off.length) {
+    // 先为每段活动找最近的空闲段，再提示其中最大的时间间隔。
+    const gaps = on.map(([a,b]) => Math.min(...off.map(([s,t]) => Math.max(a-t,s-b,0))));
+    stats += " · 最近空闲间隔最大 " + fmt(1000*Math.max(...gaps)) + " ms";
+  }
+  el("idleStats").textContent = stats;
+  const error = regionError(r);
+  if (error) {
+    status.dataset.level = complete(r) ? "error" : "pending";
+    status.textContent = error;
+    return;
+  }
+  const hints = [];
+  if (coverage(on) !== "前、中、后") hints.push("活动未覆盖全窗三个时段");
+  if (off.length === 1) hints.push("仅一段空闲");
+  if (off[off.length-1][1] <= on[0][0] || off[0][0] >= on[on.length-1][1])
+    hints.push("空闲集中在活动区同一侧");
+  else if (off.length > 1 && !on.some(([a,b]) => off[0][1] <= a && b <= off[off.length-1][0]))
+    hints.push("空闲集中在同一个活动间隙");
+  status.dataset.level = hints.length ? "notice" : "ok";
+  status.textContent = hints.length ? "可确认 · " + hints.join("，") + "，请核对本底代表性。" : "✓ 选区满足基本条件";
+}
+function regionError(r) {
+  if (!complete(r)) return "请先选择频带、活动段和空闲段。";
+  // 只按原始网格检查几何条件，预览功率不参与判决。
+  const [lo,hi] = r.band_hz.map(bin);
+  if (lo >= hi) return "频带内至少需要一个原始频点。";
+  if ([...r.on_s,...r.off_s].some(v => frames(v) <= 0)) return "每段都必须至少包含一个完整的 " + fft + " 点帧。";
+  if (r.on_s.reduce((n,v) => n+frames(v),0) < minOn) return "活动段总计不足 " + minOn + " 个完整帧，请调整选区。";
+  if (idleDuration(r) < minIdle-timeEps) return "空闲段累计不足 " + minIdle*1000 + " ms，请补充空闲参照。";
+  return "";
+}
+function mark(decision) {
+  if (decision === "confirmed") {
+    const error = regionError(row);
+    if (error) return warn(error);
+    if (!["lo","hi"].every((id,i) => Math.abs(el(id).valueAsNumber*1e6 - row.band_hz[i]) < 1e-6))
+      return warn("频带输入无效，请重新填写上下界。");
+  }
+  change({decision});
+}
+for (const b of el("choices").children) b.onclick = () => mark(b.dataset.value);
+let noteEdited = false;
+el("notes").onfocus = () => { noteEdited = false; };
+el("notes").oninput = () => {
+  if (!noteEdited) remember();
+  noteEdited = true;
+  row = {...row,notes:el("notes").value};
+  rows.set(ids[index],row);
+  persist();
+};
+el("undo").onclick = () => {
+  cancel();
+  row = histories.get(ids[index]).pop();
+  rows.set(ids[index],row);
+  warn("");
+  persist();
+  render();
+};
+el("reset").onclick = () => {
+  if (!confirm("清空本窗选区、结论和备注？")) return;
+  change(empty());
+  setMode("band_hz");
+  setView(0,duration);
+};
+
+function readSample(data) {
+  // 快速翻页时可能收到更早的加载结果。
+  if (document.currentScript !== script || data.id !== ids[index]) return;
+  prepare(data);
+  sample = data;
+  row = rows.get(data.id) || empty();
+  setMode("band_hz");
+  el("editor").disabled = false;
+  render(true);
+}
+function show(i) {
+  index = i;
+  sample = null;
+  row = null;
+  drag = null;
+  el("editor").disabled = true;
+  el("current").textContent = ids[i];
+  el("position").textContent = (i+1) + " / " + ids.length;
+  el("prev").disabled = i === 0;
+  el("next").disabled = i === ids.length-1;
+  for (const id of ["power","idleStats","idleStatus","view","cursor","on_s","off_s"]) el(id).textContent = "";
+  el("score").textContent = "—";
+  el("lo").value = el("hi").value = "";
+  for (const button of el("choices").children) button.setAttribute("aria-pressed","false");
+  el("notes").value = "";
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  warn("");
+  progress();
+  if (script) script.remove();
+  script = document.createElement("script");
+  script.src = "samples/" + encodeURIComponent(ids[i]) + ".js";
+  script.onload = script.onerror = event => {
+    event.target.remove();
+    if (event.target === script && !sample) warn("无法读取当前窗，请检查 samples 目录并重新打开审核页。");
+  };
+  document.head.appendChild(script);
+}
+el("prev").onclick = () => show(index-1);
+el("next").onclick = () => show(index+1);
+el("pending").onclick = () => {
+  const i = ids.findIndex((_,i) => i>index && pending(i));
+  if (!el("pending").disabled) show(i>=0 ? i : ids.findIndex((_,i) => pending(i)));
+};
+el("go").onclick = () => {
+  const s = el("jump").value.trim();
+  const i = ids.includes(s) ? ids.indexOf(s) : Number(s)-1;
+  if (!Number.isInteger(i) || i<0 || i>=ids.length) return warn("请输入有效序号或盲号。");
+  show(i);
+  el("jump").value = "";
+};
+document.onkeydown = e => {
+  if (sample && (e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z" && !e.target?.matches?.("input,textarea")) {
+    e.preventDefault();
+    el("undo").click();
+    return;
+  }
+  if (e.repeat || e.metaKey || e.altKey || e.ctrlKey || e.isComposing) return;
+  if (e.target === el("jump") && e.key === "Enter") { el("go").click(); e.target.blur(); return; }
+  if (e.target?.matches?.("input:not([type=range]),textarea") ||
+      (e.target === el("pan") && e.key.startsWith("Arrow"))) return;
+  const k = e.key.toLowerCase();
+  if (k === "arrowleft") el("prev").click();
+  else if (k === "arrowright") el("next").click();
+  else if (k === "enter") el("pending").click();
+  else if (k === "escape") cancel();
+  else if (sample && Object.hasOwn(decisions,k)) mark(decisions[k]);
+  else if (sample && ["f","a","b"].includes(k)) setMode({f:"band_hz",a:"on_s",b:"off_s"}[k]);
+  else return;
+  e.preventDefault();
+};
+
+function quote(s) {
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g,'""') + '"' : s;
+}
+function exportCSV() {
+  const lines = [fields.join(",")];
+  for (const id of ids) {
+    const r = rows.get(id) || empty();
+    lines.push([pack.package,id,r.decision,JSON.stringify(r.band_hz),JSON.stringify(r.on_s),
+      JSON.stringify(r.off_s),r.notes].map(quote).join(","));
+  }
+  return "\uFEFF"+lines.join("\r\n");
+}
+el("export").onclick = () => {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([exportCSV()], {type:"text/csv;charset=utf-8"}));
+  link.download = "review.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href),1000);
+};
+
+// 保留备注中的换行、逗号和引号。整份文件通过校验后才替换本机记录。
+function parseCSV(text) {
+  text = text.replace(/^\uFEFF/,"");
+  const field = /(?:"((?:[^"]|"")*)"|([^",\r\n]*))(,|\r\n|\r|\n|$)/y;
+  const records = [];
+  let line = [];
+  while (field.lastIndex < text.length) {
+    const match = field.exec(text);
+    if (!match) throw Error("CSV 引号格式有误");
+    line.push(match[1] === undefined ? match[2] : match[1].replace(/""/g,'"'));
+    if (match[3] === ",") {
+      if (field.lastIndex < text.length) continue;
+      line.push("");
+    }
+    if (line.length > 1 || line[0]) records.push(line);
+    line = [];
+  }
+  const header = records.shift() || [];
+  if (header.length !== fields.length || !fields.every(f => header.includes(f))) throw Error("CSV 表头不完整或有重复");
+  const allowed = new Set(ids), imported = new Map();
+  for (const values of records) {
+    const [pkg,id,decision,band,on,off,notes] = fields.map(k => values[header.indexOf(k)]);
+    if (pkg !== pack.package) throw Error("审核包编号不符");
+    if (!allowed.delete(id)) throw Error("盲号未知或重复 " + id);
+    const r = restoreDecision({decision,band_hz:JSON.parse(band),on_s:JSON.parse(on),off_s:JSON.parse(off),notes});
+    if (values.length !== fields.length || !valid(r)) throw Error(id + " 结论或选区格式有误");
+    if (r.decision !== "pending" || notes || r.band_hz.length || r.on_s.length || r.off_s.length) imported.set(id,r);
+  }
+  if (allowed.size) throw Error("缺少 " + allowed.size + " 个盲号");
+  return imported;
+}
+el("import").onclick = () => el("file").click();
+el("file").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const incoming = parseCSV(await file.text());
+    if (!confirm("确定用这份 CSV 替换本机暂存的审核进度吗？")) return;
+    histories.clear();
+    rows = incoming;
+    show(Math.max(0,ids.findIndex((_,i) => pending(i))));
+    persist();
+  } catch (error) { warn("导入失败，原进度已保留。" + error.message); }
+};
+try {
+  const saved = JSON.parse(localStorage.getItem(key));
+  if (saved) {
+    const restored = new Map(saved.rows.map(([id,r]) => [id,restoreDecision(r)]));
+    if (restored.size !== saved.rows.length || ![...restored].every(([id,r]) => ids.includes(id) && valid(r))) throw Error();
+    rows = restored;
+    if (ids[saved.index]) index = saved.index;
+  }
+} catch { el("storage").textContent = "暂存不可用，请导入已备份的 CSV。"; }
+setMode(mode);
+if (ids.length) show(index);
+else document.body.textContent = "暂无待审样本。";
+</script>
+</html>

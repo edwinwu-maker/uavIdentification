@@ -1,6 +1,6 @@
 # 无人机图传检测
 
-本项目基于 DroneRFa 射频数据集，目标是判断已知机型新录波的单通道 IQ 时间片中是否含有图传信号。当前提供 STFT 和 SCF/FAM 特征预计算、可视化、DeepCluster 清洗与盲审、IQ 归档、固定划分和训练期在线 IQ 增强。IQ 二分类模型的训练和评估入口尚未实现。
+本项目基于 DroneRFa 射频数据集，目标是判断已知机型新录波的单通道 IQ 时间片中是否含有图传信号。当前提供 STFT 和 SCF/FAM 特征预计算、可视化、DeepCluster 清洗与盲审、IQ 归档、固定划分、训练期在线 IQ 增强和[信噪比评估工具](#图传信噪比评估)。监督二分类训练入口尚未实现。
 
 已有正负 IQ 归档和划分清单时，直接[加载 V2 固定划分](#图传检测-iq-固定划分-v2)。本轮共保留 8,658 条样本。图传标签为 1，背景和图传对侧候选标签为 0。原始 T 编码用于追溯来源和分层统计。
 
@@ -60,6 +60,7 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 │   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
 │   ├── export_detection_iq.py        # 按最终清单导出图传检测的单通道正样本或负样本候选 IQ
 │   ├── split_detection_iq.py         # 按原始 MAT 生成图传检测 IQ 的固定三集划分
+│   ├── evaluate_detection_snr.py     # SNR 估计、离线审核、合成验证与检测评估
 │   └── audit_cleaning.py             # 独立清洗盲审抽样与效果评估
 ├── src/
 │   ├── data/
@@ -83,6 +84,7 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 │   │   ├── manifest.py               # 清单读取和样本筛选
 │   │   ├── visualization.py          # t-SNE 与处置图
 │   │   └── audit.py                  # 清洗效果盲审
+│   ├── evaluation/                  # 线性功率谱、时频选区、加噪、同 RF 配对与检测指标
 │   ├── models/
 │   │   ├── __init__.py               # 导出 StftCNN
 │   │   └── networks.py               # STFT DeepCluster 编码器
@@ -104,6 +106,7 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 │       └── paths.py                  # 输出目录与导图路径约定
 ├── docs/
 │   ├── TODO.md
+│   ├── detection_snr_evaluation.md
 │   ├── drone_rfa_rf_channel_selection_analysis.md
 │   ├── deepcluster_review.md
 │   ├── deepcluster_tsne_anomaly_analysis.md
@@ -114,6 +117,7 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
     ├── README.md                     # 统一实验输出目录规划
     ├── logs/                         # 命令与运行日志
     ├── S2_A1_seed43_*/               # 双路清洗、模型权重、审核与盲审产物
+    ├── snr/                         # SNR 审核包、合成验证与评估结果
     └── splits/detection_iq_seed42/   # 本轮 IQ 固定划分
 ```
 
@@ -399,9 +403,20 @@ for iq, labels in train_loader:
 
 频移以清除杂散后的总功率为分母，检查候选方向将越界的能量占比。占比超过 `max_edge_power_ratio=0.01` 时换候选，最多尝试 3 次（`max_shift_attempts`）。全部失败则原样保留进入频移算子的 IQ。通过时先清除越界频点，再逆变换并用周期复指数搬移。
 
-AWGN 按前三项操作完成后每条录波的总功率定标，dB 参数表示录波与新增噪声的功率比，不能当作真实图传 SNR。
+AWGN 按前三项操作完成后每条录波的总功率定标，dB 参数表示录波与新增噪声的功率比，不能当作真实图传 SNR。后续模型的评估口径、文献依据与实验步骤见[图传检测的信噪比评估方案](docs/detection_snr_evaluation.md)。
 
 消融时优先比较 E0（`probability=0`）、E1（仅 AWGN）、E2（仅频移）、E5（AWGN 和频移）与 E8（默认全部开启）。例如 E5 使用 `IQAugmentationConfig(time_roll_probability=0, inversion_probability=0)`。再补充 E3（仅平移）、E4（仅镜像）、E6（E5 加平移）和 E7（E5 加镜像）。
+
+#### 图传信噪比评估
+
+已有本轮试验包时，在浏览器打开 `outputs/snr/pilot_manual_v1/public/review.html`，保留旁边的 `samples/`。首次运行可用以下命令验证算法并从 V2 训练集的 40 个机型、距离和物理通道组合各抽一窗。输出目录必须是新目录。
+
+```bash
+~/venv-3.12/bin/python scripts/evaluate_detection_snr.py validate --output-dir outputs/snr/validation
+~/venv-3.12/bin/python scripts/evaluate_detection_snr.py pilot --workers 4 --output-dir outputs/snr/pilot_manual_v1
+```
+
+V5 从空白选区开始。先看完整录波，手动标注图传频带、代表性活动段和附近空闲参照，导出 `review.csv`，用 `finalize` 从原始 IQ 复算功率。试验包独立重标后，用 `compare` 与 V4 按物理样本配对。冻结规范后再开展测试集审核。人工选取的代表性活动片段带内 SNR 用于定标，检测和注噪仍覆盖整窗。默认单进程，建议本机用 `--workers 4` 并行处理数据和运行内置能量检测器。自定义模型保持单进程，可用 `--reuse-pairs-from` 复用已校验的 SNR 负例配对。详见[完整命令、审核操作与结果解读](docs/detection_snr_evaluation.md#使用评估工具)。
 
 #### 新实验的独立盲审
 
