@@ -5,12 +5,13 @@ from contextlib import ExitStack
 import hashlib
 from importlib import import_module
 import json
+import math
 
 import torch
 
-from src.utils.files import write_csv, write_json
+from src.utils.files import compute_file_sha256, write_csv, write_json
 from .detection_metrics import SOURCES, binary_metrics, calibrate_threshold, detected, plot_curves
-from .snr_dataset import STRATA, eligible_test_samples, sample_key
+from .snr_dataset import STRATA, eligible_test_samples, reviewed_test_rows, sample_key
 from .snr_estimation import MAX_SPREAD_DB
 from .snr_matching import match_negatives, pairing_metadata, reuse_pairs, write_pairs
 from .snr_noise import MAX_POWER_ERROR_DB, MIN_SNR_DB, RATIOS, TARGETS, group_sweep
@@ -189,11 +190,7 @@ def _minimum_snr(summary):
     return result
 
 
-def _snr_windows(data, manifest, reuse_pairs_from, output, report, pool):
-    eligible = eligible_test_samples(data, manifest)
-    if not eligible:
-        raise ValueError(f"No reviewed test positives with original SNR >= {MIN_SNR_DB} dB "
-                         f"and background spread <= {MAX_SPREAD_DB:g} dB")
+def _snr_windows(data, manifest, eligible, reuse_pairs_from, output, report, pool):
     negatives = [r for r in data.rows["test"] if not r["detection_label"]]
     metadata = pairing_metadata(data, manifest, negatives)
     if reuse_pairs_from is None:
@@ -209,33 +206,102 @@ def _snr_windows(data, manifest, reuse_pairs_from, output, report, pool):
     return windows, pairs
 
 
-def evaluate(data, experiment, predictor, output, *, seed=42, manifest=None, workers=1, reuse_pairs_from=None):
+def _natural_bins(reviewed, records, threshold, output):
+    """只对原始正例按实测 SNR 分箱，负例的虚警率仍由原有分来源表统计。"""
+    originals = {sample_key(r): r for r in records if r["condition"] == "original" and r["detection_label"]}
+    samples = []
+    for identity, review in reviewed:
+        # eligible 是受控注噪的准入标记，不能据此丢弃自然负 SNR 的窗。
+        if review["decision"] not in ("confirmed", "snr"):
+            continue
+        if "unstable_background" in json.loads(review.get("quality_flags") or "[]"):
+            continue
+        db = float(review["snr_db"])
+        if not math.isfinite(db):
+            raise ValueError(f"Non-finite reviewed SNR: {sample_key(identity)}")
+        samples.append((db, originals[sample_key(identity)]))
+
+    def stats(low, high):
+        group = [r for db, r in samples if low <= db < high]
+        n = len(group)
+        tp = sum(detected(r["score"], threshold) for r in group)
+        rf0 = sum(r["rf_channel"] == 0 for r in group)
+        return dict(n=n, n_mat=len({r["source_file"] for r in group}), rf0=rf0, rf1=n - rf0,
+                    tp=tp, pd=tp / n if n else None)
+
+    edges = (-math.inf, -5, 0, 5, 10, 15, 20, math.inf)
+    bins = [dict(low_inclusive_db=lo, high_exclusive_db=hi, **stats(lo, hi)) for lo, hi in zip(edges, edges[1:])]
+    write_csv(output / "natural_bins.csv", bins, bins[0].keys())
+    return dict(test_positives=len(reviewed), stable=len(samples), below_0db=stats(-math.inf, 0))
+
+
+def _validation_scores(data, predict, seed, report, *, builtin=False, pool=None):
+    val = [(r, r) for r in data.rows["val"] if not r["detection_label"]]
+    scores = _predict_windows(data, val, predict, "original", seed, builtin=builtin, pool=pool)
+    grouped = {s: [r["score"] for r in scores if r["negative_source"] == s] for s in SOURCES}
+    threshold = calibrate_threshold(grouped[SOURCES[0]], grouped[SOURCES[1]], ALPHA)
+    if "checkpoint" in report:
+        # 允许设备间的轻微舍入差异，验证和测试始终用保存的阈值判决。
+        frozen = report["checkpoint"]["threshold"]
+        if not math.isclose(threshold, frozen, rel_tol=1e-5, abs_tol=1e-6):
+            raise ValueError(f"Checkpoint threshold mismatch: saved {frozen}, validation {threshold}")
+        report["validation_threshold"] = threshold
+        threshold = frozen
+    report.update(threshold=threshold, validation={
+        s: dict(fp=sum(detected(q, threshold) for q in qs), n=len(qs)) for s, qs in grouped.items()
+    })
+    if any(v["fp"] / v["n"] > ALPHA for v in report["validation"].values()):
+        raise ValueError("Frozen threshold exceeds validation false alarm budget")
+    return scores, threshold
+
+
+def evaluate(data, experiment, predictor, output, *, seed=42, manifest=None, workers=1, reuse_pairs_from=None,
+             checkpoint=None, device=None):
     if reuse_pairs_from is not None and experiment != "snr":
         raise ValueError("--reuse-pairs-from requires --experiment snr")
+    if device is not None and checkpoint is None:
+        raise ValueError("--device requires --checkpoint")
+    if checkpoint is not None and predictor is not None:
+        raise ValueError("--checkpoint and --predictor are mutually exclusive")
     report = dict(model=predictor, experiment=experiment, seed=seed, split_sha256=data.split_sha256,
                   alpha=ALPHA, decision="score > threshold")
+    reviewed = None
+    if experiment == "snr":
+        eligible = eligible_test_samples(data, manifest)
+        if not eligible:
+            raise ValueError(f"No reviewed test positives with original SNR >= {MIN_SNR_DB} dB "
+                             f"and background spread <= {MAX_SPREAD_DB:g} dB")
+    elif manifest is not None:
+        reviewed = reviewed_test_rows(data, manifest)
+        report["manifest_sha256"] = compute_file_sha256(manifest)
     builtin = predictor == "energy"
+    if checkpoint is not None:
+        from .detection_predictor import load_detector
+
+        # 配对也会读取测试 IQ，先在主进程拒绝冒烟权重并复核原始验证集工作点。
+        predict, metadata = load_detector(checkpoint, device, data)
+        if metadata["smoke_test"]:
+            raise ValueError("Cannot evaluate a smoke_test checkpoint on the test split")
+        report.update(model=metadata["method"], checkpoint=metadata)
+        scores, threshold = _validation_scores(data, predict, seed, report)
     with ExitStack() as stack:
         pool = stack.enter_context(worker_pool(data, workers))
         if experiment == "snr":
-            windows, pairs = _snr_windows(data, manifest, reuse_pairs_from, output, report, pool)
+            windows, pairs = _snr_windows(data, manifest, eligible, reuse_pairs_from, output, report, pool)
         else:
             windows, pairs = [(r, r) for r in data.rows["test"]], []
-        # 自定义模型加载前释放匹配进程的内存，始终在主进程按原顺序评分。
+        # 自定义模型始终在主进程按原顺序评分。
         if not builtin:
             stack.close()
             pool = None
-        predict = _load_predictor(predictor)
-        val = [(r, r) for r in data.rows["val"] if not r["detection_label"]]
-        scores = _predict_windows(data, val, predict, "original", seed, builtin=builtin, pool=pool)
-        grouped = {s: [r["score"] for r in scores if r["negative_source"] == s] for s in SOURCES}
-        threshold = calibrate_threshold(grouped[SOURCES[0]], grouped[SOURCES[1]], ALPHA)
-        report.update(threshold=threshold, validation={
-            s: dict(fp=sum(detected(q, threshold) for q in qs), n=len(qs)) for s, qs in grouped.items()
-        })
+        if checkpoint is None:
+            predict = _load_predictor(predictor)
+            scores, threshold = _validation_scores(data, predict, seed, report, builtin=builtin, pool=pool)
         records = _predict_windows(data, windows, predict, experiment, seed, builtin=builtin, pool=pool)
     write_csv(output / "scores.csv", scores + records, records[0].keys())
-    summary = _tables(records, threshold, predictor, pairs, output)
+    summary = _tables(records, threshold, report["model"], pairs, output)
+    if reviewed is not None:
+        report["natural_snr"] = _natural_bins(reviewed, records, threshold, output)
     if experiment == "snr":
         report["minimum_snr_90"] = _minimum_snr(summary)
     write_json(output / "summary.json", report)

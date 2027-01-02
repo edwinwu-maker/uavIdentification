@@ -1,6 +1,6 @@
 # 无人机图传检测
 
-本项目基于 DroneRFa 射频数据集，目标是判断已知机型新录波的单通道 IQ 时间片中是否含有图传信号。当前提供 STFT 和 SCF/FAM 特征预计算、可视化、DeepCluster 清洗与盲审、IQ 归档、固定划分、训练期在线 IQ 增强和[信噪比评估工具](#图传信噪比评估)。监督二分类训练入口尚未实现。
+本项目基于 DroneRFa 射频数据集，目标是判断已知机型新录波的单通道 IQ 时间片中是否含有图传信号。当前提供 STFT 和 SCF/FAM 特征预计算、可视化、DeepCluster 清洗与盲审、IQ 归档、固定划分、训练期在线 IQ 增强、[ResNet-18 检测训练](docs/detection_contrastive_learning.md)和[信噪比评估工具](#图传信噪比评估)。
 
 已有正负 IQ 归档和划分清单时，直接[加载 V2 固定划分](#图传检测-iq-固定划分-v2)。本轮共保留 8,658 条样本。图传标签为 1，背景和图传对侧候选标签为 0。原始 T 编码用于追溯来源和分层统计。
 
@@ -60,6 +60,7 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 │   ├── export_deepcluster_manifest.py # 按人工确认决定轻量导出清洗清单、审计报告与处置图
 │   ├── export_detection_iq.py        # 按最终清单导出图传检测的单通道正样本或负样本候选 IQ
 │   ├── split_detection_iq.py         # 按原始 MAT 生成图传检测 IQ 的固定三集划分
+│   ├── train_detection.py            # 单通道 ResNet-18 检测训练及阈值校准
 │   ├── evaluate_detection_snr.py     # SNR 估计、离线审核、合成验证与检测评估
 │   └── audit_cleaning.py             # 独立清洗盲审抽样与效果评估
 ├── src/
@@ -70,6 +71,7 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 │   │   ├── h5_index.py               # DeepCluster 的 STFT 候选索引与跨文件校验
 │   │   ├── detection_iq_dataset.py   # 按正负样本清单读取 float32 IQ 和二分类标签
 │   │   ├── detection_iq_splits.py    # 校验并加载冻结的 IQ 划分
+│   │   ├── detection_sampler.py      # 训练期按 MAT、时间片及正例通道配对组批
 │   │   └── loader.py                 # IQ 归档和划分子集的 DataLoader
 │   ├── cleaning/
 │   │   ├── dataset.py                # 候选与背景索引、聚类样本预加载与变换
@@ -85,11 +87,14 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 │   │   ├── visualization.py          # t-SNE 与处置图
 │   │   └── audit.py                  # 清洗效果盲审
 │   ├── evaluation/                  # 线性功率谱、时频选区、加噪、同 RF 配对与检测指标
+│   ├── training/                    # 图传检测训练、验证和监督对比损失
 │   ├── models/
+│   │   ├── detector.py               # 单通道 ResNet-18 与分类头、投影头
 │   │   ├── __init__.py               # 导出 StftCNN
 │   │   └── networks.py               # STFT DeepCluster 编码器
 │   ├── preprocess/
 │   │   ├── config.py                 # 预计算参数
+│   │   ├── detection_features.py     # 逐窗 STFT 和在线双视图
 │   │   ├── iq_augmentation.py        # 训练集在线 IQ 增强，含 Nyquist 杂散和带边保护
 │   │   ├── iq_prefetch.py            # STFT 与 SCF 共用的多进程共享内存 IQ 预读
 │   │   ├── precompute.py             # MAT 筛选与特征计算调度
@@ -106,6 +111,7 @@ python -m pytest -q tests/regression tests/test_detection_iq_splits.py tests/tes
 │       └── paths.py                  # 输出目录与导图路径约定
 ├── docs/
 │   ├── TODO.md
+│   ├── detection_contrastive_learning.md
 │   ├── detection_snr_evaluation.md
 │   ├── drone_rfa_rf_channel_selection_analysis.md
 │   ├── deepcluster_review.md
@@ -406,6 +412,17 @@ for iq, labels in train_loader:
 AWGN 按前三项操作完成后每条录波的总功率定标，dB 参数表示录波与新增噪声的功率比，不能当作真实图传 SNR。后续模型的评估口径、文献依据与实验步骤见[图传检测的信噪比评估方案](docs/detection_snr_evaluation.md)。
 
 消融时优先比较 E0（`probability=0`）、E1（仅 AWGN）、E2（仅频移）、E5（AWGN 和频移）与 E8（默认全部开启）。例如 E5 使用 `IQAugmentationConfig(time_roll_probability=0, inversion_probability=0)`。再补充 E3（仅平移）、E4（仅镜像）、E6（E5 加平移）和 E7（E5 加镜像）。
+
+#### 图传检测训练
+
+先安装匹配的 PyTorch 和 torchvision，再用 V2 固定划分做小规模验证。下例每轮只跑两批，使用六个验证窗，生成的权重不能用于正式测试。
+
+```bash
+~/venv-3.12/bin/python scripts/train_detection.py --method m4 --smoke-test \
+  --pairs-per-batch 3 --output-dir outputs/detection/resnet18/smoke_m4_local
+```
+
+M1 为原窗 BCE，M2 使用原窗与加噪窗，M3 加入监督对比损失，M4 在 M3 中屏蔽对侧和背景负例间的对比关系。详见[在线增强、RTX 5090 训练、续训及评估](docs/detection_contrastive_learning.md)。
 
 #### 图传信噪比评估
 

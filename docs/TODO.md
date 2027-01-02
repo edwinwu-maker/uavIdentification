@@ -4,7 +4,7 @@
 
 ## 图传有无二分类
 
-以 [IQ 固定划分 V2](../readme.md#图传检测-iq-固定划分-v2) 为基础，后续设计图传检测模型并评估已知机型的新录波。
+以 [IQ 固定划分 V2](../readme.md#图传检测-iq-固定划分-v2) 为基础，在 RTX 5090 验证[图传检测 M1–M4](detection_contrastive_learning.md) 的吞吐率及显存，再训练并评估已知机型的新录波。
 
 清洗前后 STFT + ResNet 机型识别对照已转入[历史实验](../readme.md#历史机型分类实验)。
 

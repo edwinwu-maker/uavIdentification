@@ -262,8 +262,8 @@ def finalize(data, package, review_csv, output, *, workers=1):
               "请在 snr_manifest.csv 中查看 unstable_background 标记。")
 
 
-def eligible_test_samples(data, manifest):
-    """拒绝训练试验包、未复核候选、过期或另一个划分的结果。"""
+def reviewed_test_rows(data, manifest):
+    """按物理键关联正式复算清单与测试正例，保留弱信号供自然 SNR 分箱。"""
     meta = json.loads((manifest.parent / "summary.json").read_text(encoding="utf-8"))
     if (meta["split"] != "test" or meta["pilot"] or meta["split_sha256"] != data.split_sha256
             or compute_file_sha256(manifest) != meta.get("manifest_sha256")):
@@ -272,14 +272,19 @@ def eligible_test_samples(data, manifest):
     expected = {sample_key(r): r for r in data.rows["test"] if r["detection_label"]}
     if len(rows) != len(expected) or {sample_key(r) for r in rows} != expected.keys():
         raise ValueError("Incomplete test manifest")
+    return [(expected[sample_key(r)], r) for r in rows]
+
+
+def eligible_test_samples(data, manifest):
+    """受控注噪仅纳入原始 SNR 可达到全部目标档的稳定正例。"""
     selected = []
-    for r in rows:
+    for identity, r in reviewed_test_rows(data, manifest):
         # 仅早期 snr 清单可省略 eligible，当时复算已拒绝本底不稳的样本。
         legacy = r["decision"] == "snr" and "eligible" not in r
         if (r["decision"] in ("confirmed", "snr") and float(r["snr_db"]) >= MIN_SNR_DB
                 and (legacy or r.get("eligible") == "1")):
             selected.append(dict(
-                expected[sample_key(r)],
+                identity,
                 **{k: json.loads(r[k]) for k in ("band_hz", "on_s", "off_s")},
                 **{k: float(r[k]) for k in ("p_on", "p_off", "p_signal", "snr_db")},
             ))

@@ -4,11 +4,11 @@ scipy>=1.9
 h5py
 
 # PyTorch
-# Install torch separately using the official selector
+# Install matching torch and torchvision builds separately using the official selector
 # https://pytorch.org/get-started/locally/
 #
-# Example CUDA install from the official PyTorch index:
-#   pip install torch --index-url https://download.pytorch.org/whl/cu118
+# Example CUDA 12.8 install for RTX 5090:
+#   python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
 #
 # Pick the CUDA/CPU/MPS command that matches your machine before installing
 # the remaining project dependencies with this requirements file.

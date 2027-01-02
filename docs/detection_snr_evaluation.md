@@ -80,7 +80,9 @@ python scripts/evaluate_detection_snr.py evaluate --experiment ratio --workers 4
 
 默认 `--predictor energy` 以整窗复数平均功率打分。接入模型时指定 `--predictor my_detector:predict_score`，其中 `my_detector` 是可导入的本地 Python 模块。模型权重在模块中加载一次并设置推理模式。评分函数接收 CPU 上形状为 `[B,2,N]` 的 float32 张量，当前逐窗调用，返回形状为 `[B]` 的浮点张量，所有分数必须有限，分数越高越可能含图传。函数自行转设备并计算特征，不改写输入。请返回连续分数，避免先做阈值判决。使用不同模型时保持 `--seed` 不变，分别指定新输出目录。
 
-同一模型需要全量原始结果和 $R$ 曲线时，执行 `ratio` 即包含原始对照。若只需原始结果，可单独执行 `original`。
+对于[训练的 ResNet-18](detection_contrastive_learning.md)，用 `--checkpoint <训练目录>/best.pt` 代替 `--predictor`，可加 `--device cuda:0`。评估前复核划分指纹、采样参数、预处理和冻结的双来源阈值。小规模验证权重不能参与正式评估。
+
+同一模型需要全量原始结果和 $R$ 曲线时，执行 `ratio` 即包含原始对照。若只需原始结果，可单独执行 `original`。这两种实验可选传入正式 `--manifest`，在 `natural_bins.csv` 中按原始估计 SNR 的 −5、0、5、10、15、20 dB 边界分箱，左闭右开。仅纳入已确认且本底稳定的正例，含低于 0 dB 的窗。`summary.json` 的 `natural_snr.below_0db` 单独汇总弱信号，负例仍按来源统计虚警。
 
 | 实验 | 参与样本与输出 |
 | --- | --- |
